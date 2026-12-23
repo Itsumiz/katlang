@@ -176,7 +176,11 @@ Notes:
   order. Defaults are type/borrow-checked even when every call
   supplies the argument. Non-trailing defaults are `E_PARSE`;
   a borrow parameter (`&T`/`&mut T`) cannot have a default
-  (`E_BORROW` -- no lender); `extern fn` parameters (`E_FFI`),
+  (`E_BORROW` -- no lender), except `&str` defaulting to a
+  string literal (slice 100: `fill: &str = " "`, also `= &" "`
+  or a `str` const -- the literal is static storage, so the
+  borrow has no lender to outlive); `extern fn` parameters
+  (`E_FFI`),
   trait signatures (`E_TRAIT`) and `self` (`E_PARSE`) take none
   -- a default on an impl method is fine, direct calls may omit
   it, trait-bound calls pass every argument. Wrong argument
@@ -194,7 +198,9 @@ Notes:
   construction, never shared. Defaults are type/borrow-checked
   even when every literal supplies the field. A borrow field
   (`&T`/`&mut T`) cannot have a default (`E_BORROW` -- no
-  lender). Generic structs may default fields; a default does
+  lender), except `&str` defaulting to a string literal
+  (slice 100: `name: &str = "anon"`). Generic structs may
+  default fields; a default does
   not pin a type parameter by itself. Omitting a field with no
   default is `E_STRUCT` naming only the bare fields.
 - Named arguments (slice 75): `f(b: 2, a: 1)` binds by parameter
@@ -206,7 +212,12 @@ Notes:
   parameters, so trailing defaulted parameters may be omitted
   but never skipped over to reach a later one. Arguments
   evaluate left to right in parameter order on both backends
-  (slice 76; collection builtin methods still keep C order).
+  (slice 76; collection builtin methods receiver-first since
+  slice 96, which also made `"k" + strOf(x)` evaluate `x`
+  exactly once on C99; slice 112 made fresh owned probes --
+  Vec search value, join separator, Map key -- and
+  index/key expressions evaluate after the receiver on C99
+  exactly as on LLVM, including on temporary receivers).
   Binary operands and interpolation pieces likewise evaluate
   left to right on both backends, panic order included
   (slice 77). Unknown names
@@ -231,6 +242,16 @@ Notes:
   formatter keeps the `=>` form.
 - Builtins and package APIs are camelCase (`readFile`, never
   `read_file`; snake_case gets a pointed "did you mean" `E_NAME`).
+- Other-language habits get a pointed translation at the exact
+  spot (slice 101), never a generic parse error: `let x` /
+  `let mut x` / `mut x` point at `val`/`var`, `println!(...)` at
+  the plain call, `Vec::new` at `Vec.new`, `&self` at plain
+  `self` (already borrowed; `&mut self` mutates, `move self`
+  consumes), top-level `func`/`def`/`class`/`interface` at
+  `fn`/`struct`/`trait`, and unknown `String`/`i32`/`HashMap`/
+  `nil`/`True` at `str`/`i64`/`Map<K, V>`/`None`/`true`. These
+  fire only where the foreign form cannot be valid Kat, so a
+  user type named `String` or a variable named `nil` still works.
   `extern fn` may bind explicitly to a C snake_case symbol:
   canonical `extern "c_name" fn katName(...)`, legacy trailing
   `extern fn katName(...) = "c_name"` also accepted. Giving both
@@ -254,6 +275,20 @@ Notes:
 | `Option<T>`, `Result<T, E>` | §6 | copy iff payloads copy |
 | `fn(T) -> U` | closure value (§5.3) | copy, refcounted env |
 
+- Scalar method sugar (slice 105): numeric builtins are callable
+  as methods with the receiver first -- `x.abs()`, `x.sqrt()`,
+  `x.floor()`/`ceil()`/`round()`/`trunc()`, `x.toI64()`/
+  `x.toF64()`, `x.min(y)`/`x.max(y)` -- and `x.toString()` is
+  `strOf(x)` on every receiver `strOf` accepts (scalar, `str`,
+  `Vec`/`Map`/`Option`/struct/array, `T: Display`). Both are a
+  checker desugar to the free builtin call, so semantics, arity
+  errors (`E_ARITY`), and both backends are identical to the
+  free form; the receiver is borrowed, never moved. A user
+  method, fn-typed field, or trait-bound signature named
+  `toString`/`abs`/... wins over the sugar, and `opt?.toString()`
+  keeps the `?.` desugar (`Option<str>`, not `strOf(opt)`).
+  Unknown scalar methods list the real ones (`bool`:
+  `clone`/`display`/`toString`) with did-you-mean.
 - A struct may hold a later-declared struct, an array of structs, or
   a `&Self` reference; containing itself **by value** (directly,
   through structs, or through an array) is an infinite-size compile
@@ -308,7 +343,12 @@ Notes:
   are cycles and non-const initializers; unknown names are
   `E_NAME`, annotation mismatches `E_TYPE`, duplicate/reserved
   names `E_REDECLARE`, assignment/`++` to a const
-  `E_IMMUTABLE`, borrowing one `E_BORROW`. Every const is
+  `E_IMMUTABLE`, borrowing one `E_BORROW` -- except `&GREETING`
+  on a `str` const, which folds to the literal borrow `&"hi"`
+  (slice 100: `&"..."` is a sound `&str`, static storage with
+  no lender; it may be passed, stored in a `&str` field,
+  returned, or used as a `getOr` default. `&mut "..."` and
+  borrowing an interpolated string stay `E_BORROW`). Every const is
   validated even when unused. `pub const` crosses modules like
   any `pub` declaration (qualified `lib.LIMIT` included); a
   private const in a pub-surface file is `E_VIS` from other
@@ -353,7 +393,18 @@ Notes:
   other owned `T` is `E_TYPE`. `Vec.slice(lo, hi)` is the
   two-bound form: fresh owned `Vec<T>` of elements `lo..hi`,
   both bounds clamped to `0..len`, `hi <= lo` is empty, same
-  copy-or-`str` element rule. `Vec.takeWhile(|x| bool)` /
+  copy-or-`str` element rule. Range-index syntax (slice 104)
+  spells the same operations: `xs[lo..hi]` is `xs.slice(lo,
+  hi)`, `xs[lo..]` is `xs.drop(lo)`, `xs[..hi]` is
+  `xs.take(hi)`, `xs[..]` is `xs.clone()` — a parser desugar,
+  so clamping, fresh-owned-result and cloneable-element rules
+  are inherited exactly on both backends; the receiver is
+  borrowed and bounds evaluate left to right after it.
+  Range-index is Vec-only: `str`/fixed-array/`Map` receivers
+  are pointed `E_TYPE` (strings use `substring(s, start,
+  len)`), `..=` is pointed `E_PARSE` (write `xs[lo..hi + 1]`),
+  and assigning to a slice is `E_ASSIGN` (it is a value, not
+  storage). `Vec.takeWhile(|x| bool)` /
   `Vec.dropWhile(|x| bool)` are the predicate forms: fresh
   owned `Vec<T>` of the leading run the predicate accepts /
   everything from the first element it rejects on; the
@@ -434,6 +485,12 @@ Notes:
   `None`, NaN keys never replace the current best, and like
   `find` the element type must be copy or `str` (owned would
   alias; `sortBy` then `first()`/`last()` borrows it instead).
+  An owned `str` key (`|w| w + "!"`) is dropped by the method
+  itself on both backends, Vec and array alike (slice 119):
+  `minBy`/`maxBy` drop loser keys at once, the old best on
+  replace, and the final best at the end; `sortBy` drops every
+  key before freeing its key buffer. `&str` keys alias elements
+  and are never dropped.
   `Vec.sumBy(|x| key)` sums an `i64`/`f64` key in one pass
   (other keys are `E_TYPE`), returning the key type; empty is
   `0`/`0.0`, `i64` addition wraps exactly like `sum()`, any
@@ -916,6 +973,60 @@ Notes:
   `str` elements only, `==` equality so NaN is never found.
   `Vec.countOf(x)` counts how many elements equal `x` (`0` when
   absent); same element restriction and `==` equality.
+  Value forms (slice 107): `xs.count(x)` is exactly `countOf(x)`,
+  `xs.find(x)` / `xs.rfind(x)` return `Option<T>` for the first /
+  last element equal to `x`, and `xs.position(x)` /
+  `xs.rposition(x)` return `Option<i64>` for its index — the
+  argument type picks the form, so a closure or fn-typed value
+  keeps the predicate meaning (`xs.count(|x| ...)`). The value is
+  an equality probe borrowed like `contains` (evaluated once,
+  fresh owned drops after the statement, `&T` accepted); elements
+  must be `i64`/`f64`/`bool`/`str` or `Eq`, and `find`/`rfind`
+  additionally copy-or-`str` like the predicate form. NaN never
+  matches. No match is `None` / `0`.
+  Fixed arrays `[T; N]` (slice 111) carry the read/search
+  family with Vec semantics: `isEmpty()` (always `false` --
+  `[T; 0]` cannot be declared), `first()`/`last()`/`get(i)`
+  (copy for copy elements, `&T` view otherwise, borrow escape
+  is `E_BORROW`; `get` out-of-bounds panics located like
+  indexing), and `contains`/`indexOf`/`lastIndexOf`/`countOf`
+  plus the value forms `count`/`find`/`rfind`/`position`/
+  `rposition` (`==`/`Eq` elements, NaN never matches, probe
+  borrowed with `&T` accepted and receiver-then-probe
+  evaluation order, `find`/`rfind` copy-or-`str` only).
+  Predicate forms (slice 114) mirror Vec too:
+  `any`/`all`/`forEach` and `count`/`find`/`rfind`/
+  `position`/`rposition` with a closure (copy elements by
+  value, owned lent `&T`, short-circuit/reverse scans);
+  unknown methods list the array family. Both backends scan
+  inline with no allocation. Order family (slice 115)
+  mirrors Vec exactly: `isSorted()`/`binarySearch(x)` use
+  the `sort()` comparator (`i64`/`f64`/`bool`/`str` or Ord
+  elements, other `T` is `E_TYPE`; `f64` total order, NaN
+  greatest and never found, leftmost match, probe borrowed),
+  and `reverse()`/`swap(i, j)` trade owned slots in place
+  dropping nothing, need a `var` receiver (or `&mut`), and
+  `swap` bounds panic located like `get`. Transform family
+  (slice 116) mirrors Vec exactly: `map(|x| ...)` to a fresh
+  `Vec<U>` (closure must return an owned value),
+  `filter(|x| bool)` to a fresh `Vec<T>` (copy elements only,
+  like Vec -- `str`/owned is pointed `E_TYPE`),
+  `fold(init, |acc, x| ...)` moves the accumulator through
+  each call (owned elements lent `&T`; receiver, closure,
+  then init evaluate in that order, like Vec), and
+  `partitionPoint(|x| bool)` binary-searches the
+  true->false boundary in O(log n) predicate calls, result
+  in `0..=N`. Closure literal or fn-typed value, copy
+  elements by value / owned lent `&T`, both backends.
+  Aggregates (slice 113) mirror Vec
+  exactly: `min()`/`max()` return `Option<T>` for
+  `i64`/`f64`/`str` (first element wins, strict improvement
+  only -- a leading NaN sticks, later NaNs ignored; `str`
+  winner deep-copied), `sum()`/`product()` fold `i64`
+  (wrapping) / `f64`, and `avg()` is `Option<f64>` via the
+  incremental mean. The `Option` returns stay even though
+  `[T; 0]` cannot be declared, so Vec/array code swaps
+  freely; other element types are pointed `E_TYPE`.
   `Vec.partitionPoint(|x| bool)` returns the first index where the
   predicate turns false, binary-searched in O(log n) predicate
   calls; the predicate must be true...true false...false (the
@@ -946,7 +1057,17 @@ Notes:
   (the impl author's contract, like Rust). `set(k, v)` and
   `m[k] = v` move the key in; probe keys (`get`/`getOr`/`has`/
   `remove`/index read) borrow, and a fresh owned probe drops after
-  the statement in `#strict`. Duplicate-key overwrite drops the
+  the statement in `#strict`. Borrowed probe arguments accept a
+  `&T`/`&mut T` reborrow where `T` is wanted (slice 99: Map probe
+  keys and copy-type `getOr` defaults, `Vec.contains`/`indexOf`/
+  `lastIndexOf`/`countOf`/`binarySearch` values, `Vec.join`'s
+  separator, `fill`/`resize` values), so a `&str` parameter passes
+  straight to `m.has(k)` with no clone; owning positions
+  (`set`/`push`/`insert`, and the `m[k] = v` index-store key
+  itself, slice 117) still reject `&T`/`&mut T` pointedly
+  (`E_TYPE`, hint `k.clone()`) in both modes — a borrowed
+  store key used to slip through and dangle once its lender
+  dropped. Nested `m[&k].push(v)` stays a borrowed probe. Duplicate-key overwrite drops the
   duplicate key; removed/cleared entries drop their keys.
   Compound assignment `m[k] op= v` (slice 55, incl. `m[k]++`/
   `m[k]--`) is the counter idiom: receiver, key, and RHS evaluate
@@ -1016,6 +1137,15 @@ Notes:
   `Map.forEach(|k, v| { ... })` is the effect-only counterpart:
   a void block closure per entry (same lending), expression
   closures are `E_TYPE`, `val` receiver fine.
+  `Map.capacity()` returns allocated table slots (`>= len`, 0
+  when empty; the table grows at 70% load, so room before a
+  rehash is about `0.7 * capacity`). `Map.reserve(n)` ensures
+  room for `n` more new keys without rehashing (`n <= 0` is a
+  no-op, huge `n` OOM-panics; a rehash it triggers reclaims
+  tombstones, possibly at the same capacity) and
+  `Map.shrinkToFit()` rehashes to the smallest table holding
+  `len` at 70% load (empty frees the table, capacity 0).
+  Nothing drops; `reserve`/`shrinkToFit` need a `var` receiver.
 - Arithmetic: `i64` `+ - *` and unary `-` wrap modulo 2⁶⁴; `<<`
   wraps, `>>` is arithmetic, shift count outside `0..=63` panics;
   `/`/`%` by zero and `INT64_MIN / -1` panic (exit 101, trap on
@@ -1057,11 +1187,19 @@ Notes:
 - `match` over enum/`Option`/`Result`/`i64`/`bool`/`str`, statement
   or expression. Scrutinee is read, never moved, evaluated once.
   Patterns: literals, `Enum.Variant`, `Enum.Variant(name)` (payload
-  view; moving it out is a partial-move error), `Some(name)`/`None`/
+  view; moving it out is a partial-move error), bare `Variant` /
+  `Variant(name)` resolved against the scrutinee enum (slice 93;
+  mixed freely with the qualified spelling, a bare name that is a
+  top-level const stays a const pattern, a bare name that is no
+  variant of the scrutinee is pointed `E_NAME` with did-you-mean,
+  never a catch-all), `Some(name)`/`None`/
   `Ok(name)`/`Err(name)` for `Option<T>`/`Result<T, E>` (slice 58;
   qualified `Option.Some(name)` also accepted, wrong-family patterns
   and `None(name)` are pointed `E_MATCH`, generic `Option<T>` binds
-  `T`), or-patterns with `|`, `_`.
+  `T`; a user enum may own those variant names -- `enum Shape
+  { None, Dot }` matched with bare `None =>` resolves against the
+  scrutinee like any bare variant, slice 97), or-patterns with
+  `|`, `_`.
   Exhaustiveness is proven; missing/duplicate/unreachable arms are
   `E_MATCH`. Matching `f64`/struct/array is an error. An arm may
   carry a guard (slice 57): `Shape.Circle(r) if r > 1.0 => ...` --
@@ -1116,6 +1254,20 @@ reclaims. Type errors apply in both modes.
   declare which they take (`fn f(s: &str)` borrows, `fn f(s: str)`
   consumes). Call sites **auto-borrow** `&T` parameters; `&mut`
   stays explicit (`bump(&mut n)`; `bump(n)` is a pointed error).
+  Auto-borrow applies to places (`x`, `p.field`, `xs[0]`) and to
+  temporaries (slice 102): `show(Point { x: 1, y: 2 })`,
+  `show(makePoint())`, `show(mk().a)`, `area(Dot)`, `deref(41)`
+  spill the temporary to a statement temp that drops at the
+  semicolon (generic inference binds `T` from a temporary too).
+  A borrow carried out of such a call may not outlive the
+  statement — `val q = id(makeStr())`, assigning/returning/
+  storing it, or yielding it from a match arm is a pointed
+  `E_BORROW` (bind the value to a `val` first); using it within
+  the statement is fine, and a `str` literal is static storage
+  with no lender. `&mut` never auto-borrows: a temporary passed
+  to `&mut T` is a pointed `E_BORROW` (bind a `var`, pass
+  `&mut` that), and explicit `&Shape.Dot` / `&Point { ... }`
+  stays `E_BORROW` — the auto-borrow spelling is the way.
 - While a `&mut` borrow lives, the owner cannot be used or moved.
   While any borrow lives, the owner cannot be moved, `&mut`-borrowed,
   or assigned — including fields and elements (`E_BORROW`).
@@ -1236,6 +1388,16 @@ spellings appear in diagnostics; user syntax writes `fn(T) -> U`):
   the binding in `#strict`; calling through a field/index is
   `E_MOVE` (bind it to a `val` first). `spawn` takes a
   `fnmove() -> void`.
+- Captures are read-only in `#strict`: assigning to a captured
+  name (including `+=`, `++`, field assign, `swap`) is
+  `E_IMMUTABLE` naming the capture mode (copy / immutable borrow
+  / moved in), never a claim that the outer binding is a `val`.
+  In `#nonstrict` the same assignment writes the closure's own
+  copy and the outer binding never changes (no Go/JS-style
+  capture by reference); that warns `W_CAPTURE_MUT` once per
+  capture. Borrow captures alias the outer value, and mutating
+  methods on copy captures are handles (`chan` send), so neither
+  warns (slice 100).
 - Environment ownership (`#strict`, both backends): the env is
   refcounted and carries a destructor; owned captures drop when
   the last closure copy dies (or after the `spawn` body /
@@ -1256,7 +1418,17 @@ Identical in both modes. Constructors: `Some(v)`, `None`, `Ok(v)`,
   match/if-expression arms and array elements, so
   `val o: Option<i64> = if c { None } else { Some(1) }`,
   `val xs: Vec<i64> = []`, and bare enum variants under an enum
-  expectation all type. Without an expectation, arms/elements
+  expectation all type — unit (`val c: Color = Red`, slice 59)
+  and payload construction alike (`val s: Shape = Circle(2.0)`,
+  slice 94; parameter/return/assignment/struct-field/Vec
+  element/nested payload too, normalized to the qualified node;
+  a local or fn of the same name wins). With no expectation a
+  bare variant still resolves when exactly one visible enum
+  owns the name (`val d = Dot`, `val b = Box(3)`, `[Dot,
+  Box(2)]`, slice 103); several visible owners are pointed
+  `E_NAME` ambiguity listing the qualified spellings, a sole
+  private owner is `E_VIS`, and a wrong expectation resolves
+  then mismatches as `E_TYPE` naming both sides. Without an expectation, arms/elements
   infer from each other: `[None, Some(1)]`,
   `if c { Ok(1) } else { Err("x") }` (the two halves complete
   each other), `if c { Red } else { Color.Blue }`. A constructor
@@ -1774,6 +1946,7 @@ Warnings (non-fatal; `--deny-warnings` makes them fail):
 | `W_UNUSED_FN` | function unreachable from `main` |
 | `W_MUST_USE` | `Result`/`Option` used as a bare statement (bind to `_` to silence) |
 | `W_UNNECESSARY_VAR` | `var` never mutated (declare `val`; `_` prefix silences) |
+| `W_CAPTURE_MUT` | `#nonstrict` assignment to a copy/move capture: only the closure's copy changes, the outer binding does not (§5.3) |
 
 Unreachable/duplicate match arms are `E_MATCH` errors, not
 warnings. **Staged:** namespaced code spellings (§9).
@@ -1842,7 +2015,35 @@ or repeated context -- `&&`/`||` RHS, match/if arm, while
 condition, assert message -- evaluates in place on C99 too,
 so dead branches run nothing and `while i < len(mk())` calls
 mk per check, matching LLVM), for-in value and index+value (locals, borrows,
-temporaries), deep `==`/`!=` (loop, not unrolled; str elements
+temporaries), read/search methods (slice 111:
+isEmpty/first/last/get/contains/indexOf/lastIndexOf/countOf/
+count/find/rfind/position/rposition, inline scan over array
+storage, no allocation; aggregates min/max/sum/product/avg
+slice 113 share the Vec scan helpers over the array base --
+str min/max winner deep-copies on both backends, fixing the
+old LLVM Vec form that aliased the element pointer; predicate
+forms any/all/forEach and count/find/rfind/position/
+rposition(|x| ...) slice 114, exact Vec semantics -- copy
+elements by value, owned lent &T, short-circuit/reverse
+scans, find/rfind copy-or-str with str deep copy, fn-typed
+values keep predicate meaning beside the value forms;
+order family isSorted/binarySearch/reverse/swap slice 115
+shares the Vec order scan over the array base with
+compile-time N, reverse/swap trade slots inline; transform
+family map/filter/fold/partitionPoint slice 116, exact Vec
+semantics -- fresh Vec out of map/filter, acc moves through
+fold, partitionPoint binary search; takeWhile/dropWhile/
+minBy/maxBy/sumBy slice 118, exact Vec semantics --
+takeWhile/dropWhile fresh Vec<T> copy/str elements with
+str deep copy and predicate stopping at first false,
+minBy/maxBy Option<T> copy/str elements by i64/f64/bool/
+str/&str key, first wins ties, NaN never replaces, sumBy
+i64/f64 key over any element lent &T; productBy/avgBy
+slice 120, exact Vec semantics -- productBy i64 wraps via
+kat_mul_i64 / f64 multiplies, avgBy Option<f64> incremental
+mean, i64 keys widen, NaN poisons, 1e308 pair stays 1e308;
+arrays are N >= 1 so the Vec empty identity/None is
+guard-parity only), deep `==`/`!=` (loop, not unrolled; str elements
 by content). Out-of-bounds indexing panics with the exact C
 message and exit 101. Option<T>/Result<T, E> (slice 5,
 payloads any slice 1-4 type incl. nested Option/Result,
@@ -2011,7 +2212,10 @@ snapping/toUpper/toLower C case map incl.
 Latin-1/Greek/Cyrillic/trim/indexOf/replace/repeat C
 oversize panics/parseI64 saturating/parseF64/padStart/
 padEnd/chr/byteAt/charCount/codepointAt), pi/eConst/tau,
-split/join — kat_os_* semantics mirrored exactly.
+split/join/lines/isEmpty (slice 92: `lines` is Rust semantics —
+split at `\n` or `\r\n`, no final empty line, `""` has zero
+lines, a lone `\r` stays; `isEmpty` completes the
+Vec/Map/Chan set for str) — kat_os_* semantics mirrored exactly.
 Allocas hoist to the entry block; a loop-body alloca
 grew the stack per iteration (raytrace segfault).
 TCP/buf/fd/process/term (slice 14): tcpConnect
@@ -2125,12 +2329,15 @@ libc called directly plus small IR helpers (concat, i64/f64
 to-string with the C runtime's `%.10g` + `.0` rule, Map
 hashing). Vec statistics (slice 18): plain + `*By` family (56 ops)
 via f64 key collection + `@kat_llvm_stat` dispatch
-(generated from `llvm_stats.c`), C formulas/None conditions
+(`llvm_stats.c`, compiled at link time), C formulas/None
+conditions
 exact. GC + alloc tracking (slice 19): every runtime/codegen
 heap allocation is tracked (16-byte header, size/mark;
 the optional destructor for closure envs/chan handles lives
-in a side table keyed by payload; `llvm_gc.c`, IR
-embedded like slice 18's stats) and `#nonstrict` runs a
+in a side table keyed by payload; `llvm_gc.c` compiled
+to cached bitcode by the user's clang at link time, like
+slice 18's stats — no embedded pre-generated IR) and
+`#nonstrict` runs a
 **conservative** mark-sweep collector — roots are the main
 thread's stack words + callee-saved registers (`setjmp`
 buffer), then marked heap contents word by word (struct
@@ -2163,6 +2370,13 @@ Hash registry (slice 24): tracked headers live in an
 open-addressing hash table keyed by header address
 (like C's `kat_alloc` registry); insert/lookup/remove
 are O(1) amortized and the sweep iterates table slots.
+Nursery (perf 2026-12-24, LLVM only): small `#nonstrict`
+payloads (<=48 bytes) allocate in fixed 64-byte slots of a
+bounded 4096-slot region and skip the registry while
+young; the collector finds them by slot arithmetic, dead
+slots recycle, and survivors promote in place into the
+registry. `gcLive`/`allocLive` count young objects from
+allocation, so accounting matches the registry path.
 Heap trimming (perf 2026-12-24): a cycle freeing >=4 MiB
 with live bytes under a quarter of that shrinks the
 registry toward the live set, frees collector scratch,
@@ -2179,9 +2393,10 @@ collector's scan skips words outside the tracked heap
 range, finds exact payload bases via the registry hash,
 and still binary-searches for interior pointers; its
 sorted/work scratch buffers are cached across cycles.
-Embedded GC IR is regenerated from
-`llvm_gc.c` by `regen_llvm_gc.py --check`-guarded
-splice; `@_setjmp` carries `returns_twice`.
+`llvm_gc.c`/`llvm_stats.c` compile to cached bitcode
+with the user's clang at link time (source+clang+flags
++triple hash); `regen_llvm_gc.py --check` guards that no
+pre-generated IR is re-embedded.
 `gcCollect`/`gcLive`/`gcCollections`/`gcPauseMaxMs`/
 `gcPauseAvgMs` report real freed/live/collection/pause
 numbers, but counts differ from C (granularity and
@@ -2242,7 +2457,17 @@ temp, capture snapshot order unchanged). Fresh
 place/receiver temporaries drop the same way (slice 28,
 both backends): indexing into a fresh Vec/Map temporary,
 `len(make())`, `join(split(...))`, and fresh Vec/Map/user
-method receivers. Shared handles are refcounted
+method receivers. A fresh owned result nobody binds
+drops at statement end on both backends (slice 95):
+match/if expressions, `else` fallbacks and `?` unwraps
+in borrow/discarded/scrutinee positions, str comparison
+operands, and the base of a field read off a fresh
+temporary (`mkHolder().s`). A method, index or foreach on a
+field/element of a fresh temporary (`mk().headers.len()`,
+`mk().rows[0]`, `for h in mk().headers`) addresses the
+spilled base temp in place on C99 (slice 106; was
+E_ICE_CODEGEN, LLVM already ran it) and the whole base
+drops at statement end. Shared handles are refcounted
 (slice 29, both backends): `Chan`/`Mutex`/`RwLock`/
 `Atomic` copies retain, drops decrement, the last copy
 destroys the sync primitive and drops the payload /

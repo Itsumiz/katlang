@@ -47,15 +47,21 @@ resolve as tarball URLs. A package is just a directory with
 
 Starter packages in `packages/`: **http** (HTTP/1.1 server+client
 with a method+path router, `HttpResponse.json/html/text` helpers,
-query/form parsing, keep-alive — the router owns connection close),
-**json** (a `Json` value type: `jsonParse`/`jsonEncode`, field and
-index access, `jsonFromMapI64`-style builders, plus the older
-validate/canonicalize/getter helpers), **mathx**
-(clamp/lerp/gcd/primes/…, `mxPi`/`mxTau`/`mxE` pub consts), **fs**
-(lines/append/path helpers), **text** (builder, slug/title/wrap),
-**collections** (unique, counts/top-N, chunk/zip), **csv**
-(quoted-field parse/write). Each has README + example + tests, and
-all seven are in the registry, so `katpkg add csv` just works.
+query/form parsing, keep-alive, chunked transfer-encoding decoded
+both ways, and read/client timeouts — the router owns connection
+close; serving is still one connection at a time, no
+spawn-per-connection yet), **json** (a `Json` value type:
+`jsonParse`/`jsonEncode`, field and index access, and
+`jsonFromMap*`/`jsonFromVec*` builders for i64/str/f64/bool plus
+nested Vec/Map shapes, so `res.json(hits)` needs no manual string
+building; plus the older validate/canonicalize/getter helpers),
+**mathx** (clamp/lerp/gcd/primes/…, `mxPi`/`mxTau`/`mxE` pub
+consts), **fs** (lines/append/path helpers incl. extension
+swap/strip), **text** (builder, slug/title/wrap, pad/center,
+strip/ensure prefix/suffix), **collections** (unique, counts/top-N,
+chunk/zip, sorted ascending/descending), **csv** (quoted-field
+parse/write). Each has README + example + tests, and all seven are
+in the registry, so `katpkg add csv` just works.
 
 Two more live in `packages/` but are **not** in the registry and are
 frozen staging, not starter packages: **katcord** (Discord bot —
@@ -140,5 +146,6 @@ Runtime ~C++/Rust (fib/alloc benches in README), 14 KiB binaries,
 (`-march=native -flto`) build ~1s on hello — most of that second is
 clang LTO, not Kat. Two native backends: portable C99 (default) and
 an opt-in LLVM backend (`katc build file.kat --target llvm`), plus
-WASM. The unified `kat` front door wraps it all (`kat run/build/
-check/test/fmt/pkg/lsp/repl`). Prototype, not production-ready.
+WASM. The unified `kat` front door wraps it all (`kat new/run/
+build/check/test/fmt/pkg/lsp/explain/repl/targets`). Prototype,
+not production-ready.

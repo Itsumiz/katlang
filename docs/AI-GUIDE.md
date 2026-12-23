@@ -81,8 +81,16 @@ re-check. Warnings ride in the same JSON with
   per-iteration string allocation.
 - Collections: `Vec<T>`/`Map<K,V>`; write `var xs = []` /
   `var scores = [:]` (element types inferred from first push/store)
-  or literals `[1, 2]` / `["kaity": 3]` — not `Vec.new()`/`Map.new()`
-  ceremony. Mutating methods need a `var` (or `&mut` receiver).
+  or literals `val xs: Vec<i64> = [1, 2]` / `["kaity": 3]` — not
+  `Vec.new()`/`Map.new()` ceremony. Unannotated `[1, 2]` is a fixed
+  array (len/index/for-in only, no sort/push). Search with
+  `xs.indexOf(v)` (-1 absent) / `xs.find(|x| ...)` -> Option, don't
+  hand-roll a find loop. Mutating methods need a `var` (or `&mut`
+  receiver).
+- Enums read bare where the type is known: `val s: Shape =
+  Circle(2.0)`, `match s { Circle(r) => ..., Dot => ... }`.
+  Qualified `Shape.Circle` still works and is required in patterns
+  for variants named None/Some/Ok/Err (Option/Result claim those).
 - Errors as values: `Option<T>`/`Result<T, E>` + `?` to propagate,
   `unwrapOr`/`map`/`expect`/`isSome`/`isOk` to consume. No
   exceptions exist; `assert`/`panic` are for programmer errors.
@@ -101,6 +109,9 @@ re-check. Warnings ride in the same JSON with
 `katpkg add <name>`, then `import "kat_modules/<name>/<name>.kat"`
 (in-repo: `import "../packages/<name>/<name>.kat"`). Recipes in
 `cookbook.md`, full API in each `packages/<name>/README.md`.
+Package string parameters are borrowed (`&str`): pass literals,
+variables, fields (`req.body`) or temporaries as-is — never
+`s + ""` / `.clone()` just to call a package function.
 
 - `http` — router: `app.get("/x", |req| HttpResponse.json(body))`
   (`HttpResponse.text`/`html`/`json`, `.status(code)`, `.header(k, v)`;
@@ -117,18 +128,24 @@ re-check. Warnings ride in the same JSON with
   fn values are not Send/Sync yet, so no spawn-per-connection —
   don't fake it.
 - `json` — value type: `jsonParse`, `jsonEncode`, `jsonField`/
-  `jsonAt`, `jsonFromMapI64(&counts)`. Never build JSON by string
-  concatenation.
+  `jsonAt`, converters `jsonFromMapI64/Str/F64/Bool`,
+  `jsonFromVecI64/Str/F64/Bool`, nested `jsonFromVecVecStr/I64`,
+  `jsonFromMapVecStr/I64` (all take `&collection`); inverse
+  `jsonToMapStr/I64/F64/Bool(&j)` / `jsonToVecStr/I64/F64/Bool(&j)` read a parsed doc back
+  into plain collections (wrong-typed entries skipped), nested
+  `jsonToVecVecStr/I64(&j)` / `jsonToMapVecStr/I64(&j)` for rows and
+  grouped lists. Never build
+  JSON by string concatenation.
 - `fs` — `fsReadOr`, `fsReadLines`/`fsWriteLines`, `fsAppendLine`,
-  path helpers (`fsBase`/`fsDir`/`fsExt`/`fsJoin`).
+  path helpers (`fsBase`/`fsDir`/`fsExt`/`fsStem`/`fsWithExt`/`fsJoin`).
 - `text` — `TextBuilder` (join once, not `+=` chains), `txWords`,
-  `txSlug`, `txTitle`, `txTruncate`, `txWrap`, `txCenter`.
+  `txSlug`, `txTitle`, `txCamel`/`txPascal`/`txSnake`/`txKebab`, `txTruncate`, `txWrap`, `txCenter`.
 - `collections` — `cxUniqueStr`, `cxCountsStr`, `cxTopStr`,
-  `cxChunkStr`, `cxZipStrI64`, `cxSortedStr` (concrete i64/str
+  `cxChunkStr`, `cxInterleaveStr`, `cxRotateStr`, `cxPrefixSumsI64`/`cxDeltasI64`, `cxZipStrI64`/`cxUnzipStrI64`, `cxSortedStr` (concrete i64/str
   variants; generic owned-element helpers are `E_MOVE` in #strict).
 - `csv` — `csvParse`/`csvTryParse`, `csvRow`/`csvWrite`,
   `csvColumnByName` (quoted fields round-trip).
-- `mathx` — `mxPi`/`mxTau`/`mxE` (pub consts, not calls), `mxClampI64`/`mxClampF64`, `mxLerp`, `mxGcd`, `mxApproxEq(a, b)` (eps defaults).
+- `mathx` — `mxPi`/`mxTau`/`mxE` (pub consts, not calls), `mxClampI64`/`mxClampF64`, `mxLerp`, `mxGcd`, `mxApproxEq(a, b)` (eps defaults), `mxMeanF64(xs)`/`mxMedianF64(xs)`/`mxStdDevF64(xs)` (Option, None on empty).
 
 `katcord`/`katgui` exist but are feature-frozen; use only what
 their READMEs show, don't invent API.

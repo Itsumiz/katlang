@@ -35,8 +35,43 @@ Boundary: `docs/INTEROP.md`.
   elements/fields/entries, then the buffer.
 - Map keys (slice 33): `set`/`m[k] = v` move the key in (index
   assign is not an alias — a still-bound key must never be freed by
-  `clear()`); probe keys borrow and fresh owned probes drop after
-  the statement; duplicate-key overwrite, remove, clear, and retain
+  `clear()`); a borrowed `&K`/`&mut K` index-store key is pointed
+  `E_TYPE` in both modes (slice 117 — it used to store the borrow
+  itself and dangle); probe keys borrow and fresh owned probes drop after
+  the statement; borrowed probe arguments accept `&T`/`&mut T`
+  reborrows (slice 99, C `probe_value` reads aggregate refs
+  through -- `&Point` must never reach a collection helper as a
+  raw pointer); array search probes (slice 111) borrow the
+  same way and spill in place after the receiver, never
+  hoisted above it; array/Vec `min`/`max` `str` winners
+  deep-copy on both backends (slice 113 -- LLVM Vec used to
+  alias the element pointer, dangling after Vec drop);
+  array predicate forms (slice 114) lend owned elements
+  &T, copy-param closures retain their copy, find/rfind
+  str winners deep-copy like min/max; array
+  map/filter/fold/partitionPoint (slice 116) keep exact Vec
+  ownership -- map/filter build a fresh Vec (filter copy
+  elements only), fold's acc moves in/through/out and init
+  evaluates after the closure, partitionPoint probes
+  O(log n) elements; array takeWhile/dropWhile/minBy/
+  maxBy/sumBy (slice 118) keep exact Vec ownership --
+  takeWhile/dropWhile build a fresh Vec (copy/str only,
+  str deep-copied, predicate stops at first false),
+  minBy/maxBy return Option<T> copy/str winner deep-copied
+  for str, sumBy lends owned elements &T; owned str keys in
+  minBy/maxBy/sortBy (Vec + array, both backends, slice 119)
+  drop exactly once -- loser/old-best/final-best, sortBy all
+  keys before the key buffer -- while &str keys aliasing
+  elements never drop; array productBy/avgBy (slice 120)
+  lend owned elements &T and allocate nothing -- i64
+  product wraps defined, avgBy incremental f64 mean in
+  Option<f64>;
+  `&"..."` is a lenderless `&str` (slice 100,
+  static storage -- `getOr(k, &"missing")` spills an immutable
+  slot where the helper wants an address, never a writable
+  alias of the literal; `&str` params/fields may default to a
+  literal, `&mut "..."`/`&interp` stay `E_BORROW`);
+  duplicate-key overwrite, remove, clear, and retain
   drop the keys they discard. `keys()`/`clone()` copy only
   copy/str/plain-value keys — owned keys are a pointed `E_TYPE`,
   never a shallow alias of the entries. Compound `m[k] op= v`
@@ -154,11 +189,17 @@ Boundary: `docs/INTEROP.md`.
   not a rounding error.
 - In GC mode (`#nonstrict` anywhere) `kat_drop_ptr` is a no-op and
   the collector owns every block; the registry must not also free.
+  LLVM IR enforces this at emit time: `#nonstrict` drop/retain/free
+  call lines are deleted (set_drop stays -- the collector runs
+  destructors; `kat_gc_free_buf` stays -- manual handles), and
+  `#strict` calls mode-constant `_strict` entries instead.
 
 ### LLVM backend (slices 19-25): conservative GC, drop glue
 
 - Every LLVM runtime/codegen heap allocation goes through
-  `kat_gc_malloc` (16-byte header registry, `llvm_gc.c`;
+  `kat_gc_malloc` (`#strict` IR: the mode-constant
+  `kat_gc_malloc_strict` entry, same impl) (16-byte header
+  registry, `llvm_gc.c`;
   destructors for closure envs/chan handles live in a side
   table keyed by payload, taken on release, removed by the
   sweep, moved by a moving realloc); the
@@ -247,9 +288,13 @@ Boundary: `docs/INTEROP.md`.
   to a 0-byte buffer; pad was O(width^2) with no ceiling),
   bufNew past 256MiB returns -1 (was C OOM exit / LLVM
   segfault) and its internal callers propagate -1.
-  Embedded GC IR must match `llvm_gc.c`:
-  `regen_llvm_gc.py --check` is the guard, and
-  `@_setjmp` carries `returns_twice`. Slice 21
+  No pre-generated GC/stats IR is embedded in
+  `llvm_backend.py` (Clang-23 f0x floats broke clang
+  <= 22; glibc layouts were baked in): `llvm_gc.c` +
+  `llvm_stats.c` compile to cached bitcode with the
+  user's clang at link time, collector entry points keep
+  `noinline` in C, and `regen_llvm_gc.py --check` is the
+  guard. Slice 21
   container-mutation drops and slice 22 temporary drops
   (discarded/borrowed fresh temps, combinator payloads
   that do not survive) keep `allocLive()` at C's numbers
@@ -294,6 +339,34 @@ Boundary: `docs/INTEROP.md`.
   track the receiver (view escape). Checker rejects
   mutating a temporary and storing a view into one, so
   the statement-end drop cannot dangle.
+  Fresh owned results (slice 95, C99; LLVM already
+  tracked them): a match/if expression, an `else`
+  fallback and a `?` unwrap move or construct an owned
+  result exactly like a call, so they spill/drop at
+  every borrow, discarded-statement and match-scrutinee
+  site (one FRESH_OWNED_KINDS list in katc.py); str
+  comparison operands and a field read off a fresh
+  temporary (`mkHolder().s`) drop their base the same
+  way. Places are never in the list: their owner drops
+  them, and the checker rejects moving a borrowed
+  payload/field out, so the statement-end drop cannot
+  dangle or double-free.
+  Variant construction is not a place (slice 96): a unit
+  variant node (`Shape.Dot`, bare `Dot`, `None`) is ident/field
+  shaped but an rvalue, so is_place() excludes it — auto-borrow,
+  generic &T inference and &mut-method receivers all reject it
+  pointedly instead of addressing a temporary (was
+  E_ICE_CODEGEN); `&Shape.Dot` is E_BORROW bind-first. A local
+  shadowing a variant name stays a place.
+  Temp-rooted field/index places (slice 106, C99): a field
+  or element chain rooted in a fresh temporary
+  (`mk().headers.len()`, `mk().inner.items`, `mkArr()[0]`)
+  is addressable only through the spilled base statement
+  temp -- gen_lvalue spills the root (slice 95 pattern) so
+  (*temp).field is the place and the whole base drops once
+  at statement end; foreach over such a place iterates it
+  in situ instead of copying the field out (copy + root
+  drop double-freed). Was E_ICE_CODEGEN on C99 only.
   Shared handles (slice 29, both backends): Chan/Mutex/
   RwLock/Atomic impls carry the registry refcount; every
   copy site retains (decl/assign/return/arg/store/capture
@@ -478,7 +551,12 @@ Boundary: `docs/INTEROP.md`.
   interpolation folds to one string constant on BOTH backends
   (katc.py `const_str`, mirrored in llvm_backend.py), so
   `allocLive()` agrees number-for-number in `#strict`;
-  runtime concat still allocates exactly once per `+`.
+  runtime concat allocates once per `+` on C99, while LLVM
+  fuses a 3+-operand chain (`a + b + c`) into one
+  allocation (perf loop 2026-12-24, same builder as fused
+  interpolation; operands still evaluate left to right,
+  fresh operands drop at statement end, `#strict`
+  `allocLive()` still ends at 0 on both).
 - Lock re-entry (slice 63): both runtimes keep a per-thread
   held-lock list (impl + mode mutex/read/write), checked
   before acquiring. Same-thread Mutex re-entry, RwLock
@@ -630,16 +708,37 @@ Boundary: `docs/INTEROP.md`.
   arguments) on both backends. The C backend spills each
   argument into a `kat_arg_` temp in order (`sequenced_call`)
   because C order is unspecified and gcc goes right to left;
-  closure callee evaluates before its arguments. Calls whose
-  argument is the address of a statement-expression receiver
-  temp (`kat_recv_`) and collection builtin methods still
-  emit direct C calls, so their argument order stays
-  C-chosen -- staged, not claimed. (Binary operands: slice
-  77 below.)
+  closure callee evaluates before its arguments.
+  Collection builtin methods route through `sequenced_call`
+  since slice 96 (receiver pointer first, then arguments;
+  the get/getOr/resize/fill special paths generate key/size
+  before default/fill so hoisted temps keep source order).
+  Slice 112 closed the remaining C-chosen corners: a fresh
+  owned probe (Vec contains/indexOf/find/binarySearch value,
+  join separator, Map key, startsWith/endsWith argument)
+  spills in place instead of hoisting above the statement
+  (hoisting ran it before a fresh receiver, diverging from
+  LLVM), binarySearch/join/index calls sequence receiver
+  then probe/index (join previously evaluated the receiver
+  address twice), and `sequenced_call` no longer bails on a
+  fresh-receiver address `&(kat_recv_N)` -- the pointer temp
+  lives inside the sequenced statement expression, inside
+  the receiver temp's scope, so getOr/insert/set arguments
+  now sequence left to right under gcc too.
+  Slice 96 also fixed `"k" + strOf(trace(2))` evaluating
+  trace twice on C99 (the literal+strOf fusion regenerated
+  an operand already hoisted into a statement temp) and
+  `println(ms.getOr(k, &fallback))` ICE'ing on a double
+  dereference of the &T aggregate result. (Binary operands:
+  slice 77 below.)
 - Binary/interp evaluation order (slice 77): binary operands
   and string-interpolation pieces evaluate left to right on
   both backends, including which panicking operand reports
   first (`a[9] + 10 / z` is the bounds panic everywhere).
+  The LLVM multi-piece interpolation builder and fused
+  concat chains (perf loop 2026-12-24) keep that order:
+  pieces/operands evaluate left to right, then one
+  allocation is filled from them.
   The C backend spills both operands into `kat_bin_` temps
   in source order (`seq_bin`/`seq_values`, memory barrier
   after each spill so gcc cannot sink a load past a later
@@ -653,8 +752,8 @@ Boundary: `docs/INTEROP.md`.
   reading a clobbered length; fresh receivers now always
   spill to the statement-lived late temp (dropped in
   #strict, GC-owned in #nonstrict). Collection builtin
-  method receiver/argument order stays C-chosen (slice 76
-  staging). Also fixed slice 76's loc spill: the file,line
+  method receiver/argument order joined in slice 96.
+  Also fixed slice 76's loc spill: the file,line
   pair rode into sequenced_call as one temp, emitting
   invalid C, so located native builtins (repeat/padStart/
   padEnd/replace) ICE'd on the C backend; loc args now
@@ -733,6 +832,84 @@ Boundary: `docs/INTEROP.md`.
   aggregate monomorphizes on both backends (LLVM's mono scan
   reads `show_type`; it did not before, so `Vec<Wrap<i64>>`
   printed structurally on LLVM while C used the impl).
+- Str lines/isEmpty (slice 92): `s.lines()` / `s.isEmpty()`
+  (and the free forms) are checker-level str methods like
+  split/join, implemented in both runtimes
+  (single-pass `kat_split_into`/`kat_lines_into` on C99
+  since slice 108 and `kat_llvm_split_into`/
+  `kat_llvm_lines_into` on LLVM -- the old count+part(i)
+  rescan was O(n^2) on both, pieces byte-identical incl.
+  UTF-8 snapping, push growth/capacity unchanged) with
+  identical Rust semantics. These builtins borrow their str
+  args: a fresh owned arg spills to a statement temp on C99
+  (`borrow_str` via `temp_if_fresh`) and is tracked on LLVM —
+  before slice 92, C99 `split(mk(), sep)` / `join(xs, mk())`
+  leaked one allocation per fresh str arg.
+- LLVM replace (2026-12-24 perf loop): `kat_llvm_replace`
+  counts and fills hit-to-hit via `strstr` + span `memcpy`;
+  dense hits (windowed average gap < 16 bytes, checked at
+  power-of-two hit counts) restart/fill on the byte loop,
+  since strstr call overhead dominates there. All allocas
+  in the entry block. Semantics byte-identical to C99
+  (non-overlapping, empty/overlong/no-match copy, 256MiB
+  ceiling, one alloc).
+- C99 search/replace/repeat/pad (slice 109): shared
+  `kat_find_sub` jumps first-byte to first-byte via
+  `kat_memchr` (native `memchr`, WASM byte loop; a hit landing
+  exactly on the start offset — dense replace advancing by the
+  pattern length — stays call-free) and verifies with
+  `kat_memcmp` (2-byte patterns inline); `contains`/`indexOf`/
+  `replace` count+fill run on it, replace fills with `memcpy`
+  spans (<=8-byte replacements inline), and `repeat`/`pad`
+  fill by doubling `memcpy` (`kat_fill_repeat`). Semantics,
+  256MiB ceilings and one-allocation shape unchanged on both
+  backends; adversarial dense non-match (`aaaa...` vs `aaab`)
+  is still O(n*lf) worst case, same as before.
+- LLVM case (2026-12-24 perf loop): `kat_llvm_case`
+  (toUpper/toLower) flips 8 ASCII bytes at a time with a
+  SWAR range mask and scalar-flips the tail; any byte
+  >= 128 hands off to the decode/case-map/encode path
+  (Latin/Greek/Cyrillic maps, invalid UTF-8 skipped one
+  byte) and the fast loop re-enters after it. One alloc,
+  semantics byte-identical to C99.
+- C99 case (slice 110): `kat_os_case` matches the LLVM shape —
+  `memcpy` copy-out, 8-byte SWAR ASCII flip (same mask formula,
+  `memcpy` word load/store so alignment/aliasing-safe, WASM
+  included), scalar ASCII tail, byte >= 128 to the existing
+  decode/map/encode path with wide-loop re-entry. One alloc,
+  semantics unchanged; ASCII upper+lower 120KB x50 best
+  29.29 -> 8.35ms, mixed Unicode 36.67 -> 27.34ms
+  (interleaved 21, verified identical output).
+- Bare variant patterns (slice 93): `Circle(r) =>` / `Dot =>`
+  resolve in the checker against the scrutinee enum and are
+  normalized to the qualified `pat_enum` form before codegen,
+  so both backends see identical ASTs and exhaustiveness /
+  duplicate / guard / payload-view rules are exactly the
+  qualified spelling's. Const expansion defers a bare name
+  that names no const (a const of the same name still wins);
+  on a non-enum scrutinee the old bare-name `E_MATCH` is
+  unchanged, and a name that is no variant of the scrutinee
+  is `E_NAME` with did-you-mean -- a bare name never binds
+  or catches all. Bare `Some`/`None`/`Ok`/`Err` follow the
+  same rule (slice 97): the parser tags them Option/Result,
+  but when the scrutinee is a user enum owning that variant
+  name the checker renormalizes to the qualified user-enum
+  pattern; Option/Result scrutinees and enums without the
+  variant keep the wrong-family `E_MATCH`.
+- Bare payload-variant construction (slice 94): `Circle(2.0)`
+  under an expected `Shape` (annotation/parameter/return/
+  assignment/field/element/nested payload) is normalized in
+  the checker to the qualified `Shape.Circle(2.0)` node, so
+  payload/arity/visibility checks and both backends are the
+  qualified spelling's exactly; the payload argument itself
+  is checked against the payload type, so nested bare
+  variants resolve. A local/fn/struct of the same name wins.
+  Slice 103: with no expectation, bare unit and payload
+  variants resolve when exactly one visible enum owns the
+  name (`val d = Dot`); an expected enum wins over ambiguity,
+  several visible owners are pointed `E_NAME` ambiguity, a
+  sole private owner is `E_VIS` like the qualified spelling,
+  and `Some`/`None`/`Ok`/`Err` never resolve this way.
 - The user never sees a raw gcc/clang diagnostic. A C compiler
   rejection of emitted code is wrapped as `E_ICE_CODEGEN` ("this is
   a katc bug, not a problem with your program", Kat span where

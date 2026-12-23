@@ -836,3 +836,980 @@ merge; C qsort is not), zero-sign sequence verified equal
 to input order. Remaining: sortBy merge/radix constant,
 nursery registry-skip; `Map.reserve` remains a main-loop
 API need.
+
+## LLVM Vec.sortBy radix/counting for large keys (2026-12-24, perf loop)
+
+`Vec.sortBy` with i64/f64 keys at len >= 1024 now LSD-radixes
+the indices (11-bit digits, 6 stable passes) instead of
+shell-sorting them with (key, index) compares; keys are first
+rewritten in place as order-preserving u64s (i64 sign flip;
+f64 NaN greatest, -0 == +0, slice 51), so passes just load
+`keys[idx]`. Bool keys at >= 1024 stable counting-partition
+(falses then trues, input order kept). Str keys keep shell
+(strcmp dominates); below 1024 presorted scan / insertion /
+shell are unchanged. Equal keys keep input order everywhere,
+identical to the old stable sort and to C.
+
+Interleaved rounds (alternating order), output verified
+identical every run (sorted + stable asserted inside each
+probe), kat-llvm `-O3 -march=native -flto --gc-sections`,
+loadavg ~1.3-1.6. Each bench includes building the Vec:
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| sortBy i64 key, 20 x 100k structs | 654.34 / 676.51 | 90.22 / 96.67 |
+| sortBy f64 key, 20 x 100k structs | 804.53 / 841.75 | 108.44 / 113.78 |
+| sortBy bool key, 50 x 100k structs | 1373.43 / 1459.67 | 117.92 / 126.73 |
+| sortBy small n=40 x200k (guard) | 534.44 / 617.08 | 536.57 / 616.76 |
+| sortBy already-sorted 200 x 100k (guard) | 468.34 / 905.21 | 450.18 / 778.34 |
+| sortBy str key 20 x 20k (guard) | 340.19 / 359.50 | 339.66 / 355.30 |
+
+Binary size +8 KiB on the i64/f64-key probes (31,128 ->
+39,320 B: transform + radix passes), unchanged for bool/str
+keys. Remaining: nursery registry-skip; `Map.reserve`
+remains a main-loop API need.
+
+## LLVM Vec<str>.sort scan/reverse hybrid (2026-12-24, perf loop)
+
+`Vec<str>.sort()` was plain libc qsort on the unmeasured
+assumption that strcmp dominates the comparator callback.
+C micro first (100k `key%08u` strings, clang -O3
+-march=native): inline bottom-up merge 48.4 ms and
+top-down merge 38.5 both lose to glibc qsort 33.8 on
+random input, so no merge. But glibc qsort has no run
+detection: already-sorted 100k costs it 5.33 ms and
+descending 6.02, where one adjacent scan (stops as soon
+as both orders die, ~2 compares on random data) plus an
+in-place reverse for the non-increasing case costs
+0.35/0.39. LLVM now emits that hybrid: scan, reverse if
+descending, insertion sort below 64, qsort otherwise.
+Ord elements keep plain qsort.
+
+Interleaved rounds (alternating order, 15 rounds),
+output verified identical every run, kat-llvm
+`-O3 -march=native -flto --gc-sections`, loadavg ~0.9.
+Sorted/descending probes sort one 100k Vec 50 times
+(descending re-reverses before each sort); random
+shuffles one 50k Vec in place before each of 30 sorts;
+small builds+sorts 50k Vecs of 40:
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| sort str already-sorted, 50 x 100k | 291.55 / 296.00 | 35.71 / 39.26 |
+| sort str descending, 50 x 100k | 333.43 / 349.25 | 36.96 / 39.07 |
+| sort str random, 30 x 50k (guard) | 561.17 / 588.54 | 563.35 / 582.69 |
+| sort str small, 50k x 40 (guard) | 246.46 / 255.45 | 241.72 / 255.62 |
+
+Binary size unchanged (31,144 B on every probe).
+Remaining: nursery registry-skip; sortBy str keys still
+shell-sort indices (a descending-key reverse there must
+respect stability, unlike Vec<str>); `Map.reserve`
+remains a main-loop API need.
+
+## LLVM Vec.sortBy descending reverse + str-key merge (2026-12-24, perf loop)
+
+`Vec.sortBy`'s presorted scan now also tracks
+strictly-descending keys and reverses the indices in O(n)
+for every key type. Strictness is the stability guard:
+a strictly-descending sequence has no equal keys, while
+descending-with-duplicates falls through to the real sort
+(equal keys keep input order, asserted in tests). Str keys
+at len >= 64 now stable-merge the indices instead of
+shell-sorting them: C micro (keys `k%lu` %5000, shell vs
+merge) measured 13.70 vs 6.39 ms at 20k and 291.28 vs
+95.19 at 100k; `qsort_r` was faster still (6.38/40.97)
+but needs a per-key-type context comparator in IR, so
+merge (same `(key, index)` total order) is what landed.
+
+Interleaved rounds (alternating order, 15 rounds), output
+verified identical every run, kat-llvm
+`-O3 -march=native -flto --gc-sections`, loadavg ~1.3-1.7.
+Probes include Vec build + sortedness check:
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| sortBy str key descending, 20 x 20k | 79.64 / 90.79 | 28.78 / 31.75 |
+| sortBy i64 key descending, 50 x 100k | 274.70 / 289.36 | 122.53 / 136.38 |
+| sortBy str key random, 20 x 20k | 337.46 / 348.54 | 193.83 / 207.82 |
+| sortBy already-sorted (guard) | 447.34 / 725.97 | 473.93 / 736.03 |
+| sortBy small n=40 (guard) | 534.89 / 587.93 | 553.20 / 578.79 |
+
+Sizes unchanged except the sorted-i64 probe +4 KiB page
+(35,216 -> 39,312; scan/reverse code crosses a page).
+Remaining: nursery registry-skip; `Map.reserve` remains
+a main-loop API need.
+
+## LLVM Vec.sortBy str keys: qsort_r measured, rejected (2026-12-24, perf loop)
+
+The str-key merge slice's C micro had glibc `qsort_r` at
+40.97 vs merge 95.19 ms (100k), deferred for want of a
+context comparator. This slice emitted one — a module-level
+(key, index) total-order comparator, GNU `qsort_r` on linux
+triples, merge as fallback — and measured it in the real
+Kat shape. It is neutral: the sort is a minority of
+build + key extraction + permute + check, and the inlined
+merge compare beats the C micro's naive merge. Interleaved
+15 rounds, output verified identical (sorted + stable
+asserted in-probe), kat-llvm `-O3 -march=native -flto
+--gc-sections`, child CPU time (box contended, loadavg
+1.8-5.9, wall unreliable):
+
+| bench | merge best/median cpu ms | qsort_r best/median cpu ms |
+|---|---|---|
+| sortBy str, 30 x 100k pooled keys (#nonstrict) | 1177.7 / 1216.9 | 1191.9 / 1250.0 |
+| sortBy str, 10 x 100k built keys | 841.5 / 928.7 | 821.7 / 888.9 |
+| sortBy str, 20 x 20k built keys | 211.2 / 239.9 | 210.0 / 233.7 |
+| sortBy str small n=40 x200k (guard) | 1983.0 / 2048.3 | 2009.2 / 2069.0 |
+
+Reverted rather than keep a neutral GNU-specific path;
+merge stays for all triples. Lesson: C-micro sort wins do
+not transfer when Kat's surrounding work dominates — the
+remaining sortBy cost is key extraction/permute, not the
+sort algorithm. Remaining: nursery registry-skip;
+`Map.reserve` remains a main-loop API need.
+
+## LLVM Vec.sortBy scratch leak + sorted/descending in place (2026-12-24, perf loop)
+
+LLVM `sortBy` never freed its keys buffer, indices buffer,
+or the old element buffer: `allocLive()` grew +3 per call in
+`#strict` (C frees all three and stays exact), and the
+registry/RSS grew with every call. Now all three are released
+(`kat_gc_free`: strict release, `#nonstrict` no-op for the
+collector). An already-sorted scan hit also skips the
+identity permute (malloc + full copy) and a strictly-
+descending hit reverses elements in place via the
+`Vec.reverse` helper instead of index-reverse + permute;
+both still store `cap = len`, so `capacity()` matches C
+(128 -> 3 after a sorted sortBy, verified), and push-after
+growth is unchanged. Interleaved 15 rounds, output verified
+identical, kat-llvm `-O3 -march=native -flto --gc-sections`,
+loadavg ~1.2-1.9, struct `{score, idx}` probes including
+Vec build each round:
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| sortBy sorted, 100 x 100k | 250.08 / 266.89 | 32.36 / 35.32 |
+| sortBy descending, 100 x 100k | 243.65 / 261.43 | 43.19 / 45.69 |
+| sortBy small n=40 x200k | 610.06 / 634.28 | 255.00 / 264.20 |
+| sortBy random, 20 x 100k (guard) | 88.95 / 93.40 | 94.09 / 96.98 |
+
+The sorted/descending/small wins are mostly the leak: leaked
+buffers faulted fresh pages and bloated the registry hash
+every round. Random pays ~6% for the now-mandatory frees
+(munmap/refault of scratch + old buffer; C pays the same) —
+an in-place cycle permute would remove the fresh-buffer
+alloc/free pair there and is the next sortBy candidate.
+Binary sizes unchanged. Remaining: nursery registry-skip;
+`Map.reserve` remains a main-loop API need.
+
+## LLVM Vec.sortBy in-place cycle permute, gated (2026-12-24, perf loop)
+
+The random-sortBy permute malloc'd a fresh exact buffer,
+copied sequentially, and freed the old buffer. Following
+the index permutation in place (one element temp, visited
+slots marked in the scratch) removes that alloc/free pair,
+but the cycle is a serial dependency chain -- each step
+loads `idxs[j]` to find the next -- so it only wins where
+the fresh buffer dominates. Measured window: 24-32 byte
+elements at len >= 1024, outlined in
+`@kat_llvm_vec_permute` (referencing the helper from a
+16-byte-element sortBy regressed its already-sorted guard
+32 -> 40 ms by caller code layout, so non-window types
+emit the original inline fresh-buffer permute and never
+reference it; the static size estimate only gates speed,
+the helper re-checks the real size and length). Gross
+over-reserve (`cap >= 4*len`) on the in-place paths now
+shrinks for real instead of pinning spare pages; `cap =
+len` / `capacity()` still matches C.
+
+Interleaved 15 rounds, output verified identical,
+kat-llvm `-O3 -march=native -flto --gc-sections`, probes
+include Vec build + sortedness/stability check each round:
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| sortBy random 24B elem, 20 x 100k | 115.41 / 117.87 | 98.74 / 101.35 |
+| sortBy random 32B elem, 20 x 100k | 133.44 / 134.23 | 99.92 / 102.84 |
+| sortBy random 8B elem, 20 x 100k (guard) | 76.32 / 77.79 | 76.40 / 78.39 |
+| sortBy random 16B elem, 20 x 100k (guard) | 94.66 / 97.44 | 94.67 / 97.69 |
+| sortBy random 64B elem, 20 x 100k (guard) | 75.65 / 82.98 | 73.14 / 80.83 |
+| sortBy small n=40 x200k (guard) | 259.45 / 263.95 | 256.50 / 261.55 |
+| sortBy already-sorted, 100 x 100k (guard) | 32.49 / 33.11 | 32.90 / 35.85 |
+| sortBy str key, 20 x 20k (guard) | 192.89 / 198.05 | 193.26 / 197.69 |
+
+Ungated cycle permute for comparison (rejected): 8B
+76.7 -> 110.5, 16B 95.0 -> 127.2, 64B 73.7 -> 104.5,
+n=40 260.9 -> 288.9 ms best. The 24/32B win persists
+over 200 rounds in one process (32B 1300.7 -> 936.9,
+24B 1103.6 -> 868.9 best), so it is not a first-touch
+mmap artifact. Binary sizes unchanged on every probe.
+Remaining: nursery registry-skip.
+
+## LLVM GC nursery registry-skip (2026-12-24, perf loop)
+
+Small `#nonstrict` payloads (<=48 bytes: most strings,
+closure envs, small Vec/Map buffers) no longer pay a
+freelist pop plus a hash-registry insert per allocation.
+They bump/pop fixed 64-byte slots in a bounded nursery
+region (4096 slots, 256 KiB virtual, pages touched only
+to the bump high-water) and skip the registry while
+young. The collector resolves nursery words by slot
+arithmetic -- exact, interior and one-past-the-end --
+dead young slots recycle through a free stack, and
+survivors promote in place into the registry (no moving;
+conservative roots unchanged). A region full of old
+survivors falls back to the freelist/registry path (a
+full-flag keeps live-set builds from paying a doomed
+nursery call per alloc), heap trimming returns an empty
+region, and `bufFree`/`is_live`/`set_drop`/`realloc`
+resolve young slots. `#strict` never allocates there.
+Accounting is unchanged (`gcLive`/`allocLive` count young
+objects from allocation; collections on the GC alloc
+bench stay 390).
+
+Interleaved rounds (alternating order), output verified
+every run, kat-llvm `-O3 -march=native -flto
+--gc-sections`, loadavg ~3 (parallel loops):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| alloc GC #nonstrict, 200k strings (41 rounds) | 8.60 / 9.07 | 7.65 / 7.91 |
+| alloc #strict guard (41 rounds) | 7.39 / 7.55 | 7.65 / 7.85 |
+| live Vec<str> 200k build guard (15 rounds) | 91.18 / 93.26 | 92.94 / 96.04 |
+| churn 200k x ~74B strings guard (25 rounds) | 18.25 / 19.17 | 17.09 / 18.45 |
+
+GC churn lands at strict speed (the registry insert was
+the remaining GC-vs-strict gap); the strict and live-build
+guards pay ~3-4% (runtime text +~1 KiB, hot-path layout;
+inlining the nursery alloc instead measured GC 7.43 but
+strict +5%, so it stays a cold out-of-line helper).
+Binary size unchanged on the alloc probe (23,120 B).
+Remaining: precise GC roots/statepoints; nursery slot
+size-class split (64B slots waste on 12B strings).
+
+## LLVM #strict alloc entry specialization (2026-12-24, perf loop)
+
+Generated `#strict` IR now calls `kat_gc_malloc_strict`,
+which LTO inlines with the mode constant: strict callers
+carry no nursery/collect code (the nursery branch was
+predicted taken in their layout) and `--gc-sections`
+drops the collector from strict binaries. The assembly
+rename touches generated text only -- user string
+literals are untouched. A symmetric `_gc` entry for
+`#nonstrict` measured ~10% slower on the GC alloc bench
+(8.49/8.81 vs 7.71/7.90 best/median ms, 41 interleaved
+rounds: the full nursery/collect/slab impl force-inlined
+into every caller), so `#nonstrict` keeps the generic
+`kat_gc_malloc`.
+
+Interleaved rounds (alternating order, two sessions,
+output verified, kat-llvm `-O3 -march=native -flto
+--gc-sections`, loadavg ~1.1-1.6):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| alloc #strict, 200k strings (41x2) | 7.65-7.68 / 7.90-7.93 | 7.31-7.33 / 7.56-7.63 |
+| alloc GC #nonstrict guard (41x2) | 7.67-7.70 / 7.89-7.93 | 7.67 / 7.84-7.94 |
+| live Vec<str> 200k guard (21x2) | 94.71-95.01 / 98.41-99.61 | 95.57-95.70 / 98.08-98.11 |
+| churn 200k x ~74B guard (31x2) | 17.08-17.19 / 17.62-17.73 | 17.05 / 17.48-17.52 |
+
+Strict alloc ~4-5% faster (recovers the nursery guard
+regression and more); strict alloc binary 23,088 ->
+18,872 B (-4.2 KiB, collector sectioned out). Guards
+neutral. Remaining: precise GC roots/statepoints;
+nursery slot size-class split.
+
+## LLVM one-level recursive inlining (2026-12-24, perf loop)
+
+LLVM's inliner will not inline a function into itself --
+`inlinehint`, `alwaysinline` on the recursive fn, and
+`-mllvm -inline-threshold=10000` all left standalone fib at
+42-44 ms where gcc's recursive inlining gets ~21 ms. So the
+backend now emits, for a small self-recursive fn (<=160 IR
+lines, <=64 allocas, 1-8 self-calls, never `main`), an
+internal `alwaysinline` clone: the original's self-calls go
+to the clone, the clone's self-calls go back to the
+original, and the inliner splices exactly one recursion
+level into every frame. Branching recursion halves its call
+count, and duplicate subcalls LLVM can prove pure get CSE'd
+(fib's two fib(n-3) subtrees become one). Inlining preserves
+semantics for impure bodies -- drops/defers/panics in the
+clone run once per recursive call, exactly as the call did;
+fn-value references keep naming the original; mutual
+recursion is untouched. Binary size unchanged on the fib
+probe (14,728 B, page granularity).
+
+Interleaved rounds (alternating order, output verified every
+run, kat-llvm `-O3 -march=native -flto --gc-sections`,
+loadavg ~1.0-1.7):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| fib(35), constant arg (21 rounds) | 42.41 / 44.53 | 2.89 / 3.23 |
+| fib runtime args, 200 x fib(24+i%5) (15) | 135.21 / 139.10 | 13.86 / 14.52 |
+| ack(3,9) (21) | 29.64 / 30.79 | 27.58 / 28.04 |
+| allocating recursion build(12) x20k (21) | 9.13 / 9.46 | 8.34 / 8.76 |
+| deep linear recursion depth(200k) guard (21) | 0.90 / 1.00 | 0.93 / 1.04 |
+| alloc #strict guard (41) | 7.36 / 7.56 | 7.33 / 7.51 |
+| alloc GC #nonstrict guard (41) | 7.67 / 7.91 | 7.69 / 7.91 |
+| loop guard (21) | 1.81 / 1.90 | 1.81 / 1.91 |
+| live Vec<str> 200k guard (15) | 93.84 / 100.01 | 94.28 / 96.49 |
+
+Honest note: fib(35)'s 15x is partly the constant argument
+plus purity CSE, not raw call overhead -- the runtime-arg
+row (9.7x) is the defensible number, and even that is
+mostly duplicate-subcall elimination, which only pure
+branching recursion gets. Ackermann (no duplicate
+subcalls) gains ~7%, allocating recursion ~8%. The old
+"fib kat-llvm 42.3 vs kat-gcc 19.8" gap is closed and
+reversed on this shape; gcc C fib(35) measured 21.16 ms
+best in the same session.
+
+Also measured and rejected this run: 32-byte nursery slots
+(payload <=16) -- alloc GC neutral (7.68/8.01 -> 7.73/8.04,
+41 rounds; the 512-slot cycle footprint is not the
+bottleneck) and mid-size ~30B churn +25% (13.19/13.74 ->
+16.52/17.48) because 17-48B payloads lose registry-skip.
+A two-class nursery would keep the mid path but buy ~0 on
+the small path, so it is not worth its collector scan cost.
+Remaining: precise GC roots/statepoints; mutual-recursion
+inlining (SCC clone) if a bench ever shows it mattering.
+
+## LLVM mode-specialized release entries (2026-12-24, perf loop)
+
+Same shape as the strict alloc entry, release side:
+generated `#strict` IR renames drop/retain/free/set_drop
+calls to mode-constant `_strict` entries in `llvm_gc.c`
+(no `kat_gc_strict` load/branch per scope exit; set_drop
+skips the nursery probe strict never uses). Deliberately
+not `always_inline` -- force-inlining release into every
+drop-glue loop bloated the vec_strict probe +4 KiB for no
+measured gain; LTO inlines where it pays. `#nonstrict`
+drop/retain/free were pure no-ops (user glue was already
+gated off; only runtime helpers -- map rehash, vec
+shrink/permute, pad, https, spawn entry -- still called
+them), so those call lines are now deleted at assembly;
+set_drop and `kat_gc_free_buf` stay. Semantics identical
+by construction: the deleted callees early-returned.
+
+Interleaved rounds (alternating order, output verified,
+kat-llvm `-O3 -march=native -flto --gc-sections`,
+loadavg ~1.3-1.5):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| alloc #strict 200k (31) | 7.33 / 7.58 | 7.28 / 7.53 |
+| closure churn #strict 200k (31) | 2.43 / 2.72 | 2.36 / 2.52 |
+| vec churn #strict 200k x Vec<str>8 (11) | 140.57 / 143.13 | 140.03 / 141.15 |
+| map churn GC 100k x Map8 (11) | 22.45 / 23.36 | 21.08 / 21.76 |
+| alloc GC guard (31) | 7.71 / 7.88 | 7.67 / 7.91 |
+| vec churn GC guard (11) | 152.36 / 154.31 | 153.21 / 154.88 |
+| live Vec<str> 200k guard (11) | 95.46 / 98.46 | 94.08 / 98.62 |
+
+Small but real where drop/set_drop/rehash-free density is
+high (closure, map); binary sizes unchanged. Remaining:
+precise GC roots/statepoints; mutual-recursion SCC clone.
+
+## LLVM fused interpolation builder (2026-12-24, perf loop)
+
+Multi-piece string interpolation on the LLVM backend used
+to chain concatenations -- `"item-{i}-{j}"` was
+`concat_i64` + `concat` + `concat_i64`, three allocations
+and three drops per string. Decomposing the vec churn
+probe showed the Vec around it was nearly free
+(Vec<i64> push x8: 3.58 ms; Vec<str> of literals: 6.56;
+reserve(8) neutral) while the interpolation alone cost
+146 ms per 1.6M strings. `gen_interp` now evaluates
+pieces strictly left to right (text lengths constant, str
+pieces `strlen`, i64 digits rendered into a stack tmp --
+no `strOf` allocation), then fills ONE malloc with a
+`memcpy`/`i64_copy` per piece. Owned str pieces are
+tracked and dropped at statement end exactly as before,
+spilled so a collecting malloc sees them as roots;
+`allocLive()` after is unchanged (0 in #strict, matching
+C99 byte-for-byte on the check probe incl. INT64_MIN).
+
+Interleaved rounds (alternating order, output verified
+every run, kat-llvm `-O3 -march=native -flto
+--gc-sections`, loadavg ~0.8-1.3):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| `"item-{i}-{j}"` x1.6M #strict (15) | 147.06 / 148.29 | 52.34 / 53.29 |
+| vec churn #strict 200k x Vec<str>8 (15) | 138.75 / 141.31 | 46.40 / 48.14 |
+| `"item-{i}-{j}"` x1.6M GC (15) | 157.13 / 161.74 | 56.09 / 57.22 |
+| vec churn GC 200k x Vec<str>8 (15) | 144.52 / 150.17 | 54.18 / 55.37 |
+| `"hi {name} {i}"` x200k #strict (21) | 18.05 / 19.41 | 7.68 / 8.21 |
+| `"item-{i}"` x200k guard (21) | 7.52 / 8.06 | 7.43 / 7.96 |
+| alloc #strict guard (21) | 7.25 / 7.57 | 7.28 / 7.56 |
+| loop guard (21) | 15.80 / 16.02 | 15.97 / 16.13 |
+| fib runtime guard (21) | 14.02 / 14.55 | 13.83 / 14.93 |
+
+~2.8-3x wherever interpolation has 3+ pieces; the
+2-piece shape was already one allocation and is
+unchanged. Binary size: strs probe 22,976 -> 18,872 B
+(concat helpers sectioned out), vec probe unchanged.
+Also measured this run: mutual-recursion SCC cloning is
+unneeded -- LLVM already inlines mutual pairs one level
+(mutual fib runtime args 13.84/14.06 vs self-recursive
+clone 13.70/14.07 ms; mutual ack 27.37/28.71; non-tail
+mutual count loop-converted, 1.02/1.22 vs self
+1.00/1.27). Remaining: precise GC roots/statepoints;
+concat chains (`a + b + c`) still allocate per `+`.
+
+## LLVM fused concat chains (2026-12-24, perf loop)
+
+`a + b + c` on the LLVM backend allocated per `+` --
+`"item-" + strOf(i) + "-" + strOf(j)` was `concat_i64` +
+`concat` + `concat_i64`, three allocations and three drops
+per string, the same shape fused interpolation removed.
+`gen_bin` now flattens a 3+-operand str chain, evaluates
+operands strictly left to right (literal lengths constant,
+`strOf(i64)` digits into a stack tmp, other operands
+`strlen`), then fills ONE malloc via the shared
+`_emit_fused_str` builder. Fresh owned operands are tracked
+and dropped at statement end exactly as before, spilled so
+a collecting malloc sees them as roots; 2-operand concat
+keeps the `kat_llvm_concat`/`_i64` paths. `#strict`
+`allocLive()` still ends at 0; C99 still allocates per `+`.
+
+Interleaved rounds (alternating order, output verified
+every run, kat-llvm `-O3 -march=native -flto
+--gc-sections`, loadavg ~0.8-1.2, 21 rounds):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| `"item-"+strOf(i)+"-"+strOf(2i)` x400k #strict | 38.22 / 39.24 | 19.87 / 20.25 |
+| `a+b+c+d` runtime strs x400k #strict | 35.47 / 36.93 | 19.34 / 20.05 |
+| `"item-"+strOf(i)+"-"+strOf(2i)` x400k GC | 43.86 / 46.31 | 20.31 / 21.16 |
+| alloc #strict guard (`"item-"+strOf(i)` x200k) | 7.31 / 7.61 | 7.39 / 7.63 |
+| interp `"hi {name} {i}"` x200k guard | 7.45 / 7.80 | 7.58 / 7.85 |
+| loop guard | 15.88 / 16.39 | 15.98 / 16.47 |
+| fib runtime guard | 14.05 / 14.29 | 13.90 / 14.56 |
+
+~1.9x #strict, ~2.2x GC on 4-operand chains; guards
+neutral. Binary size: strict chain probe 22,976 -> 18,872 B
+(concat helpers sectioned out), vars probe 27,072 ->
+22,976 B, GC probe unchanged. Remaining: precise GC
+roots/statepoints.
+
+## LLVM single-pass split/lines (2026-12-24, perf loop)
+
+`split`/`lines` codegen called `count` then `part(i)` per
+piece, and `part(i)` rescanned from the start of the text
+-- plus `substring` strlen of the whole remaining tail --
+so splitting real CSV/log text was O(n^2): 20k fields took
+15 s, 20k lines 38 s. `kat_llvm_split_into` /
+`kat_llvm_lines_into` now walk once (`strstr` per separator,
+`strchr` per line), copying each piece with a bounded
+`kat_llvm_part_copy` that replicates `substring(start, 0, n)`
+UTF-8 snapping exactly without the tail strlen. Vec growth
+and len-incremental push match the old loop, so capacity,
+`allocLive()` (0 after drop in #strict) and GC-visible
+state are unchanged; pieces are byte-identical to C99 on
+the edge probe (empty text/sep, adjacent/trailing/overlapping
+seps, UTF-8 empty-sep snapping, CRLF, lone CR, no final
+newline). C99 still rescans per piece.
+
+Interleaved rounds (alternating order, output verified,
+kat-llvm `-O3 -march=native -flto --gc-sections`,
+loadavg ~2.2):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| split 2k fields x20 #strict (15) | 151.26 / 154.77 | 2.16 / 2.75 |
+| lines 2k lines x20 #strict (15) | 315.46 / 318.20 | 2.37 / 2.88 |
+| split 2k fields x20 GC (11) | 162.78 / 165.90 | 6.13 / 7.00 |
+| `"item-"+strOf(i)` x200k guard (21) | 7.25 / 7.46 | 7.22 / 7.42 |
+
+Single-run large probes (same flags): split 20k fields
+x20 15,057 -> 13.0 ms; lines 20k lines x20 38,221 ->
+17.9 ms. Binary size 27,200 -> 27,208 B. Remaining:
+precise GC roots/statepoints.
+
+## LLVM strstr replace, adaptive density (2026-12-24, perf loop)
+
+`kat_llvm_replace` count and fill loops `strncmp`'d at every
+byte offset and copied non-match bytes one by one. Both
+phases now jump hit-to-hit with glibc `strstr` (vectorized
+search); fill `memcpy`s the span between hits plus the
+replacement. Pure strstr regressed dense text badly
+(`"ab"` x60k: 9 -> 87 ms -- call overhead per 2-byte hit),
+so density is checked at power-of-two hit counts (>= 16,
+window since last check): average gap under 16 bytes
+restarts counting on the old byte loop and fills byte-wise;
+a sparse head turning dense is caught at the next power of
+two. All allocas moved to the entry block -- non-entry
+allocas alone cost the dense path ~18%. Semantics
+unchanged: non-overlapping left-to-right, empty/overlong/
+no-match copies, 256 MiB ceiling, one allocation;
+byte-identical to C99 on the edge probe (overlap, empty
+from, dense, sparse-head/dense-tail, UTF-8 needle). C99
+replace still byte-loops.
+
+Interleaved rounds (alternating order, output verified,
+kat-llvm `-O3 -march=native -flto --gc-sections`,
+loadavg ~1.8):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| replace sparse fox->wolf, 180KB x50 #strict (25) | 21.01 / 21.64 | 9.08 / 9.27 |
+| replace dense ab->xyz, 120KB x50 #strict (25) | 8.99 / 9.24 | 8.43 / 8.64 |
+| replace no-match zebra, 180KB x50 #strict (25) | 42.13 / 47.64 | 2.04 / 2.32 |
+| replace sparse GC (15) | 24.66 / 51.76 | 11.38 / 11.85 |
+| `"item-"+strOf(i)` x200k guard (21) | 7.27 / 7.48 | 7.30 / 7.44 |
+
+Binary size 18,896 -> 18,904 B. Remaining: precise GC
+roots/statepoints; C99 replace/split/lines still byte-loop/
+rescan (core owns katc.py).
+
+## LLVM repeat/pad doubling memcpy (2026-12-24, perf loop)
+
+`kat_llvm_pad` filled the pad run byte-by-byte with an
+`srem` per byte; `kat_llvm_repeat` memcpy'd once per copy.
+Both now seed one pattern copy and double with `memcpy`
+from the already-filled prefix (log2 copies), allocas in
+the entry block. Semantics unchanged, including padStart's
+phase shift when the excess pad is trimmed from the left,
+empty/negative repeat, 256 MiB ceilings, one allocation;
+edge probe byte-identical before/after and vs C99.
+
+Interleaved rounds (alternating order, output verified,
+kat-llvm `-O3 -march=native -flto --gc-sections`,
+loadavg ~0.9, two bench passes agreeing):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| padStart+padEnd 120KB x50 #strict (25) | 44.05 / 44.86 | 5.82 / 6.21 |
+| repeat "ab" x60k, 120KB x50 #strict (25) | 1.15 / 1.30 | 1.21 / 1.30 |
+| repeat "x" x120k x50 #strict (25) | 1.14 / 1.25 | 1.17 / 1.27 |
+| repeat 45B chunk x2700 guard (25) | 1.23 / 1.54 | 1.21 / 1.49 |
+
+Repeat was already memcpy-bound and stays neutral (the
+win is pad, ~7.5x); doubling keeps repeat at log copies
+for tiny patterns. Pad binary 22,976 -> 18,880 B.
+Remaining: precise GC roots/statepoints; C99 pad/replace/
+split/lines still byte-loop/rescan (core owns katc.py).
+
+## LLVM toUpper/toLower ASCII SWAR (2026-12-24, perf loop)
+
+`kat_llvm_case` called `kat_llvm_utf8_decode` +
+`kat_llvm_case_map` per codepoint even for plain ASCII.
+It now flips 8 ASCII bytes at a time with a SWAR range
+mask (branchless `(w|0x8080..)-base` high-bit test,
+formula verified over 400k random words), scalar-flips
+the <8 tail, and hands any byte >= 128 to the existing
+decode/map/encode path, re-entering the fast loop after
+each multi-byte codepoint. Semantics unchanged
+(Latin/Greek/Cyrillic maps, ß/÷/× unchanged, invalid
+UTF-8 skipped one byte, one allocation); edge probe
+byte-identical before/after and vs C99.
+
+Interleaved rounds (alternating order, output verified,
+kat-llvm `-O3 -march=native -flto --gc-sections`,
+loadavg ~2.6, two bench passes agreeing):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| toUpper+toLower 120KB ASCII x50 #strict (25) | 28.76 / 29.52 | 4.33 / 4.66 |
+| toUpper+toLower mixed Unicode 152KB x50 #strict (25) | 50.69 / 51.84 | 43.54 / 44.92 |
+| `"item-"+strOf(i)` x200k guard (25) | 7.28 / 7.60 | 7.29 / 7.68 |
+
+Scalar-only ASCII loop measured 14.9/15.2 ms on the
+first bench; SWAR takes it to ~4.4. Mixed text stays
+bound by the per-codepoint Unicode path. Binary size
+unchanged (22,984 B). Remaining: precise GC
+roots/statepoints; C99 case/replace/pad still
+per-codepoint/byte-loop (core owns katc.py).
+
+## LLVM vec_join single-strlen / stpcpy copy (2026-12-24, perf loop)
+
+`kat_llvm_vec_join` strlen'd every element twice (measure
+pass + copy pass) and memcpy'd separator and element
+separately. The copy phase now memcpy's the separator
+(known length) and `stpcpy`'s each element, which returns
+the end pointer: one strlen + one scan-copy per element,
+same single allocation, alloc count/GC state unchanged.
+`stpcpy` is POSIX; the LLVM backend is linux-only
+(pthread/ucontext already assumed). Semantics unchanged
+(empty vec/elems/separator, unicode); edge probe
+byte-identical vs C99. GC `gcLive()` probe moved 20003 ->
+20004 pre-collect (conservative-scan layout, same effect
+as the replace slice).
+
+Interleaved rounds (alternating order, output verified,
+kat-llvm `-O3 -march=native -flto --gc-sections`,
+loadavg ~1.9):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| 20k short elems join x50 #strict (25) | 12.79 / 14.34 | 9.68 / 11.97 |
+| 200x600B elems join x1000 #strict (25) | 9.82 / 10.08 | 8.36 / 8.64 |
+| 4 elems join x200k guard #strict (25) | 11.35 / 13.63 | 9.04 / 9.85 |
+| 20k short elems join x50 #nonstrict (25) | 21.47 / 25.04 | 17.99 / 19.83 |
+
+Binary 27,208 -> 27,216 B. Remaining: precise GC
+roots/statepoints; C99 join may still double-strlen
+(core owns katc.py, unverified here).
+
+## LLVM substring bounded strnlen (2026-12-24, perf loop)
+
+`kat_llvm_substring` strlen'd the whole string even for
+`substring(big, 0, 12)`. When `len >= 0` and
+`clampedStart + len + 1` cannot overflow, the scan is now
+`strnlen(s, end + 1)`: exact when the real length is at most
+`end`, and when the string is longer the capped length
+`end + 1` leaves every clamp and the UTF-8 snap-end byte
+check deciding identically. Negative `len` ("to the end")
+and overflow-risk start/len keep the full `strlen`.
+Semantics unchanged (clamps, snap, one allocation); edge
+probe byte-identical before/after and vs C99, including
+`INT64_MAX` start/len and negative len.
+
+Interleaved rounds (alternating order, output verified,
+kat-llvm `-O3 -march=native -flto --gc-sections`,
+loadavg ~1.6, two passes agreeing):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| substring(600KB, 0, 12) x2000 #strict (25) | 14.41 / 14.97 | 1.44 / 1.70 |
+| substring(600KB, 300000, 12) x2000 #strict (25) | 14.63 / 15.23 | 8.35 / 8.64 |
+| substring(600KB, 599988, 12) x2000 guard #strict (25) | 14.68 / 15.34 | 15.07 / 15.75 |
+| substring(600KB, 0, 12) x2000 #nonstrict (25) | 15.03 / 15.45 | 1.99 / 2.18 |
+
+Tail slices pay ~3%: glibc `strnlen` is slightly slower
+than `strlen` when the bound covers the whole string.
+Binary 18,888 -> 18,896 B. Remaining: precise GC
+roots/statepoints; C99 substring may still full-strlen
+(core owns katc.py, unverified here).
+
+## LLVM charCount SWAR wide half (2026-12-24, perf loop)
+
+`kat_llvm_char_count` called `kat_llvm_utf8_cont` per byte.
+LLVM auto-vectorized that loop, so a plain 8-byte SWAR loop
+measured 2.3x slower (43.3 vs 18.5 ms on the bench below) and
+was not kept. The landed form: a small scalar wrapper for
+strings under 32 bytes (stays inlinable; the fused SWAR body
+stopped inlining and small-string calls regressed ~60%), and
+a wide half processing four independent 8-byte words per
+iteration -- continuation mask `w & ~(w << 1) & 0x8080..`,
+chars = 32 - popcount of the four masks -- then one word,
+then a scalar tail. Semantics unchanged (non-continuation
+bytes count, invalid UTF-8 included, no allocation); edge
+probe byte-identical before/after and vs C99.
+
+Interleaved rounds (alternating order, output verified,
+kat-llvm `-O3 -march=native -flto --gc-sections`, loadavg
+~2-3; raw benches index a Vec of 64 distinct ~600 KB strings
+so the call cannot hoist, setup included in both sides):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| charCount 600 KB ascii x2000 #strict (11) | 135.89 / 143.31 | 128.80 / 139.08 |
+| charCount 700 KB unicode x2000 #strict (11) | 162.19 / 172.65 | 150.18 / 156.91 |
+| charCount 600 KB ascii x2000 #nonstrict (11) | 137.34 / 141.55 | 107.96 / 112.73 |
+| charCount 16 B x200k guard #strict (25) | 1.07 / 1.32 | 1.07 / 1.54 |
+
+Side effect, honestly separate from raw speed: the inlinable
+wrapper lets LLVM prove repeated `charCount(sameString)` pure
+and hoist it out of a loop (500x charCount of one 600 KB
+string: 19.2/20.8 -> 1.8/2.2 ms, which is hoisting, not
+counting). Binary size unchanged (27,200 B raw bench).
+Remaining: precise GC roots/statepoints; C99 charCount is
+core's katc.py.
+
+## LLVM byteAt/codepointAt bounded strnlen (2026-12-24)
+
+`byteAt`/`codepointAt` strlen'd the whole string for one
+index. Negative i now returns unscanned; small i
+(byteAt < 4096, codepointAt <= 4092) uses
+`strnlen(s, 4096)` -- exact below 4096, capped above it
+where the gate/truncation decisions are identical
+(decode needs ls only for i + n <= ls, n <= 4); larger i
+keeps full strlen. The bound is FIXED, not i + 1 / i + 4:
+a varying bound cannot hoist out of a caller loop and
+measured a tail-index loop at 1.6 -> 275 ms, while the
+fixed bound and strlen are both loop-invariant and hoist
+exactly as the old strlen did (head/tail same-string
+loops neutral below).
+
+Interleaved 25 rounds, output verified, kat-llvm
+`-O3 -march=native -flto --gc-sections`, loadavg ~1.3-1.6.
+Distinct bench indexes a Vec of 64 distinct ~600 KB
+strings (setup included both sides, dominates the after
+number); head/tail reuse one string (hoisting case):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| byteAt+codepointAt distinct 600 KB head x2000 #strict | 59.94 / 68.16 | 31.02 / 33.06 |
+| same #nonstrict | 64.50 / 72.32 | 34.23 / 35.75 |
+| same-string head x20000 guard | 1.51 / 2.04 | 1.50 / 2.07 |
+| same-string tail x20000 guard | 1.46 / 1.73 | 1.46 / 1.65 |
+
+Edge probe byte-identical before/after (negatives, empty,
+INT64_MAX, UTF-8 leads/continuations, 4092/4093/4095/4096
+boundary in the regression test, tail codepoint).
+Sizes unchanged on benches; edge +8 B. Remaining:
+precise GC roots/statepoints; parse_i64 per-digit udiv
+overflow check candidate; C99 byteAt/codepointAt may
+still full-strlen (core owns katc.py).
+
+## LLVM parseI64 digit check (2026-12-24)
+
+`kat_llvm_parse_i64` tested each digit with two signed
+compares and an `and`; now one `sub 48` + `icmp ule 9`
+(the subtracted digit feeds the accumulator). The
+saturation `udiv` by constant 10 stays: the optimizer
+already lowers it to a magic multiply, and a
+fixed-threshold compare (`v > 922337203685477580`, or
+equal with digit above the MAX/MIN remainder 7/8)
+measured 12.26/12.55 -> 14.67/14.91 ms on the long bench
+below and was rejected.
+
+Interleaved 25 rounds, output verified, kat-llvm
+`-O3 -march=native -flto --gc-sections`, loadavg ~1.4.
+Benches index a Vec of 64 distinct numeric strings
+(no hoisting), `total += parseI64(v[i % 64]) & 1023`:
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| 18-digit x300000 #strict | 12.72 / 13.47 | 11.05 / 11.78 |
+| 18-digit x300000 #nonstrict | 12.59 / 13.36 | 11.08 / 11.61 |
+| 4-digit x1000000 #strict | 11.74 / 12.29 | 9.76 / 10.45 |
+
+Edge probe (saturation at MAX/MIN +/-1, leading zeros,
+sign/space/junk, empty, `/`/`:` digit neighbours)
+byte-identical before/after and vs C99. Sizes unchanged.
+Remaining: precise GC roots/statepoints.
+
+## LLVM trim SWAR word skip + direct copy (2026-12-24)
+
+`kat_llvm_trim` strlen'd, scalar-scanned front/back calling
+`kat_llvm_is_space` per byte, then called `kat_llvm_substring`,
+which rescanned (bounded `strnlen`) before copying -- three
+passes over padded input. Now: inline space test (`c == 32` or
+`c - 9 ule 4`), phi loops, direct alloc+memcpy of the trimmed
+span (both boundaries sit next to ASCII space bytes or the
+string ends, so substring's UTF-8 snap was always a no-op
+here). Strings >= 32 bytes go to a wide half that skips
+all-whitespace 8-byte words, four at a time, with a SWAR mask
+(eq-32 haszero mask OR 9..13 range mask; `>= 0x80` aliases
+137..141 excluded via `~w`). Formula verified exhaustively per
+position/byte/fill plus 2M biased random words. Semantics
+unchanged (same six space bytes, one allocation, input
+untouched); edge probe byte-identical before/after and vs C99.
+
+Interleaved 25 rounds, output verified, kat-llvm
+`-O3 -march=native -flto --gc-sections`, loadavg ~1.0-1.3.
+Benches index a Vec of 64 distinct strings (setup included):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| trim 60 KB spaces + abN + 60 KB tabs x2000 #strict | 164.46 / 169.89 | 24.96 / 25.93 |
+| trim 120 KB all spaces x2000 #strict | 155.57 / 162.09 | 24.91 / 25.65 |
+| trim 60 KB pad x2000 #nonstrict | 154.84 / 158.52 | 30.83 / 31.67 |
+| trim 120 KB content guard x500 #strict | 10.81 / 11.73 | 10.12 / 10.96 |
+| trim small x200000 guard #strict | 7.17 / 7.50 | 6.62 / 6.87 |
+
+Binary 27,208 -> 27,200 B. Remaining: precise GC
+roots/statepoints; C99 trim may still scalar-scan + substring
+(core owns katc.py, unverified here).
+
+## LLVM startsWith first-byte gate (2026-12-24)
+
+`kat_llvm_starts_with` strlen'd the whole prefix before
+`strncmp` could look at byte 0, so a 600 KB prefix
+differing at the first byte cost a 600 KB scan to answer
+false. A loop-free first-byte gate now answers the empty
+prefix and byte-0 mismatch inline; everything else keeps
+the old `strlen`+`strncmp` exactly. Scalar-head (16/128 B)
+and chunked `strnlen`/`strncmp` variants were measured
+and rejected: the head loop blocked inlining/LICM (+18%
+long match, +31%..3x on a 100-byte prefix), chunking was
++31% on long match and ~2x on 100-byte prefixes.
+
+Interleaved 25 rounds, output verified, kat-llvm
+`-O3 -march=native -flto --gc-sections`, loadavg ~1.7-2.9.
+Long benches index Vecs of 64 distinct ~600 KB strings
+(setup included both sides, dominates the after number
+on mismatch):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| startsWith 600 KB prefix, mismatch byte 0, x2000 #strict | 93.39 / 98.71 | 62.65 / 66.03 |
+| same #nonstrict | 109.70 / 115.88 | 74.17 / 79.73 |
+| mismatch byte 100 guard x2000 #strict | 94.44 / 101.30 | 97.82 / 103.51 |
+| distinct 600 KB prefix match guard x2000 #strict | 180.08 / 200.14 | 167.64 / 203.63 |
+| short prefixes (match/mismatch) x200000 guard | 3.81 / 3.97 | 2.99 / 3.23 |
+| 100 B prefix match x200000 guard | 3.02 / 3.20 | 3.00 / 3.24 |
+
+Honest cost: with one loop-invariant 600 KB matching
+prefix reused for every call, the gate makes the
+`strlen` conditional so it no longer hoists out of the
+caller loop (84.49/88.21 -> 97.92/102.24 ms); distinct
+prefixes (above) are neutral, and short/medium prefixes
+are neutral-to-faster. Edge probe byte-identical
+before/after and vs C99; binary sizes unchanged.
+Remaining: precise GC roots/statepoints; C99 startsWith
+is core's katc.py.
+
+## LLVM endsWith bounded suffix scan (2026-12-24)
+
+`kat_llvm_ends_with` strlen'd both strings then
+`strcmp`'d the tail, so `endsWith(short, hugeSuffix)`
+scanned the whole suffix to answer false and
+`endsWith(huge, "")` scanned the whole string to answer
+true. A first-byte gate now answers the empty suffix
+inline, `strnlen(suf, ls + 1)` caps the suffix scan (a
+capped `lf = ls + 1` still proves `lf > ls`; `lf <= ls`
+is exact), and `strncmp(tail, suf, lf)` replaces
+`strcmp` since the length is already known.
+
+Interleaved 25 rounds, output verified, kat-llvm
+`-O3 -march=native -flto --gc-sections`, loadavg ~1.9.
+Benches index Vecs of 64 distinct strings (setup
+included both sides):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| endsWith short s, 60 KB suffix, x20000 #strict | 30.07 / 31.03 | 4.21 / 4.58 |
+| same #nonstrict | 33.75 / 35.23 | 6.29 / 6.79 |
+| endsWith 60 KB s, empty suffix, x20000 #strict | 29.67 / 31.23 | 4.05 / 4.45 |
+| short suffixes (match/mismatch) x200000 guard | 4.41 / 4.59 | 4.22 / 4.48 |
+| distinct 30 KB suffix match guard x2000 | 10.66 / 11.34 | 10.84 / 11.51 |
+| 100 B suffix match x200000 guard | 4.60 / 4.88 | 4.57 / 4.84 |
+| loop-invariant 30 KB match guard x2000 | 1.09 / 1.27 | 1.11 / 1.25 |
+
+Edge probe byte-identical before/after and vs C99;
+short-bench binary size unchanged 27,208 B (edge
++8 B). Remaining: precise GC roots/statepoints; C99
+endsWith is core's katc.py.
+
+## LLVM contains/indexOf strchr: measured, rejected (2026-12-24)
+
+Empty-needle gate + single-byte `strchr` instead of
+`strstr` in `kat_llvm_contains`/`kat_llvm_index_of`:
+glibc `strstr` already special-cases both (C micro:
+empty 0.00 ms; 1-char late hit strstr 26.9 vs strchr
+27.4-41.4 ms). Kat interleaved 25, verified, kat-llvm
+`-O3 -march=native -flto --gc-sections`: 1-char late
+6.32/6.63 -> 8.23/8.67 ms, 1-char miss 6.47/7.50 ->
+8.21/9.03, short 2.07/2.31 -> 2.81/3.44, two-char
+guard 7.51/8.11 -> 10.26/11.60, empty/long neutral.
+Reverted; plain `strstr` stays. Do not retry without
+a different libc.
+
+## LLVM Map<str> key eq strcmp handoff (2026-12-24)
+
+Map probe equality was an inline byte loop for the
+whole key (short keys avoid a `strcmp` PLT call), so
+long keys compared byte-by-byte. The loop now hands
+off to vectorized `strcmp` after 16 equal bytes (it
+rescans those 16, trivial); mismatch/NUL inside the
+head never pays the call. Semantics identical.
+
+Interleaved 25 rounds, output verified, kat-llvm
+`-O3 -march=native -flto --gc-sections`, loadavg
+~1.9-2.2. Benches index Vecs of 64 distinct query
+strings (setup included both sides):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| Map getOr 2000 B keys hit x20000 #strict | 111.16 / 112.94 | 89.94 / 91.18 |
+| same #nonstrict | 112.23 / 124.70 | 90.18 / 90.92 |
+| Map getOr 60 B keys hit x100000 #strict | 18.91 / 19.19 | 14.86 / 15.14 |
+| Map getOr 2000 B keys miss guard x20000 | 87.37 / 88.73 | 87.64 / 88.13 |
+| Map getOr short keys guard x200000 | 4.02 / 4.18 | 3.65 / 3.82 |
+
+Miss stays hash-bound (FNV-1a over the long key is
+the remaining cost; changing it would break C99
+slot-order parity). Edge probe (keys at 15/16/17 B
+handoff boundary, 2000 B tail-differing, UTF-8)
+byte-identical before/after and vs C99; short-bench
+binary +8 B. Remaining: precise GC roots/statepoints.
+
+## LLVM Vec reverse word swaps + small-side rotate memmove (2026-12-24)
+
+`reverse()` swapped through three runtime-size `memcpy`
+calls per pair; 8-byte elements already folded to a
+vectorized loop via the call-site constant size, but
+16-byte elements did not. A shared reversal-range helper
+now has index loops with 8/16-byte load/store swaps
+(generic memcpy loop for other sizes; a pointer-induction
+8-byte loop measured 2x slower). `rotateLeft/Right`
+triple-reverses (~len swaps, both-ends access); when the
+smaller side is <= 64 KiB it now branches to an
+out-of-line memmove path (stack tmp <= 8 KiB, registered
+heap tmp above, freed before return). The branch-only
+dispatcher matters: inlining the memmove paths into
+`vec_rotate` stopped it inlining into callers, `%size`
+stopped being a call-site constant, and large-k triple
+reversal regressed 6.8 -> 17.1 ms; an out-of-line
+reversal loop with runtime bounds does not vectorize
+either, and a 400 KiB heap-tmp rotate-by-half measured
+8.5 ms (alloc/page faults) vs 6.9 inlined triple.
+
+Interleaved 25 rounds, output verified, kat-llvm
+`-O3 -march=native -flto --gc-sections`, loadavg ~0.8:
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| rotateLeft/Right(1) pair, 100k i64, x100 #strict | 9.52 / 9.86 | 4.54 / 4.95 |
+| rotateLeft/Right(100) pair, 100k i64, x100 | 6.43 / 6.84 | 4.64 / 4.87 |
+| rotateLeft/Right(1) pair, 100k Pair(16B), x100 | 26.40 / 27.12 | 8.19 / 8.60 |
+| reverse 100k Pair(16B) x200 #strict | 14.36 / 14.77 | 10.47 / 10.90 |
+| reverse 100k i64 x200 guard | 4.26 / 4.47 | 4.28 / 4.49 |
+| reverse 100k i64 x200 #nonstrict guard | 4.97 / 5.31 | 5.04 / 5.23 |
+| rotateLeft(50000) 100k i64 x200 guard | 6.98 / 7.36 | 6.93 / 7.31 |
+| reverse 100k Triple(24B) x200 guard | 25.83 / 26.86 | 25.64 / 26.64 |
+| reverse 100k bool x200 / 16 i64 x200000 guards | 1.48 / 0.98 | 1.46 / 0.97 |
+
+Edge probes (empty/singleton, str/Pair/Triple
+reverse+rotate, heap-tmp rotate of 2000 i64, allocLive)
+byte-identical before/after and vs C99, #nonstrict under
+KAT_GC_STRESS; rotate bench binary +8 B. Remaining:
+precise GC roots/statepoints.
+
+## LLVM shuffle/randomI64 single-draw bounded random (2026-12-24)
+
+`vec.shuffle()` called the generic `randomI64(0, i)` per
+step: 2x glibc `rand()` plus a 64-bit `urem`. Measured
+decomposition: inlining the draw alone was neutral (LTO
+already inlined it) and replacing `urem` with Lemire
+multiply-high alone was ~1% -- glibc `rand()` itself
+(~25 ns/call, locked) is the cost. Span <= 2^31 now takes
+one `rand()` with `j = (r1 * span) >> 31` (high bits,
+bias < span / 2^31); larger spans keep two draws with
+`mulhu(r << 1, span)` (`r << 1` because `rand()` is
+31-bit, so `r < 2^63`). `randomI64` uses the identical
+draw, so shuffle stays Fisher-Yates via the same bounded
+random; the seed is still time^pid and no deterministic
+sequence is promised (C99 keeps 2x `rand()` + modulo --
+observable semantics, bounds and distribution, match).
+Seed check hoisted before the shuffle loop, only when
+len > 1 (empty/singleton still never seed).
+
+Interleaved 15 rounds, output verified (permutation sums
+/ in-range counts / distribution buckets), kat-llvm
+`-O3 -march=native -flto --gc-sections`, loadavg ~1.1-1.5
+(parallel loops building; medians noisy, bests stable):
+
+| bench | before best/median ms | after best/median ms |
+|---|---|---|
+| shuffle 100k i64 x50 #strict | 356.73 / 387.15 | 167.61 / 197.87 |
+| same #nonstrict | 362.86 / 390.39 | 194.24 / 199.32 |
+| shuffle 100k Pair(16B) x50 | 357.78 / 398.80 | 196.44 / 200.83 |
+| shuffle 100k Triple(24B) x50 | 390.19 / 393.99 | 198.65 / 203.04 |
+| shuffle 16 i64 x200000 | 316.47 / 331.80 | 127.77 / 188.06 |
+| shuffle 10k str x200 | 138.24 / 215.02 | 84.46 / 111.72 |
+| randomI64(0,99999) x5M | 273.81 / 278.25 | 140.52 / 141.76 |
+| randomI64(0,5) x600k buckets | 34.53 / 36.87 | 17.79 / 18.51 |
+
+Edge probes (empty/singleton, i64/Pair/str/bool
+permutation, swapped/negative/full-range randomI64,
+600k-draw distribution buckets) identical before/after
+and vs C99 on deterministic lines, #nonstrict under
+KAT_GC_STRESS; binary size unchanged 27,232 B. Remaining:
+precise GC roots/statepoints; a private PRNG would go
+faster still but changes RNG design/threading -- not a
+perf-loop call.

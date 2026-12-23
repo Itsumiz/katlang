@@ -116,7 +116,7 @@ class LenEval52(unittest.TestCase):
                                timeout=60)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("E_NAME", r.stderr)
-            self.assertIn("fixed arrays have only len()",
+            self.assertIn("fixed array methods: len/clone/",
                           r.stderr)
             self.assertNotIn("impl [i64;2]", r.stderr)
 

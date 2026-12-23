@@ -11,12 +11,20 @@ reverse, so a fully strict program pays for no runtime it didn't ask
 for (see `docs/INTEROP.md`, `SPEC.md`, `INVARIANTS.md`).
 
 **Status: working prototype — not production-ready.** The compiler
-(`katc`, written in Python) transpiles Kat to C99 and invokes clang/gcc.
-That makes native binaries genuinely C-speed, and WASM works via
-`clang --target=wasm32`. It is not a native-code compiler yet, there is no
-package manager yet. Compiled programs are standalone native binaries
-(libc/libm only, no Python/interpreter at runtime; `--static` for a fully
-static Linux binary).
+(`katc`, written in Python) has two backends: C99 transpiled and
+compiled by clang/gcc (the default), and an opt-in LLVM IR backend
+(`katc build file.kat --target llvm`, Linux today; macOS/Windows/WASM
+LLVM targets are pointed `E_TOOLCHAIN` errors, use the C99 cross
+targets there). That makes native binaries genuinely C-speed, and
+WASM works via `clang --target=wasm32`. There is a package manager
+(`katpkg`: registry, git and tarball dependencies, `kat.lock` pins
+verified on reinstall) and traits with generic bounds. Compiled
+programs are standalone native binaries (libc/libm only, no
+Python/interpreter at runtime; `--static` for a fully static Linux
+binary). Still open before anyone should call this production:
+precise GC roots/statepoints (the collector is conservative today),
+per-OS LLVM layouts, concurrent GC marking, and self-hosting the
+compiler in Kat.
 
 ## Quick start
 
@@ -84,7 +92,10 @@ payload variants), fixed arrays `[T; N]`, references `&T` / `&mut T`,
 generic types `Pair<A, B>`, heap collections `Vec<T>` / `Map<K, V>` /
 `Chan<T>`, `Option<T>` / `Result<T, E>`, `Mutex<T>`, function types
 `fn(T) -> U`, and `AtomicI64`.
-`i64` widens to `f64` automatically. No traits/interfaces yet.
+`i64` widens to `f64` automatically. Traits exist
+(`trait`/`impl Trait for Type` with generic bounds; builtin
+`Eq`/`Ord`/`Hash`/`Clone`/`Default`/`Error`/`Iterator`/`From`/`Display` —
+see the traits section below).
 `void` is only a function return type — never a variable, parameter,
 field, or array element. A struct may hold a later-declared struct or a
 fixed array of structs (emission is dependency-ordered), and may hold a
@@ -152,7 +163,13 @@ val label = match c {
 ```
 
 Patterns are literals (`-5`, `0x10`, `true`, `"go"`), `Enum.Variant`,
-`Enum.Variant(name)` to bind a payload for the arm (a view into the
+`Enum.Variant(name)` to bind a payload for the arm — or bare
+`Variant` / `Variant(name)`, resolved against the matched enum
+(slice 93) — and construction mirrors it: bare `Circle(2.0)`
+builds one where a `Shape` is expected (slice 94) and also
+with no expectation when only one enum owns the name
+(`val d = Dot`, slice 103; ambiguous names point at the
+qualified spelling), same as `Shape.Circle(2.0)` — (a view into the
 matched value: copy payloads copy, owned payloads read in place —
 moving one out is a partial-move error, and the matched variable
 cannot be mutated or moved under the binding; `Enum.Variant` or
@@ -167,7 +184,9 @@ the exact pattern, with the missing variants named. `Option` and
 `Result` match too (slice 58), with bare constructor patterns:
 `match o { Some(x) => ..., None => ... }`,
 `match r { Ok(v) => ..., Err(e) => ... }` (qualified
-`Option.Some(x)` also works) — bindings are payload views like enum
+`Option.Some(x)` also works; a user enum may own those names too —
+`enum Shape { None, Dot }` matches bare `None =>`, slice 97) —
+bindings are payload views like enum
 arms, so an owned payload cannot move out in `#strict`. Expected
 types flow into if/match arms and array elements (slice 59):
 `val o: Option<i64> = if c { None } else { Some(1) }` and
@@ -254,7 +273,9 @@ element they return a `&elem` view tied to the Vec's loan. `Map<K, V>`
 `impl Eq` — slice 33): `set get getOr has remove len isEmpty clear
 keys values clone`, indexing reads (panic if missing) and assigns
 (insert/update; the key moves in like `set`, probe keys borrow and a
-fresh probe drops after the statement). Compound assignment
+fresh probe drops after the statement; probe arguments accept a
+`&str` reborrow directly, slice 99 — `m.has(k)` with `k: &str`
+needs no clone). Compound assignment
 `m[k] op= v` (slice 55, incl. `m[k]++`) borrows the key, updates in
 place, and inserts `clone(key)` from the zero value when missing —
 `counts[w] += 1` over a borrowed `w` just works in `#strict`;
@@ -278,6 +299,11 @@ the read-only counterparts (same lending, any value type):
 `any`/`all` short-circuit, empty Map is `any=false` / `all=true` /
 `count=0`, no `var` receiver needed. `forEach(|k, v| { ... })`
 runs a void block per entry for effect only (same lending).
+`capacity()` is allocated table slots (`>= len`); `reserve(n)`
+guarantees `n` more new keys insert without rehashing (table
+grows at 70% load; tombstones reclaimed), `shrinkToFit()`
+rehashes to the smallest table for `len` (empty frees it);
+both need a `var` receiver.
 `for k, v in m { ... }` (slice 56) iterates entries directly
 (hash-slot order; `k`/`v` read-only views in `#strict`, Map
 loaned for the loop, break/continue/return work).
@@ -309,6 +335,7 @@ val total = xs.sum()  // i64/f64, 0 when empty; product() is 1 when empty
 val csv = words.join(",")  // Vec<str> -> str, one allocation
 val folded = xs.fold(0, |acc, x| acc + x)  // accumulator type = init type; init moves in, owned elements lent &T
 val head = xs.take(2)  // fresh Vec of first n (n clamped 0..len); drop(n) skips n; slice(lo, hi) is lo..hi, bounds clamped, hi<=lo empty; copy/str elements, str deep-copied
+val part = xs[1..3]  // range-index (slice 104): xs[lo..hi]=slice, xs[lo..]=drop, xs[..hi]=take, xs[..]=clone; Vec only, bounds clamp
 val run = xs.takeWhile(|x| x < 5)  // fresh Vec of leading run predicate accepts; dropWhile keeps from first reject on; predicate stops at first false; copy/str elements
 xs.dedup()  // remove consecutive duplicates in place (sort() first for all); i64/f64/bool/str, needs var
 xs.retain(|x| x > 0)  // in-place filter, any element type; removed dropped in #strict, needs var
@@ -442,8 +469,14 @@ val gone = xs.swapRemove(0)  // O(1) remove: last element fills the hole, order 
 xs.rotateLeft(1)  // rotate in place, n wraps modulo len (negative = other way); rotateRight(n) mirrors; any element type, needs var
 val lastAt = xs.lastIndexOf(2)  // last matching index, -1 absent; i64/f64/bool/str (indexOf is first match)
 val twos = xs.countOf(2)  // how many elements equal 2, 0 absent; same element restriction
+val twos2 = xs.count(2)  // value form: count/find/rfind/position/rposition take a value (== match) or a closure
+val firstTwo = xs.find(2)  // Option<i64>, first equal element; position(2) is Option<i64> index, rfind/rposition scan from the end
 val isPre = xs.startsWith([1, 2])  // prefix test vs Vec<T>, borrowed not moved; empty true, longer false; endsWith mirrors
 val copy = xs.clone()  // fresh owned Vec<T>, independent of xs; elements clone (str deep-copied, owned via impl Clone)
+val arr: [i64; 3] = [10, 20, 20]  // fixed arrays read/search like Vec (slice 111)
+val has20 = arr.contains(20)  // also indexOf/lastIndexOf/countOf/count/find/rfind/position/rposition
+val head = arr.first()  // last()/get(i) mirror; isEmpty() is always false ([T; 0] cannot be declared)
+val arrMin = arr.min()  // Option<i64>; max/sum/product/avg mirror Vec exactly (slice 113)
 ```
 
 `impl Type { ... }` works for structs, enums, and generic types
@@ -728,8 +761,13 @@ never narrows (`x += 1.5` on an `i64` is a type error).
 - `&x` borrows immutably; `&mut x` borrows mutably (`var` only).
   Function parameters declare which they take: `fn f(s: &str)` borrows,
   `fn f(s: str)` consumes. Call sites **auto-borrow**: `greet(who)`
-  passes `&who` for you (explicit `&who` still accepted). `&mut`
-  stays explicit at the call site — mutation is visible:
+  passes `&who` for you (explicit `&who` still accepted). Only
+  temporaries auto-borrow too: `show(Point { x: 1, y: 2 })`,
+  `area(Shape.Dot)`, `show(makePoint())` spill to a statement
+  temp dropped at the semicolon — but a borrow carried out of
+  the call cannot be stored past the statement (`val q =
+  id(makeStr())` is a pointed `E_BORROW`; bind a `val` first).
+  `&mut` stays explicit at the call site — mutation is visible:
   `bump(&mut n)`, and `bump(n)` is a pointed error.
 - While a mutable borrow lives, the owner cannot be used or moved.
   While any borrow lives, the owner cannot be moved, mutably borrowed,
@@ -980,7 +1018,8 @@ with copying evacuation.
 Flat builtin names (no namespaces yet); real OS calls in the generated C
 runtime (POSIX + Win32/Winsock conditional code), safe stubs on WASM.
 See `examples/native.kat`. The pure string helpers also work as methods
-— `s.trim().toUpper()`, `s.contains(x)`, `s.split(",")`, `s.len()` are
+— `s.trim().toUpper()`, `s.contains(x)`, `s.split(",")`, `s.lines()`,
+`s.isEmpty()`, `s.len()` are
 sugar for the free calls, receiver borrowed, never moved — while
 file/env/process builtins stay free functions (`s.readFile()` is an
 error that lists the real str methods).
@@ -990,7 +1029,7 @@ error that lists the real str methods).
 | args/env/process | `argCount() arg(i) envGet envHas envSet cwd() pid() osName() exit(code) exec(cmd)->i64` (`exec` returns the child's exit code — signal death is `128+signum`, `-1` if the shell cannot spawn) |
 | files/stdio | `readFile writeFile appendFile fileExists deleteFile readLine() eprint eprintln` (missing file reads as `""`, writes return `bool`) |
 | time/random | `nowMs() monotonicMs() sleepMs(ms) randomI64(lo,hi)` |
-| strings | `contains startsWith endsWith indexOf(s,sub) replace(s,from,to) repeat(s,n) substring(s,start,len) toUpper toLower trim parseI64 parseF64 charCount(s) codepointAt(s,byte_i)` |
+| strings | `contains startsWith endsWith indexOf(s,sub) replace(s,from,to) repeat(s,n) substring(s,start,len) toUpper toLower trim parseI64 parseF64 charCount(s) codepointAt(s,byte_i) isEmpty(s) lines(s)->Vec<str>` (`lines` splits at `\n`/`\r\n`, no trailing empty line, `""` has zero lines) |
 | TCP | `tcpConnect(host,port) tcpListen(port) tcpAccept(fd) tcpPort(fd) tcpSend(fd,msg) tcpRecv(fd,max) tcpClose(fd)` — handles are `i64`, `-1` on error |
 | UDP | `udpBind(port) udpConnect(host,port) udpSendTo(fd,host,port,msg) udpRecvFrom(fd,max) udpFromHost() udpFromPort() bufUdpSendTo(fd,buf,n,host,port) bufUdpRecv(fd,buf) fdClose(fd)` — datagrams, same `i64` fd handles; `udpConnect` is a connected socket so `tcpSend`/`tcpRecv`/`bufSend`/`bufRecv` work on it; `udpFromHost`/`udpFromPort` read the last datagram's sender (`""`/`-1` before any) |
 | binary buffers | `bufNew(cap) bufFree bufCap bufGet bufSet bufRecv(fd,buf) bufSend(fd,buf,n) bufSendPart(fd,buf,off,n)` — binary-safe (NUL bytes ok), manually freed, bypass GC |
@@ -1124,7 +1163,17 @@ inferred), indexing read/write/`+=`/`++` through places (locals,
 `&array`/`&mut array`, struct fields, nested arrays, temporaries
 like `make()[i]`), by-value params/returns, array struct fields,
 `Vec<[T; N]>`, `len()`/`a.len()` (compile-time N, argument runs exactly once, slice 52; fresh-temp spills in conditional/repeated contexts evaluate in place, slice 53),
-for-in (value and index+value), deep `==`/`!=`, C-matching
+for-in (value and index+value), read/search methods
+(isEmpty/first/last/get/contains/indexOf/lastIndexOf/countOf/
+count/find/rfind/position/rposition, slice 111; aggregates
+min/max/sum/product/avg, slice 113; predicate any/all/
+forEach and count/find/rfind/position/rposition(|x| ...),
+slice 114; order isSorted/binarySearch/reverse/swap,
+slice 115; transform map/filter/fold/partitionPoint to a
+fresh Vec / moved accumulator, slice 116; takeWhile/
+dropWhile/minBy/maxBy/sumBy mirror Vec, slice 118;
+productBy/avgBy mirror Vec, slice 120),
+deep `==`/`!=`, C-matching
 out-of-bounds panic, and Option<T>/Result<T, E> (slice 5):
 Some/None/Ok/Err, isSome/isNone/isOk/isErr, unwrap/expect
 (C panic messages), unwrapOr/okOr/ok()/err()/flatten/
@@ -1147,7 +1196,8 @@ open-addressing table exactly — same FNV-1a/splitmix64 hash,
 linear probing, tombstones, growth at load > 0.7 from cap 16
 doubling, so `keys()`/`values()` slot order matches C.
 `Map.new()`/`mapNew<K, V>()`, set/get/getOr/has/remove/len/
-isEmpty/clear/keys/values/clone/extend, `len(map)`, indexing
+isEmpty/clear/keys/values/clone/extend/capacity/reserve/
+shrinkToFit, `len(map)`, indexing
 read (missing key panics `Map key not found`, exit 101) and
 assign (insert/update), field-of-value places (`m[k].field`),
 `&Map`/`&mut Map` and by-value params/returns, Map struct
@@ -1281,7 +1331,8 @@ on this backend.
 Vec statistics (slice 18): the whole plain + `*By` family
 (avg/variance/.../nonileRatio, avgBy/.../nonileRatioBy)
 collects f64 keys in receiver order and runs one runtime
-dispatch generated from `llvm_stats.c`, mirroring C's
+dispatch in `llvm_stats.c` (compiled at link time),
+mirroring C's
 formulas, NaN/inf poisoning and None conditions exactly;
 sorted-family `*By` closures never run when len/q already
 fails, like C.
@@ -1427,6 +1478,18 @@ receivers spill to a statement temp that drops at
 statement end / abrupt exit / per while-condition
 iteration — `allocLive()` stays flat where it leaked
 ~1 allocation per iteration.
+Fresh owned results (slice 95): match/if expressions,
+`else` fallbacks and `?` unwraps nobody binds
+(`println(match t { Named(n) => n + "" })`), str
+comparison operands (`mk() == mk()`) and field reads
+off a fresh temporary (`mkHolder().s`) drop at
+statement end on C99 like they already did on LLVM.
+Evaluation order (slice 96): collection builtin methods
+evaluate receiver then arguments left to right on C99
+(gcc ran `xs.insert(trace(1), trace(99))` right to
+left), `"k" + strOf(x)` evaluates `x` exactly once
+(it ran twice), and `println(ms.getOr(k, &fallback))`
+no longer ICEs on a double dereference.
 Shared-handle refcounting (slice 29, both backends):
 `Chan`/`Mutex`/`RwLock`/`Atomic` impls are refcounted
 like closure envs — every copy retains (alias, param,
@@ -1547,8 +1610,11 @@ sorted; derived ordering (`sort`/`isSorted`/`binarySearch`,
 NaN greatest, while direct `<`/`==` stay IEEE. Same slice:
 the WASM runtime shim gained `memmove`/`memcmp` — any Vec
 program was `E_ICE_CODEGEN` on `--target wasm` before.
-`regen_llvm_gc.py` regenerates the embedded
-GC IR from `llvm_gc.c` (`--check` guards staleness).
+The GC/stats runtime (`llvm_gc.c`/`llvm_stats.c`) is
+compiled to cached bitcode by the user's clang at link
+time — no pre-generated IR is embedded (the old Clang-23
+embedding broke clang <= 22); `regen_llvm_gc.py --check`
+guards against re-embedding.
 All 16 examples build on this backend now.
 Not yet: precise GC statepoints, non-Linux LLVM cross
 targets — pointed `E_TOOLCHAIN` errors, and the C99

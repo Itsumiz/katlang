@@ -135,7 +135,8 @@ failed[: msg]`, exit 101.
     // Cfg {}, Cfg(), Cfg(80), Cfg(port: 80) all work; default
     // evaluated fresh per construction in the defining file's
     // scope (owned defaults never shared); borrow fields take
-    // no default (E_BORROW); omitting a bare field is E_STRUCT.
+    // no default (E_BORROW) except &str = "anon" (slice 100);
+    // omitting a bare field is E_STRUCT.
 
     impl Point {
         fn dist2(self) -> i64 { return self.x * self.x + self.y * self.y }
@@ -149,6 +150,7 @@ failed[: msg]`, exit 101.
     enum Shape { Circle(f64), Rect(f64), None }
     val c = Color.Red
     val s = Shape.Circle(1.5)
+    val s2: Shape = Circle(1.5)  // bare payload ctor when expected type is known (slice 94)
     // One payload per variant; several values -> struct payload.
     // Payloads are owned values, never references.
 
@@ -195,6 +197,10 @@ addable/copy) verified per instantiation, E_GENERIC diagnostic.
                             // shuffle reverse map filter contains
                             // indexOf insert remove first last
     println(xs[0])          // indexing read/write, bounds-checked
+    println(xs[0..2])       // range-index (slice 104): xs[lo..hi] =
+                            // slice, xs[lo..] = drop, xs[..hi] = take,
+                            // xs[..] = clone; bounds clamp, fresh Vec;
+                            // Vec only (str: substring(s, start, len))
     for x in xs { println(x) }
     val doubled = xs.map(|x| x * 2)
     val big = xs.filter(|x| x > 1)
@@ -234,6 +240,29 @@ addable/copy) verified per instantiation, E_GENERIC diagnostic.
                               // scalar/str (indexOf = first)
     val twos = xs.countOf(2)  // how many elements equal 2,
                               // 0 absent; scalar/str
+    val twos2 = xs.count(2)   // value form == countOf; find/
+                              // rfind(v) -> Option<T>, position/
+                              // rposition(v) -> Option<i64> index;
+                              // closure arg = predicate form
+    // fixed arrays [T; N] read/search like Vec (slice 111):
+    // isEmpty/first/last/get(i)/contains/indexOf/lastIndexOf/
+    // countOf/count/find/rfind/position/rposition (value
+    // forms; closure arg = predicate form, slice 114,
+    // plus any/all/forEach -- Vec semantics, owned &T)
+    // aggregates min/max/sum/product/avg mirror Vec (113)
+    // order isSorted/binarySearch/reverse/swap mirror Vec (115)
+    // map/filter/fold/partitionPoint mirror Vec (116):
+    //   a.map(|x| x * 2) -> Vec<U>, a.filter(|x| x > 0) -> Vec<T>
+    //   (copy elems only), a.fold(0, |acc, x| acc + x),
+    //   a.partitionPoint(|x| x < 2) -> i64 boundary
+    // takeWhile/dropWhile/minBy/maxBy/sumBy mirror Vec (118):
+    //   a.takeWhile(|x| x < 4) / a.dropWhile(|x| x < 4) -> Vec<T>
+    //   (copy/str elems, predicate stops at first false),
+    //   a.minBy(|x| x.score) -> Option<T> (first wins ties),
+    //   a.sumBy(|x| x.score) -> i64/f64 key sum, any elem
+    // productBy/avgBy mirror Vec (120):
+    //   a.productBy(|x| x.score) -> i64 (wraps) / f64,
+    //   a.avgBy(|x| x.score) -> Option<f64> incremental mean
     xs.sortBy(|p| p.score)    // stable sort by key (computed once
                               // per elem); i64/f64/bool/str key,
                               // any elem type; needs var
@@ -494,9 +523,15 @@ Use after move = E_MOVE. Reassigning a var reinitializes it.
     fn eat(name: str) { }      // consumes (moves)
     greet(who)                 // auto-borrow at call site
     greet(&who)                // explicit also accepted
+    show(Point { x: 1, y: 2 }) // temporary auto-borrows too:
+                               // statement temp, drops at ;
     bump(&mut n)               // &mut ALWAYS explicit; bump(n) errors
+                               // &mut temporary errors: bind a var
 
 Rules:
+- A borrow of a temporary (id(makeStr())) cannot be stored past
+  the statement (val/assign/return/match-yield = E_BORROW); use
+  it within the statement or bind the value to a val first.
 - While a &mut borrow lives, owner cannot be used/moved.
 - While any borrow lives, owner cannot be moved, &mut-borrowed,
   or assigned (including fields/elements).
@@ -636,8 +671,13 @@ only, on fns/methods/associated/generic/fallible fns; evaluated
 fresh per call in the defining file's scope (earlier parameters,
 including earlier defaulted ones, private helpers and consts
 usable; owned defaults are new values per call; side effects only
-when omitted). Borrow params, extern fns, trait signatures and
-self take no default (pointed E_BORROW/E_FFI/E_TRAIT/E_PARSE).
+when omitted). Borrow params take no default (pointed
+E_BORROW, no lender) except &str defaulting to a string
+literal (slice 100: fill: &str = " ", also = &" " or a str
+const; &"..." alone is a sound &str -- static storage, no
+lender -- and &GREETING on a str const folds to it; &mut "..."
+and &interp stay E_BORROW). Extern fns, trait signatures and
+self take no default (pointed E_FFI/E_TRAIT/E_PARSE).
 Wrong counts: E_ARITY naming the range (f takes 1..2 argument(s)).
 A fn used as a value keeps its full arity.
 
@@ -696,7 +736,9 @@ binarySearch; no impl = E_TYPE + impl hint. sort unstable,
 sortBy stable. T: Eq / T: Ord bounds work in generics.
 impl Hash for T { fn hash(self) -> i64 } + impl Eq for T make T a
 Map key (slice 33, both backends; user hash splitmix-mixed, equal
-keys must hash equal; set/m[k]=v move the key in, probes borrow and
+keys must hash equal; set/m[k]=v move the key in (borrowed &K
+index-store key = pointed E_TYPE, slice 117; clone to keep yours),
+probes borrow and
 fresh probes drop; keys()/clone() reject owned keys they cannot
 deep-copy). <K: Hash + Eq> bounds work in generics.
 impl Iterator<Item> for T { fn next(&mut self) ->
@@ -796,38 +838,90 @@ don't hand-roll these):
 - http: HttpRouter (app.get/post/put/patch/delete(path, |req| ...),
   route(method, path, h), before hooks, timeout(ms),
   serve/serveN/serveOnce(listener)), HttpResponse.html/text/json
-  (+ .status(code)/.header(k, v) chaining), keep-alive + chunked + timeouts,
+  (+ .status(code)/.header(k, v) chaining), HttpResponse.redirect(loc)
+  (302 + Location, .status(301/303/307/308) overrides), keep-alive + chunked + timeouts,
   server loop owns accept/close; single-threaded — spawn-per-
   connection waits on fn values being Send/Sync (ROADMAP).
-  Plus client helpers. Example: packages/http/example_server.kat.
+  httpQuery/httpForm per name, httpQueryMap/httpFormMap for the
+  whole set as Map<str, str>; httpCookie/httpCookieMap read the
+  Cookie header, HttpResponse.cookie(name, value) chains a
+  Set-Cookie (percent-encoded, Path=/). Plus client helpers.
+  Example: packages/http/example_server.kat.
 - json: Json value type — jsonParse(s) -> Result<Json, str>,
-  jsonEncode(j), jsonFromMapI64/Str/F64/Bool, jsonFromVecI64/Str/F64/Bool,
-  jsonFromVecVecStr/I64 (CSV rows), jsonFromMapVecStr/I64 (grouped lists)
+  jsonEncode(j), jsonEncodePretty(j, indent = 2) (indented dump,
+  empty []/{} inline), jsonFromMapI64/Str/F64/Bool, jsonFromVecI64/Str/F64/Bool,
+  jsonFromVecVecStr/I64 (CSV rows), jsonFromMapVecStr/I64 (grouped lists),
+  jsonToMapStr/I64/F64/Bool + jsonToVecStr/I64/F64/Bool (inverse: parsed
+  doc back to plain Map/Vec, wrong-typed entries skipped, non-obj/arr
+  empty, F64 widens Int), jsonToVecVecStr/I64 + jsonToMapVecStr/I64
+  (nested inverse: CSV rows keep positions, non-array row = empty;
+  grouped lists skip non-array fields)
   (the res.json(hits) shape: HttpResponse.json(jsonEncode(
   jsonFromMapI64(&hits)))), jsonField(&j, key)/jsonAt(&j, i)/
-  jsonLen/jsonIsNull/jsonClone, jsonAsStr/I64/F64/Bool(j, fallback);
+  jsonLen/jsonIsNull/jsonClone/jsonMerge(&a,&b) (shallow, b wins,
+  a order kept)/jsonPick(&j,&keys)/jsonOmit(&j,&keys) (public view:
+  keep/drop named fields)/jsonSetField(&j,key,&value)/
+  jsonRemoveField(&j,key) (fresh copy, inputs untouched)/
+  jsonKeys(&j)/jsonHasField(&j,key)/jsonPath(&j,"a.b.0"), jsonAsStr/I64/F64/Bool(j, fallback);
   older
   flat getters jsonGetStr/jsonGetI64/... and builders
   jsonPutStr/jsonObjEnd/... still exist.
 - fs: fsReadOr/fsLines/fsReadLines/fsWriteLines/fsAppendLine +
-  path helpers fsBase/fsDir/fsExt/fsStem/fsJoin (whole-file,
+  path helpers fsBase/fsDir/fsExt/fsStem/fsWithExt/fsJoin/fsNormalize/
+  fsRelative(fromDir, to) (whole-file,
   POSIX paths; no dir listing/metadata yet).
 - text: TextBuilder (add/line/build, join-once) + txWords/
-  txCapitalize/txTitle/txSlug/txTruncate/txCenter/txWrap/
-  txIndent/txStripPrefix/txStripSuffix (byte widths).
+  txCapitalize/txTitle/txSlug/txCamel/txPascal/txSnake/txKebab
+  (split on separators/camel humps/acronyms: HTTPServer ->
+  http_server)/txTruncate/txCenter/
+  txPadLeft/txPadRight (fill = " ", multi-char repeats)/
+  txWrap/
+  txIndent/txDedent (exact common space/tab prefix off every
+  non-blank line)/txStripPrefix/txStripSuffix/txEnsurePrefix/
+  txEnsureSuffix, txIndexIgnoreCase/txContainsIgnoreCase
+  (ASCII fold), txEditDistance/txClosest (did-you-mean,
+  byte widths).
 - collections: cxUniqueI64/Str, cxCountsStr/I64, cxTopStr,
-  cxMergeCounts, cxChunkI64/Str, cxFlattenI64/Str, cxZipStrI64,
+  cxMergeCounts, cxModeI64/Str, cxChunkI64/Str, cxFlattenI64/Str,
+  cxWindowsI64/Str, cxUnionI64/Str, cxIntersectI64/Str,
+  cxDifferenceI64/Str, cxInterleaveI64/Str, cxRotateI64/Str, cxPrefixSumsI64/cxDeltasI64,
+  cxZipStrI64/cxUnzipStrI64 (CxUnzipped),
   cxIndexStr, cxRange, cxRepeatI64/Str, cxSortedI64/Str/
-  cxSortedDescI64 (concrete i64/str; generic owned-element
+  cxSortedDescI64/Str (concrete i64/str; generic owned-element
   unique is E_MOVE in #strict today).
 - csv: csvParse/csvTryParse (quoted fields, "" escapes, CRLF),
   csvEscape/csvRow/csvWrite, csvGet/csvColumn/csvHeaderIndex/
-  csvColumnByName (ragged-safe).
+  csvColumnByName (ragged-safe), csvRecords/csvRowsFromRecords
+  (header-keyed Map rows), csvSelect (project/reorder columns
+  by header name; unknown name = empty column), csvSortBy
+  (header pinned, stable lexicographic sort by named column,
+  optional descending; unknown name leaves order unchanged),
+  csvFilterBy (header pinned, exact-match rows by named column;
+  unknown name matches nothing), csvCountBy (Map<str,i64> of
+  data-row counts per value in a named column; ragged counts
+  under "", unknown name gives empty map), csvGroupBy
+  (Map<str, Vec<Vec<str>>> of the data rows grouped by value in
+  a named column, original order per group, header excluded;
+  same ragged/unknown rules), csvSumBy (Map<str,i64> per-group
+  sums of an i64 column via parseI64; ragged/non-numeric value
+  contributes 0 but group appears, either name unknown gives
+  empty map), csvAvgBy (Map<str,f64> per-group means of a
+  numeric column; ragged/non-numeric values skipped entirely,
+  group still appears at 0.0 if none numeric, same unknown
+  rules), csvMinBy/csvMaxBy (Map<str,f64> per-group smallest/
+  largest numeric values; non-numeric skipped, group with no
+  numeric values omitted, same unknown rules).
 - mathx: pub const mxPi/mxTau/mxE; mxClampI64/F64/01, mxLerp/
-  mxInverseLerp/mxMapRange, mxGcd/mxLcm, mxIsPrime/mxFib,
-  mxPowI64/F64, mxHypot/mxDistance, mxDegToRad/mxRadToDeg...
+  mxInverseLerp/mxMapRange, mxSmoothstep/mxSmootherstep,
+  mxGcd/mxLcm, mxIsPrime/mxFib,
+  mxPowI64/F64, mxHypot/mxDistance, mxDegToRad/mxRadToDeg,
+  mxSumF64/mxMeanF64/mxMedianF64/mxVarianceF64/mxStdDevF64/
+  mxPercentileF64(xs,p)/mxRangeF64/mxWeightedMeanF64(xs,weights)/mxIqrF64
+  (Option, None on empty; population variance)...
 katcord/katgui also exist but are feature-frozen (demo/docs
 fixes only; katcord REST is real, gateway is not yet).
+Package string parameters are borrowed (&str) — literals, variables,
+fields and temporaries pass without moving; no s + "" copies.
 Vendor copies ship in vendor/http|json|mathx|katcord|katgui.
 Registry: registry/index.json, --registry / $KAT_REGISTRY_URL.
 katpkg publish is ROADMAP.

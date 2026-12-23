@@ -8,7 +8,7 @@
 > Compiles to native binaries and WebAssembly. Status: working
 > prototype, not production-ready. Spec: ../SPEC.md, invariants:
 > ../INVARIANTS.md, boundary: INTEROP.md.
-> Docs version: katc 0.2.0, 2026-12-23.
+> Docs version: katc 0.2.0, 2026-12-24.
 
 ## For AI tools
 
@@ -71,6 +71,14 @@ Rules that differ from other languages:
   spawn requires fnmove; works in #strict and #nonstrict.
 - Conditions must be `bool`. No truthy values. Only implicit
   conversion is `i64 -> f64`.
+- Enums read bare where the type is known: `val s: Shape =
+  Circle(2.0)`, `match s { Circle(r) => ..., Dot => ... }`
+  (qualified `Shape.Circle` still works; a variant named
+  None/Some/Ok/Err needs the qualified spelling in patterns).
+- Collections: `var xs = []` / `var scores = [:]` infer from
+  first push/store; `val xs: Vec<i64> = [10, 20]` is a Vec
+  literal (unannotated `[10, 20]` is a fixed array, no sort).
+  `xs.indexOf(v)` (-1 absent), `xs.find(|x| ...)` -> Option.
 - Keywords: fn val var if else for while match enum struct impl
   spawn chan select defer return break continue import extern
   true false (plus in, move, parallel in statement position).
@@ -94,7 +102,7 @@ E_TRY, E_THREAD, E_IMPORT, E_GENERIC, E_FFI, E_GC, E_ICE_CODEGEN)
 Starter packages (katpkg add <name>, import
 "kat_modules/<name>/<name>.kat"; recipes in cookbook.md): http
 (router, res.json, keep-alive/chunked/timeouts, single-threaded),
-json (value type, parse/encode), fs, text (TextBuilder), collections,
+json (value type, parse/encode, Map/Vec/nested converters), fs, text (TextBuilder), collections,
 csv, mathx. katcord/katgui exist but are feature-frozen.
 
 ## Roadmap (NOT implemented — do not write code using these)

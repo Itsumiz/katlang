@@ -101,9 +101,15 @@ class Soundness(unittest.TestCase):
 
     # -- borrow checker holes -------------------------------------------
     def test_borrow_temporary_is_diagnostic_not_traceback(self):
-        self.assert_error(
+        # Slice 100: &"hi" is a sound &str (static storage);
+        # temporaries and &mut literals stay diagnostics.
+        self.assert_run(
             '#strict\nfn f(s: &str) { println(s); }\n'
-            'fn main() { f(&"hi"); }', "can only borrow a place")
+            'fn main() { f(&"hi"); }', "hi")
+        self.assert_error(
+            '#strict\nfn f(s: &mut str) { println(s); }\n'
+            'fn main() { f(&mut "hi"); }',
+            "cannot take &mut of a string literal")
         self.assert_error(
             "#strict\nfn f(s: &mut i64) { println(s); }\n"
             "fn main() { var n = 1; f(&mut (n + 1)); }",

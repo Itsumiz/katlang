@@ -40,11 +40,9 @@ fn main() {
 ```kat
 #strict
 fn main() {
-    var xs = []
-    xs.push(3)
-    xs.push(1)
-    xs.push(2)
+    var xs: Vec<i64> = [3, 1, 2]
     xs.sort()
+    println(xs.indexOf(2))
     val doubled = xs.map(|x| x * 2)
     for v in doubled {
         println(v)
@@ -61,18 +59,19 @@ fn main() {
 
 ```kat
 #strict
-enum Shape { Circle(f64), Rect(f64), None }
+enum Shape { Circle(f64), Rect(f64), Empty }
 
 fn area(s: &Shape) -> f64 {
+    // Bare variant patterns: the scrutinee says which enum.
     return match s {
-        Shape.Circle(r) => 3.14159 * r * r,
-        Shape.Rect(w) => w * w,
-        Shape.None => 0.0,
+        Circle(r) => 3.14159 * r * r,
+        Rect(w) => w * w,
+        Empty => 0.0,
     }
 }
 
 fn main() {
-    val c = Shape.Circle(2.0)
+    val c: Shape = Circle(2.0)  // bare ctor: the annotation says which enum
     println("area = {area(c)}")
 }
 ```
@@ -141,12 +140,12 @@ fn main() {
         })
         app.get("/", |_req| HttpResponse.html("<h1>hello from Kat 🎀</h1>"))
         app.get("/api/hits", |_req| HttpResponse.json(hits.lock { h => jsonEncode(jsonFromMapI64(h)) }))
-        app.post("/echo", |req| HttpResponse.text(req.body.clone()))
+        app.post("/echo", |req| HttpResponse.text(req.body))
         app.serveN(listener, 3)
         exit(0)
     }
     val home = httpGet("127.0.0.1", port, "/")
-    val homeStatus = httpStatusCode(home + "")
+    val homeStatus = httpStatusCode(home)
     println("GET / -> {homeStatus} {httpBody(home)}")
     val echoed = httpPost("127.0.0.1", port, "/echo", "text/plain", "ping")
     println("POST /echo -> {httpBody(echoed)}")
@@ -334,24 +333,13 @@ fn doubleAge(s: str) -> Result<i64, str> {
     return Ok(age * 2)
 }
 
-fn find(xs: &Vec<i64>, want: i64) -> Option<i64> {
-    for i in 0..xs.len() {
-        if xs.get(i) == want {
-            return Some(i)
-        }
-    }
-    return None
-}
-
 fn main() {
     println(doubleAge("kaity").unwrapOr(-1))
     println(doubleAge("").isErr())
     println(doubleAge("ab").map(|v| v + 1).expect("age"))
-    var xs = []
-    xs.push(10)
-    xs.push(20)
-    println(find(xs, 20).unwrapOr(-1))
-    println(find(xs, 99).isNone())
+    val xs: Vec<i64> = [10, 20]
+    println(xs.indexOf(20))
+    println(xs.find(|x| x == 99).isNone())
     val m = mutex<i64>(0)
     m.lock { data => data += 41 }
     println(m.lock { data => data })
@@ -364,8 +352,9 @@ drops. Combinators today: `unwrapOr`, `map`, `expect`, `isSome`,
 `isNone`, `isOk`, `isErr`, `unwrap`. The mutex lock is scoped —
 `data` is `&mut i64` inside the closure, unlock happens on every
 exit, and the lock expression returns the closure's value.
-`allocLive()` counts what is still reachable — here the live
-`Mutex` handle; every owned local (strings, the `Vec`) has dropped.
+`allocLive()` counts allocations still live at that point — here
+the still-in-scope `Vec` and `Mutex` handle (prints 3); owned
+locals drop at scope exit, not at last use.
 
 ## Raytracer (WASM flex)
 
