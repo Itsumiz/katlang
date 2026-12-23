@@ -1,0 +1,9 @@
+#strict
+fn f(n: i64) -> str { return "neg" + strOf(n) }
+fn main() {
+    {
+        val s = f(-1)
+        println(s)
+    }
+    println(allocLive())
+}

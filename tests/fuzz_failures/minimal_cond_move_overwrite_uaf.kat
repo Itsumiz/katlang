@@ -1,0 +1,24 @@
+#strict
+struct Bag { name: str, items: Vec<str>, n: i64 }
+fn makeBag(i: i64) -> Bag {
+    var items: Vec<str> = Vec.new()
+    items.push("it" + strOf(i))
+    return Bag { name: "bag" + strOf(i), items: items, n: i }
+}
+fn bagScore(b: &Bag) -> i64 { return len(b.name) + b.items.len() + b.n }
+fn eatBag(b: Bag) -> i64 { return len(b.name) + b.items.len() + b.n }
+fn main() {
+    var total = 0
+    for i in 0..3 {
+        var b = makeBag(i)
+        if i < 2 {
+            total += eatBag(b)
+        } else {
+            total += bagScore(&b)
+        }
+        b = makeBag(i + 10)
+        total += bagScore(&b)
+    }
+    println(total)
+    println(allocLive())
+}
