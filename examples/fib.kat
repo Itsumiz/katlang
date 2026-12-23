@@ -1,0 +1,16 @@
+#strict
+fn fib(n: i64) -> i64 {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn main() {
+    for i in 0..15 {
+        print(fib(i))
+        print(" ")
+    }
+    println("")
+    println(fib(30))
+}

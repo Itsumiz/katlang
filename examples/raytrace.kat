@@ -1,0 +1,276 @@
+#strict
+// Kat raytracer — the WASM flex demo.
+// Pure Kat, no libraries: spheres + checkered plane, diffuse +
+// specular + shadows + reflections, stratified antialiasing.
+// Prints an ASCII PPM (P3) to stdout; timing goes to stderr.
+//   katc run examples/raytrace.kat -- 640 480 2 > render.ppm
+// Args: width height aaGrid (aaGrid*aaGrid samples per pixel).
+// Same source compiles to WASM: katc build --target wasm.
+
+struct Vec3 {
+    x: f64,
+    y: f64,
+    z: f64
+}
+
+struct Sphere {
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    r: f64,
+    cr: f64,
+    cg: f64,
+    cb: f64,
+    reflect: f64,
+    shine: f64
+}
+
+struct Hit {
+    t: f64,
+    nx: f64,
+    ny: f64,
+    nz: f64,
+    cr: f64,
+    cg: f64,
+    cb: f64,
+    reflect: f64,
+    shine: f64
+}
+
+fn vec(x: f64, y: f64, z: f64) -> Vec3 {
+    return Vec3 { x: x, y: y, z: z }
+}
+
+fn add(a: &Vec3, b: &Vec3) -> Vec3 {
+    return vec(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+fn sub(a: &Vec3, b: &Vec3) -> Vec3 {
+    return vec(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+fn scale(a: &Vec3, s: f64) -> Vec3 {
+    return vec(a.x * s, a.y * s, a.z * s)
+}
+
+fn mul(a: &Vec3, b: &Vec3) -> Vec3 {
+    return vec(a.x * b.x, a.y * b.y, a.z * b.z)
+}
+
+fn dot(a: &Vec3, b: &Vec3) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn normalize(a: &Vec3) -> Vec3 {
+    val len = sqrt(dot(a, a))
+    if len == 0.0 {
+        return vec(a.x, a.y, a.z)
+    }
+    return scale(a, 1.0 / len)
+}
+
+fn sphereCount() -> i64 {
+    return 5
+}
+
+fn sphereAt(i: i64) -> Sphere {
+    if i == 0 {
+        // Big yellow hero sphere (Kat yellow, obviously).
+        return Sphere { cx: 0.0, cy: 0.1, cz: -4.2, r: 1.15, cr: 0.98, cg: 0.72, cb: 0.05, reflect: 0.25, shine: 48.0 }
+    }
+    if i == 1 {
+        // Mirror sphere.
+        return Sphere { cx: -1.75, cy: -0.35, cz: -3.4, r: 0.72, cr: 0.85, cg: 0.88, cb: 0.92, reflect: 0.85, shine: 96.0 }
+    }
+    if i == 2 {
+        // Red sphere.
+        return Sphere { cx: 1.65, cy: -0.45, cz: -3.1, r: 0.62, cr: 0.82, cg: 0.16, cb: 0.14, reflect: 0.15, shine: 40.0 }
+    }
+    if i == 3 {
+        // Blue sphere, back right.
+        return Sphere { cx: 2.6, cy: 0.55, cz: -5.6, r: 0.9, cr: 0.16, cg: 0.36, cb: 0.85, reflect: 0.35, shine: 64.0 }
+    }
+    // Small green sphere, front left.
+    return Sphere { cx: -0.95, cy: -0.72, cz: -2.2, r: 0.38, cr: 0.18, cg: 0.72, cb: 0.32, reflect: 0.2, shine: 56.0 }
+}
+
+fn miss() -> Hit {
+    return Hit { t: -1.0, nx: 0.0, ny: 1.0, nz: 0.0, cr: 0.0, cg: 0.0, cb: 0.0, reflect: 0.0, shine: 0.0 }
+}
+
+fn intersect(origin: &Vec3, dir: &Vec3) -> Hit {
+    var best = miss()
+    var bestT = 1.0e30
+    for i in 0..sphereCount() {
+        val s = sphereAt(i)
+        val center = vec(s.cx, s.cy, s.cz)
+        val oc = sub(origin, center)
+        val b = dot(oc, dir)
+        val c = dot(oc, oc) - s.r * s.r
+        val disc = b * b - c
+        if disc > 0.0 {
+            var t = -b - sqrt(disc)
+            if t < 0.001 {
+                t = -b + sqrt(disc)
+            }
+            if t > 0.001 && t < bestT {
+                bestT = t
+                val step = scale(dir, t)
+                val p = add(origin, step)
+                val center2 = vec(s.cx, s.cy, s.cz)
+                val fromCenter = sub(p, center2)
+                val n = normalize(fromCenter)
+                best = Hit { t: t, nx: n.x, ny: n.y, nz: n.z, cr: s.cr, cg: s.cg, cb: s.cb, reflect: s.reflect, shine: s.shine }
+            }
+        }
+    }
+    // Checkered ground plane at y = -1.1.
+    if dir.y < -0.0001 {
+        val t = (-1.1 - origin.y) / dir.y
+        if t > 0.001 && t < bestT {
+            val step = scale(dir, t)
+            val p = add(origin, step)
+            val check = abs(toI64(floor(p.x)) + toI64(floor(p.z))) % 2
+            var cr = 0.92
+            var cg = 0.90
+            var cb = 0.84
+            if check == 1 {
+                cr = 0.16
+                cg = 0.16
+                cb = 0.18
+            }
+            best = Hit { t: t, nx: 0.0, ny: 1.0, nz: 0.0, cr: cr, cg: cg, cb: cb, reflect: 0.12, shine: 24.0 }
+        }
+    }
+    return best
+}
+
+fn inShadow(p: &Vec3, lightDir: &Vec3, lightDist: f64) -> bool {
+    for i in 0..sphereCount() {
+        val s = sphereAt(i)
+        val center = vec(s.cx, s.cy, s.cz)
+        val oc = sub(p, center)
+        val b = dot(oc, lightDir)
+        val c = dot(oc, oc) - s.r * s.r
+        val disc = b * b - c
+        if disc > 0.0 {
+            val t = -b - sqrt(disc)
+            if t > 0.001 && t < lightDist {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn powi(base: f64, n: i64) -> f64 {
+    var result = 1.0
+    var i: i64 = 0
+    while i < n {
+        result = result * base
+        i += 1
+    }
+    return result
+}
+
+fn trace(origin: &Vec3, dir: &Vec3, depth: i64) -> Vec3 {
+    val hit = intersect(origin, dir)
+    if hit.t < 0.0 {
+        // Sky gradient.
+        val t = 0.5 * (dir.y + 1.0)
+        return vec(0.72 + 0.24 * t, 0.82 + 0.14 * t, 0.98)
+    }
+    val step = scale(dir, hit.t)
+    val p = add(origin, step)
+    val n = vec(hit.nx, hit.ny, hit.nz)
+    val albedo = vec(hit.cr, hit.cg, hit.cb)
+    val lightPos = vec(4.0, 6.0, -1.0)
+    val toLight = sub(lightPos, p)
+    val lightDist = sqrt(dot(toLight, toLight))
+    val lightDir = scale(toLight, 1.0 / lightDist)
+    var color = scale(albedo, 0.16)
+    val nudge = scale(n, 0.002)
+    val shadowOrigin = add(p, nudge)
+    if!inShadow(shadowOrigin, lightDir, lightDist) {
+        val diffuse = max(dot(n, lightDir), 0.0)
+        val diffuseColor = scale(albedo, diffuse * 0.95)
+        color = add(color, diffuseColor)
+        val viewDir = scale(dir, -1.0)
+        val halfSum = add(lightDir, viewDir)
+        val halfVec = normalize(halfSum)
+        val spec = powi(max(dot(n, halfVec), 0.0), toI64(hit.shine))
+        val specColor = vec(spec * 0.55, spec * 0.55, spec * 0.55)
+        color = add(color, specColor)
+    }
+    if depth > 0 && hit.reflect > 0.01 {
+        val proj = scale(n, 2.0 * dot(dir, n))
+        val reflectedRaw = sub(dir, proj)
+        val reflected = normalize(reflectedRaw)
+        val bounce = trace(shadowOrigin, reflected, depth - 1)
+        val tinted = mul(bounce, albedo)
+        val reflectedColor = scale(tinted, hit.reflect)
+        val localColor = scale(color, 1.0 - hit.reflect)
+        color = add(localColor, reflectedColor)
+    }
+    return color
+}
+
+fn toByte(v: f64) -> i64 {
+    val gamma = sqrt(max(v, 0.0))
+    val clamped = min(gamma, 1.0)
+    return toI64(clamped * 255.0 + 0.5)
+}
+
+fn main() {
+    var width: i64 = 480
+    var height: i64 = 360
+    var aa: i64 = 2
+    if argCount() > 1 {
+        width = parseI64(arg(1))
+    }
+    if argCount() > 2 {
+        height = parseI64(arg(2))
+    }
+    if argCount() > 3 {
+        aa = parseI64(arg(3))
+    }
+    if width < 1 {
+        width = 480
+    }
+    if height < 1 {
+        height = 360
+    }
+    if aa < 1 {
+        aa = 1
+    }
+    val start = monotonicMs()
+    val aspect = toF64(width) / toF64(height)
+    val origin = vec(0.0, 0.35, 0.6)
+    print("P3\n{width} {height}\n255\n")
+    for y in 0..height {
+        for x in 0..width {
+            var color = vec(0.0, 0.0, 0.0)
+            for sy in 0..aa {
+                for sx in 0..aa {
+                    val u = (toF64(x) + (toF64(sx) + 0.5) / toF64(aa)) / toF64(width)
+                    val v = (toF64(y) + (toF64(sy) + 0.5) / toF64(aa)) / toF64(height)
+                    val rawDir = vec((u * 2.0 - 1.0) * aspect * 0.72, (1.0 - v * 2.0) * 0.72, -1.0)
+                    val dir = normalize(rawDir)
+                    val sample = trace(origin, dir, 3)
+                    color = add(color, sample)
+                }
+            }
+            val inv = 1.0 / toF64(aa * aa)
+            color = scale(color, inv)
+            // print ints directly: no per-pixel string allocation
+            // (strict strings leak; WASM heap is small)
+            print(toByte(color.x))
+            print(" ")
+            print(toByte(color.y))
+            print(" ")
+            print(toByte(color.z))
+            print("\n")
+        }
+    }
+    eprintln("kat raytrace {width}x{height} aa={aa} in {monotonicMs() - start}ms")
+}

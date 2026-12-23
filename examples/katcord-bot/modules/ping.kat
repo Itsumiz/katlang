@@ -1,0 +1,5 @@
+#strict
+import "../../../packages/katcord/katcord.kat"
+fn registerPing(bot: &mut Bot) {
+    bot.command("ping", |ctx| { ctx.reply("pong 🏓 {ctx.pingMs}ms") })
+}

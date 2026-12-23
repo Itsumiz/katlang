@@ -1,0 +1,42 @@
+#strict
+fn parseAge(s: str) -> Result<i64, str> {
+    if len(s) == 0 {
+        return Err("empty")
+    }
+    return Ok(len(s))
+}
+fn doubleAge(s: str) -> Result<i64, str> {
+    val age = parseAge(s)?
+    return Ok(age * 2)
+}
+fn find(xs: &Vec<i64>, want: i64) -> Option<i64> {
+    for i in 0..xs.len() {
+        if xs.get(i) == want {
+            return Some(i)
+        }
+    }
+    return None
+}
+fn main() {
+    println(doubleAge("kaity").unwrapOr(-1))
+    println(doubleAge("").unwrapOr(-1))
+    var xs: Vec<i64> = []
+    xs.push(10)
+    xs.push(20)
+    println(find(xs, 20).unwrapOr(-1))
+    println(find(xs, 99).isNone())
+    val m = mutex<i64>(0)
+    m.lock {
+        data => data += 41
+    }
+    m.lock {
+        | data | {
+            data += 1
+        }
+    }
+    val total = m.lock {
+        data => data
+    }
+    println(total)
+    println(allocLive())
+}

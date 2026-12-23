@@ -1,0 +1,203 @@
+#strict
+// Proof program, module 5: queries.
+// Leaderboards, filters, search and pagination over the registry.
+// Every query returns cloned players so callers own their results
+// and the registry is never aliased.
+
+import "model.kat"
+import "store.kat"
+import "stats.kat"
+
+pub fn sortedByScore(registry: &Registry) -> Vec<Player> {
+    var players = []
+    for player in registry.players {
+        players.push(player.clonePlayer())
+    }
+    players.sortBy(|player| 0 - player.score())
+    return players
+}
+
+pub fn sortedByRating(registry: &Registry) -> Vec<Player> {
+    var players = []
+    for player in registry.players {
+        players.push(player.clonePlayer())
+    }
+    players.sortBy(|player| 0 - player.rating)
+    return players
+}
+
+pub fn sortedByName(registry: &Registry) -> Vec<Player> {
+    var players = []
+    for player in registry.players {
+        players.push(player.clonePlayer())
+    }
+    players.sortBy(|player| player.name + "")
+    return players
+}
+
+pub fn topN(registry: &Registry, n: i64) -> Vec<Player> {
+    val ranked = sortedByScore(registry)
+    var out: Vec<Player> = []
+    var i = 0
+    while i < ranked.len() && i < n {
+        val player = ranked.get(i)
+        out.push(player.clonePlayer())
+        i += 1
+    }
+    return out
+}
+
+pub fn bottomN(registry: &Registry, n: i64) -> Vec<Player> {
+    val ranked = sortedByScore(registry)
+    var out: Vec<Player> = []
+    var i = ranked.len() - 1
+    while i >= 0 && out.len() < n {
+        val player = ranked.get(i)
+        out.push(player.clonePlayer())
+        i -= 1
+    }
+    return out
+}
+
+pub fn playersInTier(registry: &Registry, tier: Tier) -> Vec<Player> {
+    var out = []
+    for player in registry.players {
+        if player.tier == tier {
+            out.push(player.clonePlayer())
+        }
+    }
+    out.sortBy(|player| 0 - player.rating)
+    return out
+}
+
+pub fn playersAtOrAbove(registry: &Registry, tier: Tier) -> Vec<Player> {
+    var out = []
+    for player in registry.players {
+        if player.tier.rank() <= tier.rank() {
+            out.push(player.clonePlayer())
+        }
+    }
+    out.sortBy(|player| player.tier.rank() * 100000 - player.rating)
+    return out
+}
+
+pub fn searchPrefix(registry: &Registry, prefix: &str) -> Vec<Player> {
+    var out = []
+    for player in registry.players {
+        if startsWith(&player.name, prefix) {
+            out.push(player.clonePlayer())
+        }
+    }
+    out.sortBy(|player| player.name + "")
+    return out
+}
+
+pub fn searchContains(registry: &Registry, needle: &str) -> Vec<Player> {
+    var out = []
+    for player in registry.players {
+        if contains(&player.name, needle) {
+            out.push(player.clonePlayer())
+        }
+    }
+    out.sortBy(|player| player.name + "")
+    return out
+}
+
+pub fn activePlayers(registry: &Registry, minGames: i64) -> Vec<Player> {
+    var out = []
+    for player in registry.players {
+        if player.games() >= minGames {
+            out.push(player.clonePlayer())
+        }
+    }
+    out.sortBy(|player| 0 - player.games())
+    return out
+}
+
+pub fn inactivePlayers(registry: &Registry) -> Vec<Player> {
+    var out = []
+    for player in registry.players {
+        if player.games() == 0 {
+            out.push(player.clonePlayer())
+        }
+    }
+    return out
+}
+
+pub fn hotStreaks(registry: &Registry, minStreak: i64) -> Vec<Player> {
+    var out = []
+    for player in registry.players {
+        if player.streak >= minStreak {
+            out.push(player.clonePlayer())
+        }
+    }
+    out.sortBy(|player| 0 - player.streak)
+    return out
+}
+
+pub fn pageOf(players: &Vec<Player>, page: i64, pageSize: i64) -> Vec<Player> {
+    var out: Vec<Player> = []
+    if page < 0 || pageSize <= 0 {
+        return out
+    }
+    val start = page * pageSize
+    var i = start
+    while i < players.len() && i < start + pageSize {
+        val player = players.get(i)
+        out.push(player.clonePlayer())
+        i += 1
+    }
+    return out
+}
+
+pub fn pageCount(total: i64, pageSize: i64) -> i64 {
+    if pageSize <= 0 {
+        return 0
+    }
+    if total == 0 {
+        return 0
+    }
+    return (total + pageSize - 1) / pageSize
+}
+
+pub fn rankOf(registry: &Registry, name: &str) -> Option<i64> {
+    val ranked = sortedByScore(registry)
+    var i = 0
+    while i < ranked.len() {
+        val player = ranked.get(i)
+        if player.name == name {
+            return Some(i + 1)
+        }
+        i += 1
+    }
+    return None
+}
+
+pub fn percentileOf(registry: &Registry, name: &str) -> Option<i64> {
+    val rank = rankOf(registry, name)?
+    if registry.size() == 0 {
+        return None
+    }
+    return Some((registry.size() - rank) * 1000 / registry.size())
+}
+
+pub fn recentMatches(registry: &Registry, n: i64) -> Vec<MatchRecord> {
+    var out: Vec<MatchRecord> = []
+    var i = registry.matches.len() - 1
+    while i >= 0 && out.len() < n {
+        val record = registry.matches.get(i)
+        out.push(record.cloneRecord())
+        i -= 1
+    }
+    return out
+}
+
+pub fn upsetMatches(registry: &Registry) -> Vec<MatchRecord> {
+    var out = []
+    for record in registry.matches {
+        if record.upset {
+            out.push(record.cloneRecord())
+        }
+    }
+    return out
+}

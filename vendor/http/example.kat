@@ -1,0 +1,38 @@
+#strict
+// http example: a tiny routed server (forked child) and client
+// requests against it, all in one program so it runs anywhere and
+// exits. For a standalone server you can curl, see
+// example_server.kat.
+//
+// In your own project:
+//   katpkg add http
+//   import "kat_modules/http/http.kat";
+import "http.kat"
+
+fn main() {
+    val listener: i64 = tcpListen(0)  // 0 = ephemeral port
+    val port: i64 = tcpPort(listener)
+    println("listening on 127.0.0.1:{port}")
+    val pid: i64 = fork()
+    if pid == 0 {
+        var app: HttpRouter = HttpRouter.new()
+        app.before(|req| println("server: {req.method} {req.path}"))
+        app.get("/", |_req| HttpResponse.html("<h1>hello from Kat 🎀</h1>"))
+        app.post("/echo", |req| HttpResponse.text(req.body.clone()))
+        app.serveN(listener, 3)
+        exit(0)
+    }
+    val home: str = httpGet("127.0.0.1", port, "/")
+    val home_status: i64 = httpStatusCode(home + "")
+    val home_body: str = httpBody(home)
+    println("GET / -> {home_status} {home_body}")
+    val missing: str = httpGet("127.0.0.1", port, "/nope")
+    val missing_status: i64 = httpStatusCode(missing + "")
+    val missing_body: str = httpBody(missing)
+    println("GET /nope -> {missing_status} {missing_body}")
+    val echoed: str = httpPost("127.0.0.1", port, "/echo", "text/plain", "ping")
+    val echo_body: str = httpBody(echoed)
+    println("POST /echo -> {echo_body}")
+    val _status: i64 = waitPid(pid)
+    tcpClose(listener)
+}

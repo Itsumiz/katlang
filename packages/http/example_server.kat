@@ -1,0 +1,45 @@
+#nonstrict
+// Standalone http server example. Run it, then curl it:
+//
+//   kat run packages/http/example_server.kat -- 8080
+//   curl -i http://127.0.0.1:8080/
+//   curl -i http://127.0.0.1:8080/api/hits
+//   curl -i -X POST -d 'hello' http://127.0.0.1:8080/echo
+//   curl -i http://127.0.0.1:8080/nope
+//
+// Ctrl-C to stop. Port defaults to 8080.
+//
+// Handlers just return a response; the router owns accept, the
+// 404/405 defaults, and closing each connection. Shared state
+// rides in a Mutex handle the closures can capture (capturing a
+// plain Map by reference in #nonstrict is a compiler slice still
+// owed). JSON comes from the json package: no manual braces.
+import "http.kat"
+import "../json/json.kat"
+
+fn main() {
+    var port: i64 = 8080
+    if argCount() > 1 {
+        port = parseI64(arg(1))
+    }
+    val listener: i64 = tcpListen(port)
+    if listener < 0 {
+        eprintln("could not listen on port {port}")
+        exit(1)
+    }
+    var hits: Mutex<Map<str, i64>> = Mutex.new([:])
+    var app: HttpRouter = HttpRouter.new()
+    app.before(|req| {
+        println("{req.method} {req.path}")
+        hits.lock {
+            h => h[req.path] = h.getOr(req.path, 0) + 1
+        }
+    })
+    app.get("/", |_req| HttpResponse.html("<h1>hello from Kat 🎀</h1>"))
+    app.get("/api/hits", |_req| HttpResponse.json(hits.lock {
+        h => jsonEncode(jsonFromMapI64(h))
+    }))
+    app.post("/echo", |req| HttpResponse.text(req.body.clone()))
+    println("serving on http://127.0.0.1:{port}/ (Ctrl-C to stop)")
+    app.serve(listener)
+}

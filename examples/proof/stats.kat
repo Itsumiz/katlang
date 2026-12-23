@@ -1,0 +1,214 @@
+#strict
+// Proof program, module 4: statistics.
+// Generic helpers, closure-driven aggregation, and distribution
+// summaries over the registry. Integer permille everywhere so
+// results are bit-identical across backends.
+
+import "model.kat"
+import "store.kat"
+
+pub fn clampI64(value: i64, lo: i64, hi: i64) -> i64 {
+    if value < lo {
+        return lo
+    }
+    if value > hi {
+        return hi
+    }
+    return value
+}
+
+pub fn maxOf<T>(a: T, b: T) -> T {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+pub fn minOf<T>(a: T, b: T) -> T {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+pub fn sumRatings(registry: &Registry) -> i64 {
+    var total = 0
+    for player in registry.players {
+        total += player.rating
+    }
+    return total
+}
+
+pub fn averageRating(registry: &Registry) -> i64 {
+    if registry.size() == 0 {
+        return 0
+    }
+    return sumRatings(registry) / registry.size()
+}
+
+pub fn medianRating(registry: &Registry) -> i64 {
+    if registry.size() == 0 {
+        return 0
+    }
+    var ratings = []
+    for player in registry.players {
+        ratings.push(player.rating)
+    }
+    ratings.sort()
+    val mid = ratings.len() / 2
+    if ratings.len() % 2 == 1 {
+        return ratings.get(mid)
+    }
+    return (ratings.get(mid - 1) + ratings.get(mid)) / 2
+}
+
+pub fn ratingSpread(registry: &Registry) -> i64 {
+    if registry.size() == 0 {
+        return 0
+    }
+    var lo = registry.players.get(0).rating
+    var hi = lo
+    for player in registry.players {
+        lo = minOf(lo, player.rating)
+        hi = maxOf(hi, player.rating)
+    }
+    return hi - lo
+}
+
+pub fn variancePermille(registry: &Registry) -> i64 {
+    if registry.size() == 0 {
+        return 0
+    }
+    val mean = averageRating(registry)
+    var acc = 0
+    for player in registry.players {
+        val dev = player.rating - mean
+        acc += dev * dev
+    }
+    return acc / registry.size()
+}
+
+pub fn stddevRating(registry: &Registry) -> i64 {
+    val variance = variancePermille(registry)
+    return toI64(sqrt(toF64(variance)))
+}
+
+pub fn countByTier(registry: &Registry, tier: Tier) -> i64 {
+    var count = 0
+    for player in registry.players {
+        if player.tier == tier {
+            count += 1
+        }
+    }
+    return count
+}
+
+pub fn tierDistribution(registry: &Registry) -> Vec<i64> {
+    var counts = []
+    val tiers = allTiers()
+    for tier in tiers {
+        counts.push(countByTier(registry, tier))
+    }
+    return counts
+}
+
+pub fn totalWins(registry: &Registry) -> i64 {
+    var total = 0
+    for player in registry.players {
+        total += player.wins
+    }
+    return total
+}
+
+pub fn totalLosses(registry: &Registry) -> i64 {
+    var total = 0
+    for player in registry.players {
+        total += player.losses
+    }
+    return total
+}
+
+pub fn bestStreakOverall(registry: &Registry) -> i64 {
+    var best = 0
+    for player in registry.players {
+        best = maxOf(best, player.bestStreak)
+    }
+    return best
+}
+
+pub fn longestCurrentStreak(registry: &Registry) -> i64 {
+    var best = 0
+    for player in registry.players {
+        best = maxOf(best, player.streak)
+    }
+    return best
+}
+
+pub struct WinRateBucket {
+    label: str,
+    count: i64
+}
+
+pub fn winRateBuckets(registry: &Registry) -> Vec<WinRateBucket> {
+    var buckets = []
+    buckets.push(WinRateBucket { label: "0-25%", count: 0 })
+    buckets.push(WinRateBucket { label: "25-50%", count: 0 })
+    buckets.push(WinRateBucket { label: "50-75%", count: 0 })
+    buckets.push(WinRateBucket { label: "75-100%", count: 0 })
+    for player in registry.players {
+        if player.games() == 0 {
+            continue
+        }
+        val rate = player.winRatePermille()
+        var slot = rate / 250
+        if slot > 3 {
+            slot = 3
+        }
+        buckets[slot].count += 1
+    }
+    return buckets
+}
+
+pub fn headToHead(registry: &Registry, a: &str, b: &str) -> Vec<i64> {
+    var winsA = 0
+    var winsB = 0
+    for record in registry.matches {
+        if record.winner == a && record.loser == b {
+            winsA += 1
+        }
+        if record.winner == b && record.loser == a {
+            winsB += 1
+        }
+    }
+    var out = []
+    out.push(winsA)
+    out.push(winsB)
+    return out
+}
+
+pub fn upsetRatePermille(registry: &Registry) -> i64 {
+    if registry.matchCount() == 0 {
+        return 0
+    }
+    return registry.upsets * 1000 / registry.matchCount()
+}
+
+pub fn pointsTable(registry: &Registry) -> Vec<i64> {
+    var points = []
+    for player in registry.players {
+        points.push(player.tier.points())
+    }
+    return points
+}
+
+pub fn totalPoints(registry: &Registry) -> i64 {
+    val points = pointsTable(registry)
+    return points.sum()
+}
+
+pub fn averagePointsPermille(registry: &Registry) -> i64 {
+    if registry.size() == 0 {
+        return 0
+    }
+    return totalPoints(registry) * 1000 / registry.size()
+}

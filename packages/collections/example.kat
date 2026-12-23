@@ -1,0 +1,21 @@
+#strict
+// collections example. In your own project:
+//   katpkg add collections
+//   import "kat_modules/collections/collections.kat";
+import "collections.kat"
+
+fn main() {
+    val hits: Vec<str> = ["/", "/about", "/", "/api", "/about", "/", "/api"]
+    val counts: Map<str, i64> = cxCountsStr(&hits)
+    println("top pages:")
+    for top in cxTopStr(&counts, 3) {
+        println("  {top.name}: {top.count}")
+    }
+    val pages: Vec<str> = cxUniqueStr(&hits)
+    val pageList: str = pages.join(", ")
+    println("pages: {pageList}")
+    for batch in cxChunkStr(&pages, 2) {
+        val line: str = batch.join(" + ")
+        println("batch: {line}")
+    }
+}

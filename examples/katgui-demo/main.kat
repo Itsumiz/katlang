@@ -1,0 +1,13 @@
+#strict
+import "../../packages/katgui/gui.kat"
+fn main() {
+    var win = Window.new("Kat App", 480, 360)
+    win.label("hello Kaity 🐱")
+    val count = win.label("count: 0")
+    val n = atomicI64(0)
+    win.button("click me", |_x| { n.add(1) })
+    win.checkbox("dark mode", true)
+    win.slider("quality", 80)
+    win.onTick(|w| { w.setText(count, "count: {n.get()}") })
+    win.run()
+}

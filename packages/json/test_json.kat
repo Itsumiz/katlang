@@ -1,0 +1,305 @@
+#strict
+// json tests: builders, validator/canonicalizer, getters, escapes,
+// invalid input. Prints PASS lines; a failed assert exits 101.
+import "json.kat"
+
+fn expectValid(s: str) {
+    assert(jsonIsValid(s + ""), "should be valid: {s}")
+    assert(jsonErrorPos(s) == -1)
+}
+
+fn expectInvalid(s: str) {
+    assert(!jsonIsValid(s + ""), "should be invalid: {s}")
+    assert(jsonCanonicalize(s + "") == "", "canonicalize must fail: {s}")
+    assert(jsonErrorPos(s) >= 0)
+}
+
+fn main() {
+    // ---- escaping / stringify ----
+    assert(jsonEscape("plain") == "plain")
+    assert(jsonEscape("say \"hi\"") == "say \\\"hi\\\"")
+    assert(jsonEscape("a\\b") == "a\\\\b")
+    assert(jsonEscape("line1\nline2\ttab\r") == "line1\\nline2\\ttab\\r")
+    assert(jsonEscape(chr(1) + chr(31)) == "\\u0001\\u001f")
+    assert(jsonEscape("🎀") == "🎀")  // UTF-8 passes through
+    assert(jsonQuote("hi") == "\"hi\"")
+    assert(jsonStringifyStr("a\"b") == "\"a\\\"b\"")
+    assert(jsonStringifyI64(-42) == "-42")
+    assert(jsonStringifyBool(true) == "true")
+    assert(jsonStringifyBool(false) == "false")
+    assert(jsonStringifyF64(2.5) == "2.5")
+    assert(jsonStringifyF64(2.0) == "2.0")
+    assert(jsonStringifyF64(0.0 / 0.0) == "null")
+    assert(jsonStringifyF64(1.0 / 0.0) == "null")
+    println("PASS escape/stringify")
+    // ---- builders ----
+    assert(jsonObjEnd("") == "{{}")
+    assert(jsonArrEnd("") == "[]")
+    var o: str = ""
+    o = jsonPutStr(o, "name", "Kaity")
+    o = jsonPutI64(o, "age", 20)
+    o = jsonPutF64(o, "score", 9.5)
+    o = jsonPutBool(o, "admin", true)
+    o = jsonPutNull(o, "nick")
+    val doc: str = jsonObjEnd(o)
+    assert(doc == "{{\"name\":\"Kaity\",\"age\":20,\"score\":9.5,\"admin\":true,\"nick\":null}", doc)
+    var a: str = ""
+    a = jsonArrI64(a, 1)
+    a = jsonArrStr(a, "two")
+    a = jsonArrF64(a, 3.5)
+    a = jsonArrBool(a, false)
+    a = jsonArrNull(a)
+    val arr: str = jsonArrEnd(a)
+    assert(arr == "[1,\"two\",3.5,false,null]", arr)
+    // nesting via raw
+    var inner: str = ""
+    inner = jsonPutStr(inner, "city", "Bangkok")
+    var outer: str = ""
+    outer = jsonPutRaw(outer, "addr", jsonObjEnd(inner))
+    outer = jsonPutRaw(outer, "tags", arr)
+    val nested: str = jsonObjEnd(outer)
+    assert(nested == "{{\"addr\":{{\"city\":\"Bangkok\"},\"tags\":[1,\"two\",3.5,false,null]}", nested)
+    assert(jsonIsValid(nested))
+    var raw_arr: str = ""
+    raw_arr = jsonArrRaw(raw_arr, "[1,2]")
+    raw_arr = jsonArrRaw(raw_arr, "{{\"k\":true}")
+    assert(jsonArrEnd(raw_arr) == "[[1,2],{{\"k\":true}]")
+    // keys get escaped too
+    var k: str = ""
+    k = jsonPutI64(k, "weird\"key", 1)
+    assert(jsonObjEnd(k) == "{{\"weird\\\"key\":1}")
+    println("PASS builders")
+    // ---- validator: valid documents ----
+    expectValid("{{}")
+    expectValid("[]")
+    expectValid("null")
+    expectValid("true")
+    expectValid("false")
+    expectValid("0")
+    expectValid("-0")
+    expectValid("123456789012345678901234567890")  // big int token, kept verbatim
+    expectValid("-12.5e+10")
+    expectValid("1E-9")
+    expectValid("\"hello\"")
+    expectValid("  {{ \"a\" : [ 1 , 2 , {{ \"b\" : null } ] }  ")
+    // (}} in a Kat string collapses to one }, so 3 closing braces are written as 6)
+    expectValid("{{\"a\":{{\"b\":{{\"c\":[true,false,null,\"x\",1.5]}}}}}}")
+    expectValid("\"escapes: \\\" \\\\ \\/ \\b \\f \\n \\r \\t\"")
+    expectValid("\"unicode: \\u0041\\u00e9\\u20ac\"")
+    expectValid("\"surrogate pair: \\ud83c\\udf80\"")  // U+1F380
+    expectValid("\"raw utf8: 🎀 é\"")
+    expectValid("[[[[[[[[[[1]]]]]]]]]]")
+    println("PASS validator accepts")
+    // ---- validator: invalid documents ----
+    expectInvalid("")
+    expectInvalid("   ")
+    expectInvalid("{{")
+    expectInvalid("}")
+    expectInvalid("[1,]")
+    expectInvalid("{{\"a\":1,}")
+    expectInvalid("{{\"a\" 1}")
+    expectInvalid("{{a:1}")
+    expectInvalid("{{'a':1}")
+    expectInvalid("{{\"a\":}")
+    expectInvalid("[1 2]")
+    expectInvalid("01")
+    expectInvalid("+1")
+    expectInvalid(".5")
+    expectInvalid("1.")
+    expectInvalid("1e")
+    expectInvalid("1e+")
+    expectInvalid("-")
+    expectInvalid("--1")
+    expectInvalid("tru")
+    expectInvalid("truex")
+    expectInvalid("nul")
+    expectInvalid("NaN")
+    expectInvalid("Infinity")
+    expectInvalid("\"unterminated")
+    expectInvalid("\"bad \\q escape\"")
+    expectInvalid("\"bad \\u12xz\"")
+    expectInvalid("\"short \\u123\"")
+    expectInvalid("\"lone high surrogate \\ud800\"")
+    expectInvalid("\"lone low surrogate \\udc00\"")
+    expectInvalid("\"high + non-low \\ud800\\u0041\"")
+    expectInvalid("\"raw\ttab in string\"")
+    expectInvalid("{{} garbage")
+    expectInvalid("{{} {{}")
+    expectInvalid("[}")
+    // nesting past the 200 cap is rejected, not a crash
+    var deep: str = ""
+    for _i in 0..250 {
+        deep = deep + "["
+    }
+    for _i in 0..250 {
+        deep = deep + "]"
+    }
+    expectInvalid(deep)
+    println("PASS validator rejects")
+    // ---- canonicalizer ----
+    assert(jsonCanonicalize("  {{ \"a\" : [ 1 , 2 ] , \"b\" : \"x\" } ") == "{{\"a\":[1,2],\"b\":\"x\"}")
+    assert(jsonCanonicalize("[ 1.50e2 , -0 , 0.10 ]") == "[1.50e2,0,0.10]")  // numbers verbatim, -0 -> 0
+    assert(jsonCanonicalize("\"\\u0041\\u00e9\"") == "\"Aé\"")
+    assert(jsonCanonicalize("\"\\ud83c\\udf80\"") == "\"🎀\"")
+    assert(jsonCanonicalize("\"a\\/b\"") == "\"a/b\"")
+    assert(jsonCanonicalize("\"a\\nb\\u0001c\"") == "\"a\\nb\\u0001c\"")
+    assert(jsonCanonicalize("{{\"b\":1,\"a\":2}") == "{{\"b\":1,\"a\":2}")  // key order preserved
+    assert(jsonCanonicalize("null") == "null")
+    assert(jsonCanonicalize("\"\"") == "\"\"")
+    // canonical output is itself valid and a fixed point
+    val messy: str = "{{ \"x\" : [ {{ \"y\" : \"\\u0041\\n\" } , 3.140 ] }"
+    val canon: str = jsonCanonicalize(messy + "")
+    assert(jsonIsValid(canon + ""))
+    assert(jsonCanonicalize(canon + "") == canon)
+    // error position points at the problem
+    assert(jsonErrorPos("{{\"a\": }") == 6)
+    assert(jsonErrorPos("[1,]") == 3)
+    assert(jsonErrorPos("truex") == 4)
+    println("PASS canonicalize")
+    // ---- getters ----
+    val user: str = "{{\"name\":\"Kaity\",\"age\":20,\"score\":9.5,\"admin\":true,\"nick\":null,\"addr\":{{\"city\":\"Bangkok\"},\"tags\":[\"a\",\"b\"]}"
+    assert(jsonHasKey(user + "", "name"))
+    assert(jsonHasKey(user + "", "nick"))
+    assert(!jsonHasKey(user + "", "missing"))
+    assert(jsonGetStr(user + "", "name") == "Kaity")
+    assert(jsonGetStr(user + "", "missing") == "")
+    assert(jsonGetStrOr(user + "", "missing", "anon") == "anon")
+    assert(jsonGetStr(user + "", "age") == "")  // wrong type
+    assert(jsonGetI64(user + "", "age") == 20)
+    assert(jsonGetI64(user + "", "score") == 0)  // 9.5 is not an i64
+    assert(jsonGetI64Or(user + "", "score", -1) == -1)
+    assert(jsonGetF64(user + "", "score") == 9.5)
+    assert(jsonGetF64(user + "", "age") == 20.0)  // int counts as f64
+    assert(jsonGetBool(user + "", "admin"))
+    assert(!jsonGetBool(user + "", "missing"))
+    assert(jsonGetBoolOr(user + "", "missing", true))
+    assert(!jsonGetBool(user + "", "name"))  // wrong type
+    // escaped values and keys decode properly
+    val esc: str = "{{\"greet\":\"hi\\n\\u0041 \\ud83c\\udf80\",\"a\\u0062c\":7}"
+    assert(jsonGetStr(esc + "", "greet") == "hi\nA 🎀")
+    assert(jsonGetI64(esc, "abc") == 7)
+    // negative / exponent numbers
+    val nums: str = "{{\"neg\":-17,\"exp\":1.5e3,\"big\":9223372036854775807}"
+    assert(jsonGetI64(nums + "", "neg") == -17)
+    assert(jsonGetF64(nums + "", "exp") == 1500.0)
+    assert(jsonGetI64(nums, "big") == 9223372036854775807)
+    val huge: str = "{{\"over\":99999999999999999999999,\"under\":-99999999999999999999999,\"min\":-9223372036854775808,\"small\":1.5e-3}"
+    assert(jsonGetI64(huge + "", "over") == 9223372036854775807)  // saturates
+    assert(jsonGetI64(huge + "", "under") == -9223372036854775807 - 1)
+    assert(jsonGetI64(huge + "", "min") == -9223372036854775807 - 1)
+    assert(jsonGetF64(huge, "small") == 0.0015)
+    // not an object / invalid JSON -> defaults, never garbage
+    assert(jsonGetStr("[1,2]", "a") == "")
+    assert(jsonGetI64("42", "a") == 0)
+    assert(jsonGetStr("{{\"a\":\"x\",}", "a") == "")  // invalid tail: no half-trust
+    assert(jsonGetStr("not json", "a") == "")
+    assert(!jsonHasKey("{{}", "a"))
+    println("PASS getters")
+    // ---- round trip: build -> parse back ----
+    var p: str = ""
+    p = jsonPutStr(p, "msg", "quote \" newline \n emoji 🎀")
+    p = jsonPutI64(p, "n", -99)
+    val built: str = jsonObjEnd(p)
+    assert(jsonIsValid(built + ""))
+    assert(jsonGetStr(built + "", "msg") == "quote \" newline \n emoji 🎀")
+    assert(jsonGetI64(built, "n") == -99)
+    println("PASS round trip")
+    // ---- Json value type ----
+    val vbase: i64 = allocLive()
+    val vdoc: Json = jsonParse("{{\"name\":\"Kaity\",\"age\":20,\"admin\":true,\"tags\":[\"kat\",\"🎀\"],\"nested\":{{\"hits\":[1,2.5,null]}},\"big\":9223372036854775807}}")else Json.Null
+    assert(!jsonIsNull(&vdoc))
+    assert(jsonAsStr(jsonField(&vdoc, "name"), "?") == "Kaity")
+    assert(jsonAsI64(jsonField(&vdoc, "age"), -1) == 20)
+    assert(jsonAsBool(jsonField(&vdoc, "admin"), false))
+    assert(jsonAsI64(jsonField(&vdoc, "big"), 0) == 9223372036854775807)
+    val vtags: Json = jsonField(&vdoc, "tags")
+    assert(jsonLen(&vtags) == 2)
+    assert(jsonAsStr(jsonAt(&vtags, 1), "?") == "🎀")
+    val vmissing1: Json = jsonAt(&vtags, 9)
+    assert(jsonIsNull(&vmissing1))
+    val vmissing2: Json = jsonField(&vdoc, "missing")
+    assert(jsonIsNull(&vmissing2))
+    val vmissing3: Json = jsonField(&vmissing2, "deeper")
+    assert(jsonIsNull(&vmissing3))
+    val vnested: Json = jsonField(&vdoc, "nested")
+    val vhits: Json = jsonField(&vnested, "hits")
+    assert(jsonAsI64(jsonAt(&vhits, 0), -1) == 1)
+    assert(jsonAsF64(jsonAt(&vhits, 1), 0.0) == 2.5)
+    assert(jsonAsI64(jsonAt(&vhits, 1), -1) == 2)
+    val vnullElem: Json = jsonAt(&vhits, 2)
+    assert(jsonIsNull(&vnullElem))
+    // encode round-trips (order preserved)
+    val vwire: str = "{{\"a\":[1,2.5,\"x\",true,null],\"b\":{{\"c\":[]}},\"d\":{{}}}}"
+    val vparsed: Json = jsonParse(vwire + "")else Json.Null
+    assert(jsonEncode(jsonClone(&vparsed)) == vwire)
+    assert(jsonEncode(vparsed) == vwire)
+    // parse errors are Err, not garbage
+    val vbad: Json = jsonParse("{{\"a\": }}")else Json.Null
+    assert(jsonIsNull(&vbad))
+    val vtrailing: Json = jsonParse("[1] extra")else Json.Null
+    assert(jsonIsNull(&vtrailing))
+    // collections -> Json (the res.json(vhits) shape)
+    var vcounts = [:]
+    vcounts.set("/", 3)
+    val vcountsJson: Json = jsonFromMapI64(&vcounts)
+    assert(jsonEncode(vcountsJson) == "{{\"/\":3}}")
+    val vnames: Vec<str> = ["kaity", "itsumiz"]
+    assert(jsonEncode(jsonFromVecStr(&vnames)) == "[\"kaity\",\"itsumiz\"]")
+    val vnums: Vec<i64> = [1, -2, 3]
+    assert(jsonEncode(jsonFromVecI64(&vnums)) == "[1,-2,3]")
+    var vlabels = [:]
+    vlabels.set("mode", "strict")
+    val vlabelsJson: Json = jsonFromMapStr(&vlabels)
+    assert(jsonAsStr(jsonField(&vlabelsJson, "mode"), "?") == "strict")
+    var vratios = [:]
+    vratios.set("pi", 3.5)
+    val vratiosJson: Json = jsonFromMapF64(&vratios)
+    assert(jsonAsF64(jsonField(&vratiosJson, "pi"), 0.0) == 3.5)
+    val vfloats: Vec<f64> = [0.5, 2.0]
+    assert(jsonEncode(jsonFromVecF64(&vfloats)) == "[0.5,2.0]")
+    var vflags = [:]
+    vflags.set("strict", true)
+    val vflagsJson: Json = jsonFromMapBool(&vflags)
+    assert(jsonAsBool(jsonField(&vflagsJson, "strict"), false))
+    assert(jsonEncode(vflagsJson) == "{{\"strict\":true}}")
+    val vbools: Vec<bool> = [true, false, true]
+    assert(jsonEncode(jsonFromVecBool(&vbools)) == "[true,false,true]")
+    val vemptyBools: Vec<bool> = []
+    assert(jsonEncode(jsonFromVecBool(&vemptyBools)) == "[]")
+    val vemptyFlags: Map<str, bool> = [:]
+    assert(jsonEncode(jsonFromMapBool(&vemptyFlags)) == "{{}}")
+    // bool converters round-trip through the parser
+    val vboolWire: str = jsonEncode(jsonFromVecBool(&vbools))
+    val vboolBack: Json = jsonParse(vboolWire)else Json.Null
+    assert(jsonAsBool(jsonAt(&vboolBack, 0), false))
+    assert(!jsonAsBool(jsonAt(&vboolBack, 1), true))
+    // nested converters: CSV rows / grouped lists
+    val vrows: Vec<Vec<str>> = [["name", "score"], ["kaity", "10"], []]
+    assert(jsonEncode(jsonFromVecVecStr(&vrows)) == "[[\"name\",\"score\"],[\"kaity\",\"10\"],[]]")
+    val vgrid: Vec<Vec<i64>> = [[1, 2], [], [-3]]
+    assert(jsonEncode(jsonFromVecVecI64(&vgrid)) == "[[1,2],[],[-3]]")
+    val vemptyRows: Vec<Vec<str>> = []
+    assert(jsonEncode(jsonFromVecVecStr(&vemptyRows)) == "[]")
+    var vgroups = [:]
+    val vgroupA: Vec<str> = ["kaity"]
+    vgroups.set("admins", vgroupA)
+    val vgroupsJson: Json = jsonFromMapVecStr(&vgroups)
+    assert(jsonEncode(vgroupsJson) == "{{\"admins\":[\"kaity\"]}}")
+    var vseries = [:]
+    val vseriesA: Vec<i64> = [3, 1]
+    vseries.set("hits", vseriesA)
+    val vseriesJson: Json = jsonFromMapVecI64(&vseries)
+    assert(jsonEncode(vseriesJson) == "{{\"hits\":[3,1]}}")
+    val vemptyGroups: Map<str, Vec<str>> = [:]
+    assert(jsonEncode(jsonFromMapVecStr(&vemptyGroups)) == "{{}}")
+    // nested wire round-trips through the parser
+    val vrowsWire: str = jsonEncode(jsonFromVecVecStr(&vrows))
+    val vrowsBack: Json = jsonParse(vrowsWire)else Json.Null
+    val vrow1: Json = jsonAt(&vrowsBack, 1)
+    assert(jsonAsStr(jsonAt(&vrow1, 0), "?") == "kaity")
+    assert(jsonLen(&vrow1) == 2)
+    println("PASS Json value")
+    assert(allocLive() >= vbase)
+
+    println("ALL PASS json")
+}

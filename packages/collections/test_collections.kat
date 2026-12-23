@@ -1,0 +1,91 @@
+#strict
+// collections tests: unique, counts/top/merge, chunk/flatten,
+// zip/index, range/repeat, sorted copies.
+import "collections.kat"
+
+fn main() {
+    // unique keeps first-seen order, input untouched
+    val nums: Vec<i64> = [3, 1, 3, 2, 1, 3]
+    val uniq: Vec<i64> = cxUniqueI64(&nums)
+    assert(uniq.len() == 3)
+    assert(uniq[0] == 3 && uniq[1] == 1 && uniq[2] == 2)
+    assert(nums.len() == 6)
+    val words: Vec<str> = ["b", "a", "b", "c", "a"]
+    assert(cxUniqueStr(&words).join(",") == "b,a,c")
+    val emptyI: Vec<i64> = []
+    assert(cxUniqueI64(&emptyI).len() == 0)
+    println("PASS unique")
+    // counts + top + merge
+    val hits: Vec<str> = ["/", "/about", "/", "/api", "/about", "/"]
+    val counts: Map<str, i64> = cxCountsStr(&hits)
+    assert(counts.getOr("/", 0) == 3)
+    assert(counts.getOr("/about", 0) == 2)
+    assert(counts.getOr("/nope", 0) == 0)
+    val top: Vec<CxCount> = cxTopStr(&counts, 2)
+    assert(top.len() == 2)
+    assert(top[0].name == "/" && top[0].count == 3)
+    assert(top[1].name == "/about" && top[1].count == 2)
+    assert(cxTopStr(&counts, 0).len() == 0)
+    assert(cxTopStr(&counts, 99).len() == 3)
+    // ties break A-Z
+    val tie: Vec<str> = ["zebra", "apple", "zebra", "apple", "mid"]
+    val tieCounts: Map<str, i64> = cxCountsStr(&tie)
+    val tieTop: Vec<CxCount> = cxTopStr(&tieCounts, 3)
+    assert(tieTop[0].name == "apple" && tieTop[1].name == "zebra")
+    assert(tieTop[2].name == "mid" && tieTop[2].count == 1)
+    val ic: Map<i64, i64> = cxCountsI64(&nums)
+    assert(ic.getOr(3, 0) == 3 && ic.getOr(1, 0) == 2 && ic.getOr(9, 0) == 0)
+    var merged: Map<str, i64> = cxCountsStr(&hits)
+    val extra: Vec<str> = ["/api", "/new"]
+    val extraCounts: Map<str, i64> = cxCountsStr(&extra)
+    cxMergeCounts(&mut merged, &extraCounts)
+    assert(merged.getOr("/api", 0) == 2)
+    assert(merged.getOr("/new", 0) == 1)
+    assert(merged.getOr("/", 0) == 3)
+    println("PASS counts")
+    // chunk / flatten round-trip
+    val five: Vec<i64> = [1, 2, 3, 4, 5]
+    val chunks: Vec<Vec<i64>> = cxChunkI64(&five, 2)
+    assert(chunks.len() == 3)
+    assert(chunks[0].len() == 2 && chunks[2].len() == 1 && chunks[2][0] == 5)
+    assert(cxChunkI64(&five, 99).len() == 1)
+    assert(cxChunkI64(&emptyI, 3).len() == 0)
+    val flat: Vec<i64> = cxFlattenI64(&chunks)
+    assert(flat.len() == 5 && flat[0] == 1 && flat[4] == 5)
+    val wchunks: Vec<Vec<str>> = cxChunkStr(&words, 2)
+    assert(wchunks.len() == 3 && wchunks[0].join(",") == "b,a")
+    assert(cxFlattenStr(&wchunks).join(",") == "b,a,b,c,a")
+    println("PASS chunk")
+    // zip cuts to the shorter side; index keeps first sighting
+    val names: Vec<str> = ["kaity", "lily", "extra"]
+    val scores: Vec<i64> = [100, 99]
+    val pairs: Vec<CxPair> = cxZipStrI64(&names, &scores)
+    assert(pairs.len() == 2)
+    assert(pairs[0].name == "kaity" && pairs[0].value == 100)
+    assert(pairs[1].name == "lily" && pairs[1].value == 99)
+    val idx: Map<str, i64> = cxIndexStr(&words)
+    assert(idx.getOr("b", -1) == 0 && idx.getOr("a", -1) == 1)
+    assert(idx.getOr("c", -1) == 3 && idx.getOr("nope", -1) == -1)
+    println("PASS zip")
+    // range / repeat
+    val r: Vec<i64> = cxRange(2, 6)
+    assert(r.len() == 4 && r[0] == 2 && r[3] == 5)
+    assert(cxRange(6, 2).len() == 0)
+    assert(cxRange(3, 3).len() == 0)
+    val rep: Vec<i64> = cxRepeatI64(7, 3)
+    assert(rep.len() == 3 && rep[2] == 7)
+    assert(cxRepeatI64(7, 0).len() == 0)
+    assert(cxRepeatStr("meow", 2).join(" ") == "meow meow")
+    println("PASS build")
+    // sorted copies leave the input alone
+    val messy: Vec<i64> = [5, 1, 4, 1]
+    val sorted: Vec<i64> = cxSortedI64(&messy)
+    assert(sorted[0] == 1 && sorted[1] == 1 && sorted[3] == 5)
+    assert(messy[0] == 5)
+    val desc: Vec<i64> = cxSortedDescI64(&messy)
+    assert(desc[0] == 5 && desc[3] == 1)
+    val wsorted: Vec<str> = cxSortedStr(&words)
+    assert(wsorted.join(",") == "a,a,b,b,c")
+    println("PASS sorted")
+    println("ALL PASS")
+}

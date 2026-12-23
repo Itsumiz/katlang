@@ -1,0 +1,17 @@
+#strict
+// Demo: libraries grabbed with katpkg, imported from kat_modules/.
+//   cd examples/pkg-demo && katpkg install && katc run main.kat
+import "kat_modules/json/json.kat"
+import "kat_modules/mathx/mathx.kat"
+
+fn main() {
+    var o: str = ""
+    o = jsonPutStr(o, "name", "Kaity")
+    o = jsonPutI64(o, "score", mxClampI64(150, 0, 100))
+    val doc: str = jsonObjEnd(o)
+    println(doc)
+    val name: str = jsonGetStr(doc + "", "name")
+    val score: i64 = jsonGetI64(doc + "", "score")
+    println("name = {name}, clamped score = {score}")
+    println("gcd(48, 36) = {mxGcd(48, 36)}")
+}

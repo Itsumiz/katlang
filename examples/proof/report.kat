@@ -1,0 +1,118 @@
+#strict
+// Proof program, module 6: reporting.
+// Fixed-width tables and summaries. All formatting goes through
+// padStart/padEnd so columns line up on every backend.
+
+import "model.kat"
+import "store.kat"
+import "stats.kat"
+import "query.kat"
+
+pub fn permilleText(permille: i64) -> str {
+    val whole = permille / 10
+    val frac = permille % 10
+    return "{whole}.{frac}%"
+}
+
+pub fn milliText(milli: i64) -> str {
+    val whole = milli / 1000
+    val frac = milli % 1000
+    val fracText = padStart(strOf(frac), 3, "0")
+    return "{whole}.{fracText}"
+}
+
+pub fn signedText(value: i64) -> str {
+    if value > 0 {
+        return "+{value}"
+    }
+    return "{value}"
+}
+
+pub fn repeatText(text: &str, count: i64) -> str {
+    var out = ""
+    var i = 0
+    while i < count {
+        out = out + text
+        i += 1
+    }
+    return out
+}
+
+pub fn divider(width: i64) -> str {
+    return repeatText("-", width)
+}
+
+pub fn playerRow(rank: i64, player: &Player) -> str {
+    val rankText = padStart(strOf(rank), 3, " ")
+    val nameText = padEnd(player.name + "", 16, " ")
+    val tierText = padEnd(player.tier.label(), 4, " ")
+    val ratingText = padStart(strOf(player.rating), 5, " ")
+    val recordText = padEnd("W{player.wins}/L{player.losses}", 9, " ")
+    val rateText = padStart(permilleText(player.winRatePermille()), 6, " ")
+    return "{rankText} {nameText} {tierText} {ratingText} {recordText} {rateText}"
+}
+
+pub fn leaderboardText(registry: &Registry, n: i64) -> str {
+    var out = "rank name             tier rating record    winrate\n"
+    out = out + divider(52) + "\n"
+    val top = topN(registry, n)
+    var i = 0
+    while i < top.len() {
+        val player = top.get(i)
+        out = out + playerRow(i + 1, player) + "\n"
+        i += 1
+    }
+    return out
+}
+
+pub fn tierTableText(registry: &Registry) -> str {
+    var out = "tier count points-each\n"
+    val tiers = allTiers()
+    for tier in tiers {
+        val count = countByTier(registry, tier)
+        val label = padEnd(tier.label(), 4, " ")
+        val countText = padStart(strOf(count), 5, " ")
+        val pointsText = padStart(strOf(tier.points()), 11, " ")
+        out = out + "{label} {countText} {pointsText}\n"
+    }
+    return out
+}
+
+pub fn summaryText(registry: &Registry) -> str {
+    var out = ""
+    out = out + "players={registry.size()} matches={registry.matchCount()}\n"
+    out = out + "avgRating={averageRating(registry)} medianRating={medianRating(registry)}\n"
+    out = out + "spread={ratingSpread(registry)} stddev={stddevRating(registry)}\n"
+    out = out + "totalPoints={totalPoints(registry)} avgPoints={milliText(averagePointsPermille(registry))}\n"
+    out = out + "upsets={registry.upsets} upsetRate={permilleText(upsetRatePermille(registry))}\n"
+    out = out + "avgRounds={milliText(registry.averageRoundsPermille())}\n"
+    out = out + "bestStreak={bestStreakOverall(registry)} currentStreak={longestCurrentStreak(registry)}\n"
+    return out
+}
+
+pub fn bucketsText(registry: &Registry) -> str {
+    var out = "winrate buckets:\n"
+    val buckets = winRateBuckets(registry)
+    for bucket in buckets {
+        val label = padEnd(bucket.label + "", 8, " ")
+        out = out + "  {label} {bucket.count}\n"
+    }
+    return out
+}
+
+pub fn recentText(registry: &Registry, n: i64) -> str {
+    var out = "recent matches:\n"
+    val recent = recentMatches(registry, n)
+    for record in recent {
+        out = out + "  " + record.show() + "\n"
+    }
+    return out
+}
+
+pub fn namesText(players: &Vec<Player>) -> str {
+    var names = []
+    for player in players {
+        names.push(player.name + "")
+    }
+    return join(names, ",")
+}

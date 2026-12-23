@@ -1,0 +1,19 @@
+#strict
+// Kat hello: #strict declares the memory model up front.
+// val/var, auto-borrow, string interpolation, no semicolons.
+fn greet(name: &str) {
+    println("hello {name} 🎀")
+}
+
+fn main() {
+    val who = "Kaity"
+    greet(who)  // auto-borrow: &str parameter, no & noise
+    var total = 0
+    for i in 1..=10 {
+        total += i
+    }
+    println("sum 1..=10 = {total}")
+    val pi = 3.14159
+    println(pi * 2.0)
+    println(total > 50)
+}

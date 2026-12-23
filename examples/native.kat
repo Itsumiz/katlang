@@ -1,0 +1,32 @@
+#strict
+// Kat native stdlib: args, env, files, time, process — real OS calls,
+// compiled to a native binary with no Python/interpreter at runtime.
+fn main() {
+    println("os = {osName()}")
+    println("pid > 0 = {pid() > 0}")
+    println("args = {argCount()}")
+    if argCount() > 1 {
+        println("arg1 = {arg(1)}")
+    }
+    val hasHome = envHas("HOME")
+    println("has HOME = {hasHome}")
+    println("cwd nonempty = {len(cwd()) > 0}")
+    val path = "kat-native-demo.txt"
+    val w = writeFile(path, "hello from Kat\n")
+    println("write = {w}")
+    val a = appendFile(path, "second line\n")
+    println("append = {a}")
+    println("exists = {fileExists(path)}")
+    val data = readFile(path)
+    val hasKat = contains(data, "Kat")
+    println("contains Kat = {hasKat}")
+    val up = toUpper(trim("  kat  "))
+    println("upper = {up}")
+    println("delete = {deleteFile(path)}")
+    val t0 = monotonicMs()
+    sleepMs(10)
+    println("slept = {monotonicMs() - t0 >= 5}")
+    println("now > 0 = {nowMs() > 0}")
+    val parsed = parseI64("42") + 1
+    println("parse = {parsed}")
+}

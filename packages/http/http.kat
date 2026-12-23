@@ -1,0 +1,1142 @@
+// http -- a tiny HTTP/1.1 server + client for Kat, over the tcp_*
+// builtins. Enough for local tools, webhooks, and learning how HTTP
+// works; not a production web framework (see limits below).
+//
+// No #strict/#nonstrict directive on purpose: an imported file with no
+// directive inherits the root file's rules, so this package works in
+// both modes.
+//
+// Public names are prefixed http (flat import namespace) and
+// marked pub; internals are _http* and private (E_VIS cross-file).
+// HttpRouter's fields are internal (not pub) -- build one with
+// HttpRouter.new() and register handlers; don't touch fields. String parameters are
+// by value, like Kat's
+// own builtins, because a string literal cannot be passed where &str
+// is expected. In #strict, passing a variable moves it -- pass
+// `body + ""` when you still need your copy afterwards.
+//
+// Usage:
+//   katpkg add http
+//   import "kat_modules/http/http.kat";
+//
+// Server (router; the loop owns accept + close, handlers just
+// return a response):
+//
+//   var app: HttpRouter = HttpRouter.new()
+//   app.get("/", |req| HttpResponse.html("<h1>hello</h1>"))
+//   app.post("/echo", |req| HttpResponse.text(req.body.clone()))
+//   app.serve(tcpListen(8080))
+//
+// Unmatched paths get 404, a known path with the wrong method
+// gets 405 (+ Allow). Patterns are exact paths, a trailing "/*"
+// prefix, or "*" for everything; the query string is not part of
+// matching (read it with httpQuery(&req, "name")).
+//
+// Client:
+//
+//   val resp: str = httpGet("127.0.0.1", 8080, "/");
+//   println(httpStatusCode(resp + ""));
+//   println(httpBody(resp));
+//
+// Limits: HTTP only, no TLS. Chunked transfer-encoding is
+// decoded both ways (request bodies and client responses;
+// trailers are skipped, extensions ignored) but never sent --
+// replies and client requests always use Content-Length.
+// Messages capped at 1 MiB, duplicate headers: first one wins.
+// The router does keep-alive (HTTP/1.1 default, Connection
+// header overrides, pipelining-safe, 1000 requests per
+// connection max) with a 30s read timeout per request by
+// default, so an idle or slow-drip client cannot block the
+// accept loop forever (app.timeout(ms) tunes it, 0 disables);
+// the client times out after 30s too (httpRequestTimeout tunes
+// it). Timeouts ride fdPoll, which is a stub on Windows/WASM,
+// so there reads still block. The client and the low-level
+// httpAccept path still close per request. TCP
+// is stubbed on WASM
+// (tcpListen/tcpConnect return -1 there), so this package is
+// native-only in practice.
+
+// One parsed request. conn is the client socket when the request
+// came from httpAccept (-1 when parsed from a string). headers is
+// the raw header block; read it with httpHeader(&req, "Host").
+// body is everything after the blank line ("" for a plain GET).
+pub struct HttpRequest {
+    pub conn: i64,
+    pub method: str,
+    pub path: str,
+    pub version: str,
+    pub headers: str,
+    pub body: str
+}
+
+// ---- parsing ----
+
+// Parse a raw HTTP request (request line + headers + body).
+// A chunked body is decoded, so req.body is the payload either
+// way. Malformed input gives empty fields rather than an error:
+// check req.method / req.path if you care.
+pub fn httpParseRequest(raw: str) -> HttpRequest {
+    var req: HttpRequest = HttpRequest { conn: -1, method: "", path: "", version: "", headers: "", body: "" }
+    var head_end: i64 = 0
+    var body_start: i64 = 0
+    val _found: bool = _httpSplitHead(&raw, &mut head_end, &mut body_start)
+    val head: str = substring(raw, 0, head_end)
+    val nl: i64 = indexOf(head, "\n")
+    var line: str = head + ""
+    if nl >= 0 {
+        line = substring(head, 0, nl)
+        req.headers = substring(head, nl + 1, len(head) - nl - 1)
+    }
+    val raw_body: str = substring(raw, body_start, len(raw) - body_start)
+    if _httpIsChunked(req.headers + "") {
+        req.body = _httpDecodeChunked(raw_body.clone())
+    } else {
+        req.body = raw_body
+    }
+    var pos: i64 = 0
+    req.method = _httpNextToken(&line, &mut pos)
+    req.path = _httpNextToken(&line, &mut pos)
+    req.version = _httpNextToken(&line, &mut pos)
+    return req
+}
+
+// Case-insensitive header lookup on a parsed request.
+// Returns "" when the header is absent.
+pub fn httpHeader(req: &HttpRequest, name: str) -> str {
+    return _httpHeaderIn(req.headers + "", name)
+}
+
+// Should this connection stay open for another request?
+// HTTP/1.1 keeps alive by default, HTTP/1.0 closes by default,
+// and a Connection: close / keep-alive token overrides either.
+// The router uses this; you only need it on the low-level path.
+pub fn httpKeepAlive(req: &HttpRequest) -> bool {
+    var keep: bool = req.version == "HTTP/1.1"
+    var rest: str = toLower(httpHeader(req, "Connection"))
+    while len(rest) > 0 {
+        var token: str = rest + ""
+        val comma: i64 = indexOf(rest, ",")
+        if comma >= 0 {
+            token = substring(rest, 0, comma)
+            rest = substring(rest, comma + 1, len(rest) - comma - 1)
+        } else {
+            rest = ""
+        }
+        token = trim(token)
+        if token == "close" {
+            keep = false
+        } else if token == "keep-alive" {
+            keep = true
+        }
+    }
+    return keep
+}
+
+// Status code from a raw response ("HTTP/1.1 200 OK" -> 200).
+// Returns -1 when the response does not look like HTTP.
+pub fn httpStatusCode(response: str) -> i64 {
+    var pos: i64 = 0
+    val proto: str = _httpNextToken(&response, &mut pos)
+    if!startsWith(proto, "HTTP/") {
+        return - 1
+    }
+    val code: str = _httpNextToken(&response, &mut pos)
+    if len(code) == 0 {
+        return - 1
+    }
+    var i: i64 = 0
+    while i < len(code) {
+        val b: i64 = byteAt(code, i)
+        if b < 48 || b > 57 {
+            return - 1
+        }
+        i += 1
+    }
+    return parseI64(code)
+}
+
+// Body of a raw response: everything after the blank line,
+// decoded when the response is chunked. "" when there is no
+// header/body separator.
+pub fn httpBody(response: str) -> str {
+    var head_end: i64 = 0
+    var body_start: i64 = 0
+    if!_httpSplitHead(&response, &mut head_end, &mut body_start) {
+        return ""
+    }
+    val raw_body: str = substring(response, body_start, len(response) - body_start)
+    val head: str = substring(response, 0, head_end)
+    val nl: i64 = indexOf(head, "\n")
+    var headers: str = ""
+    if nl >= 0 {
+        headers = substring(head, nl + 1, len(head) - nl - 1)
+    }
+    if _httpIsChunked(headers) {
+        return _httpDecodeChunked(raw_body.clone())
+    }
+    return raw_body
+}
+
+// Case-insensitive header lookup on a raw response.
+pub fn httpResponseHeader(response: str, name: str) -> str {
+    var head_end: i64 = 0
+    var body_start: i64 = 0
+    val _found: bool = _httpSplitHead(&response, &mut head_end, &mut body_start)
+    val head: str = substring(response, 0, head_end)
+    val nl: i64 = indexOf(head, "\n")
+    if nl < 0 {
+        return ""
+    }
+    val headers: str = substring(head, nl + 1, len(head) - nl - 1)
+    return _httpHeaderIn(headers, name)
+}
+
+// ---- responses ----
+
+pub fn httpStatusText(code: i64) -> str {
+    if code == 200 {
+        return "OK"
+    }
+    if code == 201 {
+        return "Created"
+    }
+    if code == 204 {
+        return "No Content"
+    }
+    if code == 301 {
+        return "Moved Permanently"
+    }
+    if code == 302 {
+        return "Found"
+    }
+    if code == 304 {
+        return "Not Modified"
+    }
+    if code == 400 {
+        return "Bad Request"
+    }
+    if code == 401 {
+        return "Unauthorized"
+    }
+    if code == 403 {
+        return "Forbidden"
+    }
+    if code == 404 {
+        return "Not Found"
+    }
+    if code == 405 {
+        return "Method Not Allowed"
+    }
+    if code == 408 {
+        return "Request Timeout"
+    }
+    if code == 409 {
+        return "Conflict"
+    }
+    if code == 422 {
+        return "Unprocessable Entity"
+    }
+    if code == 429 {
+        return "Too Many Requests"
+    }
+    if code == 500 {
+        return "Internal Server Error"
+    }
+    if code == 501 {
+        return "Not Implemented"
+    }
+    if code == 502 {
+        return "Bad Gateway"
+    }
+    if code == 503 {
+        return "Service Unavailable"
+    }
+    return "Status"
+}
+
+// Build a complete HTTP/1.1 response with Content-Length and
+// Connection: close. An empty content_type means text/plain.
+pub fn httpResponse(status: i64, content_type: str, body: str) -> str {
+    var ct: str = content_type
+    if len(ct) == 0 {
+        ct = "text/plain; charset=utf-8"
+    }
+    val text: str = httpStatusText(status)
+    val n: i64 = len(body)
+    return "HTTP/1.1 {status} {text}\r\nContent-Type: {ct}\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n" + body
+}
+
+// Send a response on a client socket. Does not close it -- the
+// caller owns the socket (tcpClose when done). Returns the
+// tcpSend result.
+pub fn httpRespond(conn: i64, status: i64, content_type: str, body: str) -> bool {
+    return tcpSend(conn, httpResponse(status, content_type, body))
+}
+
+// ---- server ----
+
+// Read one raw request from a client socket: headers plus the
+// whole body (Content-Length or chunked framing). Blocks until
+// the request is complete or the peer closes. "" if the peer
+// sent nothing, or sent malformed chunk framing.
+pub fn httpReadRequest(conn: i64) -> str {
+    return httpReadMessage(conn, false)
+}
+
+// httpReadRequest with a deadline: the whole request must arrive
+// within timeout_ms (slow-drip does not extend it), else "".
+// timeout_ms <= 0 blocks forever, like httpReadRequest.
+pub fn httpReadRequestTimeout(conn: i64, timeout_ms: i64) -> str {
+    var buf: str = ""
+    var timed_out: bool = false
+    val raw: str = _httpReadBufferedTimeout(conn, &mut buf, false, timeout_ms, &mut timed_out)
+    if timed_out {
+        return ""
+    }
+    return raw
+}
+
+// Accept one connection and read+parse its request. The returned
+// request's conn is the client socket: respond with httpRespond,
+// then tcpClose(req.conn). conn is -1 when accept fails.
+pub fn httpAccept(listener: i64) -> HttpRequest {
+    val conn: i64 = tcpAccept(listener)
+    if conn < 0 {
+        return HttpRequest { conn: -1, method: "", path: "", version: "", headers: "", body: "" }
+    }
+    val raw: str = httpReadRequest(conn)
+    var req: HttpRequest = httpParseRequest(raw)
+    req.conn = conn
+    return req
+}
+
+// Accept one connection, reply with a fixed response, close it.
+// Returns false when accept fails (or the send does). For a fixed
+// -response server loop:
+//
+//   while httpServeOnce(listener, 200, "text/plain", "hi") { }
+//
+// (body/content_type move into each call, so pass copies --
+// `body + ""` -- when they are variables you reuse.)
+pub fn httpServeOnce(listener: i64, status: i64, content_type: str, body: str) -> bool {
+    val req: HttpRequest = httpAccept(listener)
+    if req.conn < 0 {
+        return false
+    }
+    val ok: bool = httpRespond(req.conn, status, content_type, body)
+    tcpClose(req.conn)
+    return ok
+}
+
+// ---- router + response helpers ----
+//
+// The clean surface: register method+path handlers that return an
+// HttpResponse, then serve. No conn handling, no tcpClose, no
+// status/content-type boilerplate in handler code:
+//
+//   var app: HttpRouter = HttpRouter.new()
+//   app.get("/", |_req| HttpResponse.html("<h1>hello 🎀</h1>"))
+//   app.get("/api/hits", |_req| HttpResponse.json(jsonEncode(jsonFromMapI64(&hits))))
+//   app.post("/echo", |req| HttpResponse.text(req.body.clone()).status(201))
+//   app.serve(tcpListen(8080))
+//
+// (jsonEncode/jsonFromMapI64 are from the json package; this
+// package stays dependency-free, so HttpResponse.json takes the
+// already-encoded string.)
+//
+// Handler state: a handler is a stored closure, so in both modes
+// it can capture copyable handles (a Mutex<Map<...>> works today;
+// capturing a plain Map/Vec by reference in #nonstrict is a
+// compiler slice still owed -- see loop-state ergonomics notes).
+
+pub struct HttpResponse {
+    pub status: i64,
+    pub contentType: str,
+    pub body: str,
+    pub headers: Vec<str>
+}
+
+impl HttpResponse {
+    fn text(body: str) -> HttpResponse {
+        return HttpResponse { status: 200, contentType: "text/plain; charset=utf-8", body: body, headers: [] }
+    }
+    fn html(body: str) -> HttpResponse {
+        return HttpResponse { status: 200, contentType: "text/html; charset=utf-8", body: body, headers: [] }
+    }
+    // body is already-encoded JSON (see the json package).
+    fn json(body: str) -> HttpResponse {
+        return HttpResponse { status: 200, contentType: "application/json", body: body, headers: [] }
+    }
+    fn status(move self, code: i64) -> HttpResponse {
+        self.status = code
+        return self
+    }
+    // Extra response header. CR/LF are stripped from name and
+    // value so a header can never split the response.
+    fn header(move self, name: str, value: str) -> HttpResponse {
+        self.headers.push(_httpCleanHeader(name) + ": " + _httpCleanHeader(value))
+        return self
+    }
+}
+
+pub struct HttpRouter {
+    methods: Vec<str>,
+    paths: Vec<str>,
+    handlers: Vec < fn(HttpRequest) -> HttpResponse >,
+    befores: Vec < fn(&HttpRequest) -> void >,
+    timeoutMs: i64
+}
+
+impl HttpRouter {
+    fn new() -> HttpRouter {
+        return HttpRouter { methods: [], paths: [], handlers: [], befores: [], timeoutMs: 30000 }
+    }
+    // Read timeout per request, in milliseconds (default
+    // 30000): a client that connects and sends nothing, holds
+    // an idle keep-alive connection, or slow-drips a request
+    // past the deadline is dropped -- silently when idle, with
+    // a 408 when a partial request arrived -- instead of
+    // blocking the accept loop. 0 or negative disables it
+    // (reads block forever, the old behaviour).
+    fn timeout(&mut self, ms: i64) {
+        self.timeoutMs = ms
+    }
+    fn route(&mut self, method: str, path: str, handler: fn(HttpRequest) -> HttpResponse) {
+        self.methods.push(toUpper(method))
+        self.paths.push(path)
+        self.handlers.push(handler)
+    }
+    fn get(&mut self, path: str, handler: fn(HttpRequest) -> HttpResponse) {
+        self.route("GET", path, handler)
+    }
+    fn post(&mut self, path: str, handler: fn(HttpRequest) -> HttpResponse) {
+        self.route("POST", path, handler)
+    }
+    fn put(&mut self, path: str, handler: fn(HttpRequest) -> HttpResponse) {
+        self.route("PUT", path, handler)
+    }
+    fn patch(&mut self, path: str, handler: fn(HttpRequest) -> HttpResponse) {
+        self.route("PATCH", path, handler)
+    }
+    fn delete(&mut self, path: str, handler: fn(HttpRequest) -> HttpResponse) {
+        self.route("DELETE", path, handler)
+    }
+    // Run before routing on every request (logging, counting).
+    // It sees the request by borrow; it cannot reply or stop
+    // routing -- that is what handlers are for.
+    fn before(&mut self, hook: fn(&HttpRequest) -> void) {
+        self.befores.push(hook)
+    }
+    // Dispatch one parsed request to its handler. Pure (no
+    // sockets), so routing is unit-testable: build a request with
+    // httpParseRequest and assert on the HttpResponse.
+    fn handle(self, req: HttpRequest) -> HttpResponse {
+        for hook in self.befores {
+            hook(&req)
+        }
+        val path: str = httpPathOnly(req.path + "")
+        var allow: str = ""
+        var found: i64 = -1
+        var i: i64 = 0
+        while i < self.paths.len() {
+            if _httpPathMatches(self.paths[i] + "", path + "") {
+                if self.methods[i] == req.method {
+                    found = i
+                    break
+                }
+                if len(allow) > 0 {
+                    allow = allow + ", "
+                }
+                allow = allow + self.methods[i]
+            }
+            i += 1
+        }
+        // HEAD falls back to the GET handler, body stripped.
+        var head_fallback: bool = false
+        if found < 0 && req.method == "HEAD" {
+            var j: i64 = 0
+            while j < self.paths.len() {
+                if self.methods[j] == "GET" && _httpPathMatches(self.paths[j] + "", path + "") {
+                    found = j
+                    head_fallback = true
+                    break
+                }
+                j += 1
+            }
+        }
+        if found >= 0 {
+            val h: fn(HttpRequest) -> HttpResponse = self.handlers[found]
+            var res: HttpResponse = h(req)
+            if head_fallback {
+                res.body = ""
+            }
+            return res
+        }
+        if len(allow) > 0 {
+            return HttpResponse.text("method not allowed").status(405).header("Allow", allow)
+        }
+        return HttpResponse.text("not found").status(404)
+    }
+    // Accept one connection and serve requests on it until the
+    // client closes, asks for Connection: close, or the
+    // per-connection cap is hit (keep-alive). The socket never
+    // reaches handler code. False on accept failure.
+    fn serveOnce(self, listener: i64) -> bool {
+        return self._serveConn(listener, 0) >= 0
+    }
+    // Serve exactly n requests (tests, demos), across as many
+    // connections as that takes; the nth response says
+    // Connection: close. Stops early and returns false when
+    // accept fails.
+    fn serveN(self, listener: i64, n: i64) -> bool {
+        var served: i64 = 0
+        while served < n {
+            val got: i64 = self._serveConn(listener, n - served)
+            if got < 0 {
+                return false
+            }
+            served += got
+        }
+        return true
+    }
+    // Serve until accept fails. One connection at a time, but a
+    // connection carries as many requests as the client sends,
+    // and the read timeout (see timeout()) drops idle/slow
+    // clients so they cannot block the loop forever. Still no
+    // spawn-per-connection: a busy handler blocks everyone.
+    fn serve(self, listener: i64) {
+        var running: bool = true
+        while running {
+            running = self.serveOnce(listener)
+        }
+    }
+    // One connection: route requests until close. max_requests
+    // 0 means the 1000-request keep-alive cap. Returns how many
+    // requests were served, or -1 when accept fails. Leftover
+    // bytes stay in buf, so pipelined requests are not lost.
+    fn _serveConn(self, listener: i64, max_requests: i64) -> i64 {
+        val conn: i64 = tcpAccept(listener)
+        if conn < 0 {
+            return - 1
+        }
+        var limit: i64 = max_requests
+        if limit <= 0 || limit > 1000 {
+            limit = 1000
+        }
+        var buf: str = ""
+        var served: i64 = 0
+        var open: bool = true
+        while open && served < limit {
+            var timed_out: bool = false
+            val raw: str = _httpReadBufferedTimeout(conn, &mut buf, false, self.timeoutMs, &mut timed_out)
+            if timed_out {
+                // Partial request -> say so; idle -> just close.
+                if len(buf) > 0 {
+                    val _sent: bool = _httpSendResponseKeepAlive(conn, HttpResponse.text("request timeout").status(408), false)
+                }
+                open = false
+            } else if len(raw) == 0 {
+                open = false
+            } else {
+                var req: HttpRequest = httpParseRequest(raw)
+                req.conn = conn
+                var keep: bool = httpKeepAlive(&req)
+                if served + 1 >= limit {
+                    keep = false
+                }
+                val res: HttpResponse = self.handle(req)
+                val ok: bool = _httpSendResponseKeepAlive(conn, res, keep)
+                served += 1
+                if!ok || !keep {
+                    open = false
+                }
+            }
+        }
+        tcpClose(conn)
+        return served
+    }
+}
+
+// Send a built response (status line, content type, extra
+// headers, Content-Length) with the Connection header the caller
+// will actually honour: keep-alive means another request may
+// follow on this socket. The router picks this from
+// httpKeepAlive. Does not close.
+fn _httpSendResponseKeepAlive(conn: i64, res: HttpResponse, keep_alive: bool) -> bool {
+    var ct: str = res.contentType + ""
+    if len(ct) == 0 {
+        ct = "text/plain; charset=utf-8"
+    }
+    val text: str = httpStatusText(res.status)
+    val n: i64 = len(res.body)
+    var raw: str = "HTTP/1.1 {res.status} {text}\r\nContent-Type: {ct}\r\n"
+    for h in res.headers {
+        raw = raw + h + "\r\n"
+    }
+    var conn_header: str = "close"
+    if keep_alive {
+        conn_header = "keep-alive"
+    }
+    raw = raw + "Content-Length: {n}\r\nConnection: {conn_header}\r\n\r\n" + res.body
+    return tcpSend(conn, raw)
+}
+
+// The path without its query string: "/a?x=1" -> "/a".
+pub fn httpPathOnly(path: str) -> str {
+    val q: i64 = indexOf(path + "", "?")
+    if q < 0 {
+        return path + ""
+    }
+    return substring(path, 0, q)
+}
+
+// One query parameter, percent-decoded ("+" is a space).
+// "" when absent. First occurrence wins.
+pub fn httpQuery(req: &HttpRequest, name: str) -> str {
+    val q: i64 = indexOf(req.path, "?")
+    if q < 0 {
+        return ""
+    }
+    return _httpParam(substring(req.path, q + 1, len(req.path) - q - 1), name)
+}
+
+// One field of an application/x-www-form-urlencoded body (the
+// usual HTML form POST), percent-decoded ("+" is a space).
+// "" when absent. First occurrence wins. The body is parsed as a
+// form whatever Content-Type says; check httpHeader yourself if
+// that matters.
+pub fn httpForm(req: &HttpRequest, name: str) -> str {
+    return _httpParam(req.body + "", name)
+}
+
+// Percent-encode for a query value or form field: letters,
+// digits and -_.~ pass through, everything else becomes %XX
+// (space is %20, which httpUrlDecode/httpQuery/httpForm all
+// read back; they also accept "+" for space).
+pub fn httpUrlEncode(s: str) -> str {
+    val hex: str = "0123456789ABCDEF"
+    var out: str = ""
+    var i: i64 = 0
+    while i < len(s) {
+        val b: i64 = byteAt(s, i)
+        if _httpUrlPlain(b) {
+            out = out + substring(s, i, 1)
+        } else {
+            out = out + "%" + substring(hex, b / 16, 1) + substring(hex, b % 16, 1)
+        }
+        i += 1
+    }
+    return out
+}
+
+// Bytes httpUrlEncode leaves alone: alphanumerics and -_.~
+fn _httpUrlPlain(b: i64) -> bool {
+    if b >= 48 && b <= 57 {
+        return true
+    }
+    if b >= 65 && b <= 90 {
+        return true
+    }
+    if b >= 97 && b <= 122 {
+        return true
+    }
+    return b == 45 || b == 95 || b == 46 || b == 126
+}
+
+// Percent-decode ("+" is a space). A "%" not followed by two
+// hex digits stays a literal "%".
+pub fn httpUrlDecode(s: str) -> str {
+    return _httpUrlDecode(s)
+}
+
+// A whole form body from a map, ready for httpPost with content
+// type "application/x-www-form-urlencoded". Pair order is map
+// iteration order.
+pub fn httpFormEncode(fields: &Map<str, str>) -> str {
+    var out: str = ""
+    for k, v in fields {
+        if len(out) > 0 {
+            out = out + "&"
+        }
+        out = out + httpUrlEncode(k + "") + "=" + httpUrlEncode(v + "")
+    }
+    return out
+}
+
+// Shared "a=1&b=2" lookup behind httpQuery/httpForm.
+fn _httpParam(encoded: str, name: str) -> str {
+    var rest: str = encoded + ""
+    while len(rest) > 0 {
+        var pair: str = rest + ""
+        val amp: i64 = indexOf(rest, "&")
+        if amp >= 0 {
+            pair = substring(rest, 0, amp)
+            rest = substring(rest, amp + 1, len(rest) - amp - 1)
+        } else {
+            rest = ""
+        }
+        val eq: i64 = indexOf(pair, "=")
+        var key: str = pair + ""
+        var value: str = ""
+        if eq >= 0 {
+            key = substring(pair, 0, eq)
+            value = substring(pair, eq + 1, len(pair) - eq - 1)
+        }
+        if _httpUrlDecode(key) == name {
+            return _httpUrlDecode(value)
+        }
+    }
+    return ""
+}
+
+// Exact match, "*" (everything), or a trailing "/*" prefix
+// ("/static/*" matches "/static/" and below, not "/static").
+fn _httpPathMatches(pattern: str, path: str) -> bool {
+    if pattern == "*" {
+        return true
+    }
+    if endsWith(pattern + "", "/*") {
+        val prefix: str = substring(pattern, 0, len(pattern) - 1)
+        return startsWith(path + "", prefix)
+    }
+    return pattern == path
+}
+
+fn _httpCleanHeader(s: str) -> str {
+    var out: str = ""
+    var i: i64 = 0
+    while i < len(s) {
+        val b: i64 = byteAt(s, i)
+        if b != 13 && b != 10 {
+            out = out + substring(s, i, 1)
+        }
+        i += 1
+    }
+    return trim(out)
+}
+
+fn _httpUrlDecode(s: str) -> str {
+    var out: str = ""
+    var i: i64 = 0
+    while i < len(s) {
+        val b: i64 = byteAt(s, i)
+        if b == 43 {
+            out = out + " "
+            i += 1
+        } else if b == 37 && i + 2 < len(s) {
+            val hi: i64 = _httpHexVal(byteAt(s, i + 1))
+            val lo: i64 = _httpHexVal(byteAt(s, i + 2))
+            if hi >= 0 && lo >= 0 {
+                out = out + chr(hi * 16 + lo)
+                i += 3
+            } else {
+                out = out + "%"
+                i += 1
+            }
+        } else {
+            out = out + substring(s, i, 1)
+            i += 1
+        }
+    }
+    return out
+}
+
+fn _httpHexVal(b: i64) -> i64 {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55
+    }
+    return - 1
+}
+
+// ---- client ----
+
+// One HTTP request, raw response back (status line + headers + body;
+// split it with httpStatusCode / httpBody / httpResponseHeader).
+// "" when the connection or send fails, or the response does not
+// complete within 30s. Sends Connection: close and reads until
+// Content-Length / the final chunk is satisfied or the server
+// closes. httpBody decodes a chunked reply.
+pub fn httpRequest(host: str, port: i64, method: str, path: str, content_type: str, body: str) -> str {
+    return httpRequestTimeout(host, port, method, path, content_type, body, 30000)
+}
+
+// httpRequest with your own deadline: the whole response must
+// arrive within timeout_ms (slow-drip does not extend it), else
+// "" -- a partial response is discarded, never half-parsed.
+// timeout_ms <= 0 blocks forever.
+pub fn httpRequestTimeout(host: str, port: i64, method: str, path: str, content_type: str, body: str, timeout_ms: i64) -> str {
+    val fd: i64 = tcpConnect(host + "", port)
+    if fd < 0 {
+        return ""
+    }
+    var p: str = path
+    if len(p) == 0 {
+        p = "/"
+    }
+    var host_header: str = host + ""
+    if port != 80 {
+        host_header = "{host}:{port}"
+    }
+    var req: str = "{method} {p} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept-Encoding: identity\r\n"
+    if len(content_type) > 0 {
+        req = req + "Content-Type: {content_type}\r\n"
+    }
+    if len(body) > 0 || method == "POST" || method == "PUT" || method == "PATCH" {
+        val n: i64 = len(body)
+        req = req + "Content-Length: {n}\r\n"
+    }
+    req = req + "\r\n" + body
+    if!tcpSend(fd, req) {
+        tcpClose(fd)
+        return ""
+    }
+    var buf: str = ""
+    var timed_out: bool = false
+    val response: str = _httpReadBufferedTimeout(fd, &mut buf, true, timeout_ms, &mut timed_out)
+    tcpClose(fd)
+    if timed_out {
+        return ""
+    }
+    return response
+}
+
+pub fn httpGet(host: str, port: i64, path: str) -> str {
+    return httpRequest(host, port, "GET", path, "", "")
+}
+
+pub fn httpGetTimeout(host: str, port: i64, path: str, timeout_ms: i64) -> str {
+    return httpRequestTimeout(host, port, "GET", path, "", "", timeout_ms)
+}
+
+pub fn httpPost(host: str, port: i64, path: str, content_type: str, body: str) -> str {
+    return httpRequest(host, port, "POST", path, content_type, body)
+}
+
+// ---- internals ----
+
+// Split head from body at the blank line. Handles \r\n\r\n and the
+// looser \n\n. Returns true when a separator was found; without one
+// head_end is the whole string and body_start is past the end.
+fn _httpSplitHead(raw: &str, _head_end: &mut i64, _body_start: &mut i64) -> bool {
+    val crlf: i64 = indexOf(raw, "\r\n\r\n")
+    if crlf >= 0 {
+        _head_end = crlf
+        _body_start = crlf + 4
+        return true
+    }
+    val lf: i64 = indexOf(raw, "\n\n")
+    if lf >= 0 {
+        _head_end = lf
+        _body_start = lf + 2
+        return true
+    }
+    _head_end = len(raw)
+    _body_start = len(raw)
+    return false
+}
+
+// Next space-separated token, skipping leading spaces/tabs/CR/LF.
+// Advances pos past the token. "" at end of string.
+fn _httpNextToken(s: &str, pos: &mut i64) -> str {
+    val n: i64 = len(s)
+    while pos < n {
+        val b: i64 = byteAt(s, pos)
+        if b == 32 || b == 9 || b == 13 || b == 10 {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    val start: i64 = pos + 0
+    while pos < n {
+        val b: i64 = byteAt(s, pos)
+        if b == 32 || b == 9 || b == 13 || b == 10 {
+            break
+        }
+        pos += 1
+    }
+    return substring(s, start, pos - start)
+}
+
+fn _httpHeaderIn(headers: str, name: str) -> str {
+    val want: str = toLower(trim(name))
+    val n: i64 = len(headers)
+    var pos: i64 = 0
+    while pos < n {
+        val rest: str = substring(headers, pos, n - pos)
+        val nl: i64 = indexOf(rest, "\n")
+        var line: str = rest
+        if nl >= 0 {
+            line = substring(headers, pos, nl)
+            pos = pos + nl + 1
+        } else {
+            pos = n
+        }
+        val colon: i64 = indexOf(line, ":")
+        if colon > 0 {
+            val hname: str = toLower(trim(substring(line, 0, colon)))
+            if hname == want {
+                return trim(substring(line, colon + 1, len(line) - colon - 1))
+            }
+        }
+    }
+    return ""
+}
+
+// Content-Length from a header block, or -1 when absent/not a number.
+fn _httpContentLength(headers: str) -> i64 {
+    val value: str = _httpHeaderIn(headers, "content-length")
+    if len(value) == 0 {
+        return - 1
+    }
+    var i: i64 = 0
+    while i < len(value) {
+        val b: i64 = byteAt(value, i)
+        if b < 48 || b > 57 {
+            return - 1
+        }
+        i += 1
+    }
+    return parseI64(value)
+}
+
+// Does this header block say Transfer-Encoding: chunked?
+// Token match (not substring) over the comma list, so
+// "gzip, chunked" counts and "xchunked" does not.
+fn _httpIsChunked(headers: str) -> bool {
+    var rest: str = toLower(_httpHeaderIn(headers, "transfer-encoding"))
+    while len(rest) > 0 {
+        var token: str = rest + ""
+        val comma: i64 = indexOf(rest, ",")
+        if comma >= 0 {
+            token = substring(rest, 0, comma)
+            rest = substring(rest, comma + 1, len(rest) - comma - 1)
+        } else {
+            rest = ""
+        }
+        if trim(token) == "chunked" {
+            return true
+        }
+    }
+    return false
+}
+
+// Scan a chunked body starting at start in data, collecting the
+// decoded payload into out. Returns the offset just past the
+// final chunk's trailers, -1 when more bytes are needed, or -2
+// when the framing is malformed (bad size, missing CRLF after a
+// chunk, absurd sizes) -- the caller must not keep reading a
+// desynced stream as if it were the next message. Chunk
+// extensions ("4; ext=1") are ignored; trailers are skipped.
+fn _httpChunkScan(data: &str, start: i64, out: &mut str) -> i64 {
+    var pos: i64 = start
+    var scanning: bool = true
+    while scanning {
+        val rest: str = substring(data, pos, len(data) - pos)
+        val nl: i64 = indexOf(rest, "\n")
+        if nl < 0 {
+            if len(rest) > 128 {
+                return - 2
+            }
+            return - 1
+        }
+        var line: str = trim(substring(data, pos, nl))
+        pos = pos + nl + 1
+        val semi: i64 = indexOf(line, ";")
+        if semi >= 0 {
+            line = trim(substring(line, 0, semi))
+        }
+        if len(line) == 0 {
+            return - 2
+        }
+        var size: i64 = 0
+        var i: i64 = 0
+        while i < len(line) {
+            val digit: i64 = _httpHexVal(byteAt(line, i))
+            if digit < 0 {
+                return - 2
+            }
+            size = size * 16 + digit
+            if size > 16777216 {
+                return - 2
+            }
+            i += 1
+        }
+        if size == 0 {
+            // Trailers: header lines up to the blank line.
+            var in_trailers: bool = true
+            while in_trailers {
+                val trest: str = substring(data, pos, len(data) - pos)
+                val tnl: i64 = indexOf(trest, "\n")
+                if tnl < 0 {
+                    if len(trest) > 16384 {
+                        return - 2
+                    }
+                    return - 1
+                }
+                val tline: str = trim(substring(data, pos, tnl))
+                pos = pos + tnl + 1
+                if len(tline) == 0 {
+                    in_trailers = false
+                }
+            }
+            scanning = false
+        } else {
+            if len(data) - pos < size {
+                return - 1
+            }
+            out = out + substring(data, pos, size)
+            pos = pos + size
+            if pos >= len(data) {
+                return - 1
+            }
+            val b: i64 = byteAt(data, pos)
+            if b == 13 {
+                if pos + 1 >= len(data) {
+                    return - 1
+                }
+                if byteAt(data, pos + 1) != 10 {
+                    return - 2
+                }
+                pos = pos + 2
+            } else if b == 10 {
+                pos = pos + 1
+            } else {
+                return - 2
+            }
+        }
+    }
+    return pos
+}
+
+// Decode a chunked body held in a string. Complete chunks only:
+// a truncated or malformed tail is dropped, never guessed at.
+fn _httpDecodeChunked(body: str) -> str {
+    var out: str = ""
+    val _end: i64 = _httpChunkScan(&body, 0, &mut out)
+    return out
+}
+
+// Byte length of the first complete message in data, -1 when
+// more bytes are needed, or -2 on malformed chunk framing.
+// Chunked wins over Content-Length when both are sent (framing
+// by the chunks keeps the stream in sync; the length header is
+// ignored). With Content-Length the message is head + that many
+// body bytes (anything past it is the next pipelined message).
+// Without either, a request is done at the blank line, while a
+// response is close-delimited (read_to_close: wait for EOF, so
+// never complete here).
+fn _httpMessageLength(data: &str, read_to_close: bool) -> i64 {
+    var head_end: i64 = 0
+    var body_start: i64 = 0
+    if!_httpSplitHead(data, &mut head_end, &mut body_start) {
+        return - 1
+    }
+    val head: str = substring(data, 0, head_end)
+    val nl: i64 = indexOf(head, "\n")
+    var headers: str = ""
+    if nl >= 0 {
+        headers = substring(head, nl + 1, len(head) - nl - 1)
+    }
+    if _httpIsChunked(headers.clone()) {
+        var decoded: str = ""
+        return _httpChunkScan(data, body_start, &mut decoded)
+    }
+    val cl: i64 = _httpContentLength(headers)
+    if cl >= 0 {
+        if len(data) - body_start >= cl {
+            return body_start + cl
+        }
+        return - 1
+    }
+    if read_to_close {
+        return - 1
+    }
+    return body_start
+}
+
+// Read exactly one message from conn, starting from whatever is
+// already in buf and leaving any pipelined leftover in buf for
+// the next call. "" when the peer closed with nothing pending,
+// or on malformed chunk framing (the stream is desynced; the
+// caller closes rather than parsing garbage as a new message).
+// At the 1 MiB cap, returns what arrived so far.
+fn _httpReadBuffered(conn: i64, buf: &mut str, read_to_close: bool) -> str {
+    var timed_out: bool = false
+    return _httpReadBufferedTimeout(conn, buf, read_to_close, 0, &mut timed_out)
+}
+
+// _httpReadBuffered with a deadline for the whole message:
+// timeout_ms <= 0 blocks forever. On timeout timed_out is set,
+// "" comes back, and whatever partial bytes arrived stay in buf
+// (the router uses that to tell idle from partial). The wait
+// rides fdPoll, a stub on Windows/WASM -- there the deadline
+// cannot fire and reads block as before, labelled in the header.
+fn _httpReadBufferedTimeout(conn: i64, buf: &mut str, read_to_close: bool, timeout_ms: i64, timed_out: &mut bool) -> str {
+    timed_out = false
+    var deadline: i64 = 0
+    if timeout_ms > 0 && osName() != "windows" && osName() != "wasm" {
+        deadline = monotonicMs() + timeout_ms
+    }
+    var done: bool = false
+    var msg: str = ""
+    while!done {
+        val n: i64 = _httpMessageLength(buf, read_to_close)
+        if n == -2 {
+            buf = ""
+            done = true
+        } else if n >= 0 {
+            msg = substring(buf, 0, n)
+            buf = substring(buf, n, len(buf) - n)
+            done = true
+        } else if len(buf) >= 1048576 {
+            msg = buf + ""
+            buf = ""
+            done = true
+        } else if deadline > 0 && !_httpWaitReadable(conn, deadline) {
+            timed_out = true
+            done = true
+        } else {
+            val chunk: str = tcpRecv(conn, 8192)
+            if len(chunk) == 0 {
+                msg = buf + ""
+                buf = ""
+                done = true
+            } else {
+                buf = buf + chunk
+            }
+        }
+    }
+    return msg
+}
+
+// Wait until conn is readable (or hung up) or the deadline
+// passes. False only on timeout; an early poll return (signal)
+// just re-waits with whatever time is left.
+fn _httpWaitReadable(conn: i64, deadline: i64) -> bool {
+    var waiting: bool = true
+    var ready: bool = false
+    while waiting {
+        val remaining: i64 = deadline - monotonicMs()
+        if remaining <= 0 {
+            waiting = false
+        } else if fdPoll(conn, -1, remaining) != 0 {
+            ready = true
+            waiting = false
+        }
+    }
+    return ready
+}
+
+// Read one message from a fresh buffer (no pipelining): until
+// complete, the peer closes, or 1 MiB have arrived.
+pub fn httpReadMessage(conn: i64, read_to_close: bool) -> str {
+    var buf: str = ""
+    return _httpReadBuffered(conn, &mut buf, read_to_close)
+}

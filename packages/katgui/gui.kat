@@ -1,0 +1,173 @@
+#strict
+// katgui -- native GUI for Kat. Retained widgets over the X11
+// dlopen builtins (Linux first; Win32/macOS roadmap). No webview,
+// no HTML, single-digit MiB. Dark theme, yellow accent (#ffd60a).
+
+struct Widget {
+    kind: i64,
+    text: str,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    value: i64,
+    handler: fn(i64) -> void
+}
+
+
+fn katguiClone(w: &Widget) -> Widget {
+    return Widget { kind: w.kind, text: w.text + "", x: w.x, y: w.y,
+                    w: w.w, h: w.h, value: w.value, handler: w.handler }
+}
+
+struct Window {
+    title: str,
+    width: i64,
+    height: i64,
+    widgets: Vec<Widget>,
+    cursorY: i64,
+    dark: bool,
+    tick: fn(&mut Window) -> void
+}
+
+impl Window {
+    fn new(title: str, width: i64, height: i64) -> Window {
+        return Window { title: title, width: width, height: height, widgets: vecNew<Widget>(), cursorY: 16, dark: true, tick: |_w: &mut Window| println("") }
+    }
+    fn label(&mut self, text: str) -> i64 {
+        self.widgets.push(Widget { kind: 0, text: text, x: 16, y: self.cursorY, w: self.width - 32, h: 24, value: 0, handler: |_x: i64| println("") })
+        self.cursorY += 32
+    return self.widgets.len() - 1
+}
+fn button(&mut self, text: str, handler: fn(i64) -> void) -> i64 {
+    self.widgets.push(Widget { kind: 1, text: text, x: 16, y: self.cursorY, w: 220, h: 40, value: 0, handler: handler })
+    self.cursorY += 52
+    return self.widgets.len() - 1
+}
+fn checkbox(&mut self, text: str, checked: bool) -> i64 {
+    self.widgets.push(Widget { kind: 2, text: text, x: 16, y: self.cursorY, w: 300, h: 28, value: if checked {
+        1
+    } else {
+        0
+    }, handler: |_x: i64| println("") })
+        self.cursorY += 36
+return self.widgets.len() - 1
+}
+fn slider(&mut self, text: str, value: i64) -> i64 {
+    self.widgets.push(Widget { kind: 3, text: text, x: 16, y: self.cursorY, w: 320, h: 36, value: value, handler: |_x: i64| println("") })
+        self.cursorY += 44
+return self.widgets.len() - 1
+}
+fn onTick(&mut self, handler: fn(&mut Window) -> void) { self.tick = handler }
+fn setText(&mut self, idx: i64, text: str) {
+        self.widgets[idx].text = text
+    }
+    fn text(self, idx: i64) -> str {
+    return self.widgets.get(idx).text + ""
+}
+fn value(self, idx: i64) -> i64 {
+    return self.widgets.get(idx).value
+}
+fn draw(self) {
+    val bg = if self.dark {
+        0x16161e
+    } else {
+        0xf5f5f5
+    }
+    val fg = if self.dark {
+        0xe8e8e8
+    } else {
+        0x1a1a1a
+    }
+    val panel = if self.dark {
+        0x23232f
+    } else {
+        0xffffff
+    }
+    val accent = 0xffd60a
+    guiClear(bg)
+    guiRect(0, 0, self.width, 4, accent)
+    var i = 0
+    while i < self.widgets.len() {
+        val w = self.widgets.get(i)
+        if w.kind == 0 {
+            guiText(w.x, w.y + 16, w.text, fg)
+        } else if w.kind == 1 {
+            guiRect(w.x, w.y, w.w, w.h, accent)
+            guiText(w.x + 14, w.y + 25, w.text, 0x1a1a1a)
+        } else if w.kind == 2 {
+            guiRect(w.x, w.y + 4, 18, 18, panel)
+            if w.value != 0 {
+                guiRect(w.x + 3, w.y + 7, 12, 12, accent)
+            }
+            guiText(w.x + 28, w.y + 18, w.text, fg)
+        } else if w.kind == 3 {
+            guiText(w.x, w.y + 14, "{w.text}: {w.value}", fg)
+            guiRect(w.x, w.y + 22, w.w, 6, panel)
+            guiRect(w.x, w.y + 22, w.w * w.value / 100, 6, accent)
+        }
+        i += 1
+    }
+    guiFlush()
+}
+fn click(&mut self, mx: i64, my: i64) -> bool {
+        var i = 0
+        while i < self.widgets.len() {
+            var kind = 0
+            var wx = 0
+            var wy = 0
+            var ww = 0
+            var wh = 0
+            var cur = 0
+            {
+                val w = self.widgets.get(i)
+                kind = w.kind
+                wx = w.x
+                wy = w.y
+                ww = w.w
+                wh = w.h
+                cur = w.value
+            }
+            if mx >= wx && mx < wx + ww && my >= wy && my < wy + wh {
+                if kind == 1 {
+                    val h = self.widgets.get(i).handler
+                    h(0)
+                    return true
+                }
+                if kind == 2 {
+                    self.widgets[i].value = if cur == 0 { 1 } else { 0 }
+                    return true
+                }
+                if kind == 3 {
+                    var v = (mx - wx) * 100 / ww
+                    if v < 0 { v = 0 }
+                    if v > 100 { v = 100 }
+                    self.widgets[i].value = v
+                    return true
+                }
+            }
+            i += 1
+        }
+        return false
+    }
+    fn run(&mut self) {
+    if!guiOpen(self.width, self.height, self.title) {
+        eprintln("katgui: no display (X11 unavailable)")
+        return
+    }
+    self.draw()
+    while true {
+        val ev = guiEvent(50)
+        if ev == 2 {
+            break
+        }
+        if ev >= 2000 && ev < 3000 {
+            self.click(guiMouseX(), guiMouseY())
+            self.draw()
+        } else if ev == 1 || ev == 3 {
+            self.draw()
+        }
+    }
+    guiClose()
+}
+}

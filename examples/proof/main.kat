@@ -1,0 +1,269 @@
+#strict
+// Proof program entry point: a 1,000+ LOC multi-file Kat program.
+// Builds a deterministic 240-player tier list, plays a seeded
+// season (single-threaded, then a parallel aggregation pass),
+// round-trips the roster through the text format and a real file,
+// and asserts its own invariants before printing the report.
+// Output is deterministic and identical on the C99 and LLVM
+// backends; tests/test_proof_program.py proves both.
+
+import "model.kat"
+import "parse.kat"
+import "store.kat"
+import "stats.kat"
+import "query.kat"
+import "report.kat"
+// Deterministic LCG so the season is identical on every run.
+struct Rng {
+    state: i64
+}
+
+impl Rng {
+    fn next(&mut self) -> i64 {
+        self.state =(self.state * 6364136223846793005 + 1442695040888963407) % 9223372036854775807
+        if self.state < 0 {
+            self.state = 0 - self.state
+        }
+        return self.state
+    }
+
+    fn below(&mut self, bound: i64) -> i64 {
+        return self.next() % bound
+    }
+}
+
+fn seedRoster() -> str {
+    var text = "# seeded roster\n"
+    var rng = Rng { state: 88172645463325252 }
+    var i = 0
+    while i < 240 {
+        val rating = 900 + rng.below(1700)
+        val tier = tierForRating(rating)
+        val label = tier.label()
+        text = text + "player{i}|{label}|0|0|{rating}\n"
+        i += 1
+    }
+    // A few hand-placed names the queries below look for.
+    text = text + "kaity|HT3|0|0|1850\n"
+    text = text + "itsumiz|HT2|0|0|2150\n"
+    text = text + "mayumi|LT2|0|0|1980\n"
+    // Deliberately broken lines: parse errors, not panics.
+    text = text + "broken|XX9|0|0|1500\n"
+    text = text + "too|few|fields\n"
+    text = text + "|HT1|0|0|2500\n"
+    text = text + "negative|LT5|0|0|-5\n"
+    return text
+}
+
+fn playSeason(registry: &mut Registry, matches: i64) -> i64 {
+    var rng = Rng { state: 1442695040888963407 }
+    var played = 0
+    var attempts = 0
+    while played < matches && attempts < matches * 4 {
+        attempts += 1
+        val a = rng.below(registry.size())
+        val b = rng.below(registry.size())
+        if a == b {
+            continue
+        }
+        val playerA = registry.playerAt(a)
+        val playerB = registry.playerAt(b)
+        // Higher rating wins more often, but upsets happen.
+        val expected = expectedPermille(playerA.rating, playerB.rating)
+        val roll = rng.below(1000)
+        val rounds = 3 + rng.below(8)
+        var result: Result<MatchRecord, RegistryError> = Err(RegistryError.Unknown("unset"))
+        if roll < expected {
+            result = registry.applyResult(&playerA.name, &playerB.name, rounds)
+        } else {
+            result = registry.applyResult(&playerB.name, &playerA.name, rounds)
+        }
+        if result.isOk() {
+            played += 1
+        }
+    }
+    return played
+}
+
+fn parallelRatingSum(registry: &Registry) -> i64 {
+    // Fan the rating sum out over channels: four workers, each
+    // summing a slice, results joined deterministically.
+    val results = chan<i64>(4)
+    val total = registry.size()
+    val chunk =(total + 3) / 4
+    var worker = 0
+    while worker < 4 {
+        val start = worker * chunk
+        var ratings = []
+        var i = start
+        while i < start + chunk && i < total {
+            ratings.push(registry.players.get(i).rating)
+            i += 1
+        }
+        spawn {
+            var partial = 0
+            for rating in ratings {
+                partial += rating
+            }
+            results.send(partial)
+        }
+        worker += 1
+    }
+    var sum = 0
+    var received = 0
+    while received < 4 {
+        sum += results.recv()
+        received += 1
+    }
+    return sum
+}
+
+fn mutexCounterDemo() -> i64 {
+    val counter = mutex<i64>(0)
+    val done = chan<i64>(8)
+    var worker = 0
+    while worker < 8 {
+        spawn {
+            var i = 0
+            while i < 250 {
+                counter.lock {
+                    data => data += 1
+                }
+                i += 1
+            }
+            done.send(1)
+        }
+        worker += 1
+    }
+    var received = 0
+    while received < 8 {
+        received += done.recv()
+    }
+    val total = counter.lock {
+        data => data
+    }
+    return total
+}
+
+fn checkInvariants(registry: &Registry) -> i64 {
+    var failures = 0
+    if totalWins(registry) != registry.matchCount() {
+        failures += 1
+    }
+    if totalLosses(registry) != registry.matchCount() {
+        failures += 1
+    }
+    val distribution = tierDistribution(registry)
+    if distribution.sum() != registry.size() {
+        failures += 1
+    }
+    val ranked = sortedByScore(registry)
+    var i = 1
+    while i < ranked.len() {
+        if ranked.get(i).score() > ranked.get(i - 1).score() {
+            failures += 1
+        }
+        i += 1
+    }
+    for player in registry.players {
+        if player.rating < 0 {
+            failures += 1
+        }
+        if player.bestStreak < player.streak {
+            failures += 1
+        }
+        if player.peak.rank() > player.tier.rank() && player.games() == 0 {
+            failures += 1
+        }
+    }
+    return failures
+}
+
+fn main() {
+    val baseline = allocLive()
+    val rosterText = seedRoster()
+    val report = parseRoster(&rosterText)
+    println("parsed={report.players.len()} errors={report.errors.len()} skipped={report.skipped}")
+    for error in report.errors {
+        println("  parse error: {error.describe()}")
+    }
+
+    var registry = newRegistry()
+    val added = registry.addRoster(&report.players)
+    println("registered={added} size={registry.size()}")
+
+    val duplicate = registry.addPlayer(newPlayer("kaity", Tier.LT5, 1000))
+    if duplicate.isOk() {
+        println("duplicate accepted (bug)")
+    } else {
+        val error = duplicate.err().unwrapOr(RegistryError.Unknown("?"))
+        println("duplicate rejected: {error.describe()}")
+    }
+
+    val played = playSeason(&mut registry, 3000)
+    println("season matches={played}")
+
+    val failures = checkInvariants(&registry)
+    println("invariant failures={failures}")
+    assert(failures == 0)
+
+    val parallelSum = parallelRatingSum(&registry)
+    println("rating sum serial={sumRatings(&registry)} parallel={parallelSum}")
+    assert(parallelSum == sumRatings(&registry))
+
+    val counterTotal = mutexCounterDemo()
+    println("mutex counter={counterTotal}")
+    assert(counterTotal == 2000)
+
+    print(summaryText(&registry))
+    print(bucketsText(&registry))
+    print(tierTableText(&registry))
+    print(leaderboardText(&registry, 10))
+    print(recentText(&registry, 5))
+
+    val kaityRank = rankOf(&registry, "kaity").unwrapOr(-1)
+    val kaityPercentile = percentileOf(&registry, "kaity").unwrapOr(-1)
+    println("kaity rank={kaityRank} percentile={permilleText(kaityPercentile)}")
+    val kaity = registry.lookup("kaity")
+    if kaity.isSome() {
+        println(kaity.unwrapOr(newPlayer("?", Tier.LT5, 0)).show())
+    } else {
+        println("kaity missing (bug)")
+    }
+    val headToHeadResult = headToHead(&registry, "kaity", "itsumiz")
+    println("kaity vs itsumiz: {headToHeadResult.get(0)}-{headToHeadResult.get(1)}")
+
+    val prefixHits = searchPrefix(&registry, "player23")
+    println("prefix player23: {namesText(&prefixHits)}")
+    val containsHits = searchContains(&registry, "sumi")
+    println("contains sumi: {namesText(&containsHits)}")
+    val hot = hotStreaks(&registry, 5)
+    println("hot streaks>=5: {hot.len()}")
+    val byName = sortedByName(&registry)
+    val firstPage = pageOf(&byName, 0, 5)
+    println("name page 0: {namesText(&firstPage)} pages={pageCount(registry.size(), 50)}")
+    // Text round-trip: serialize, reparse, compare.
+    val serialized = serializeRoster(&registry.players)
+    val reparsed = parseRoster(&serialized)
+    println("roundtrip players={reparsed.players.len()} errors={reparsed.errors.len()}")
+    assert(reparsed.players.len() == registry.size())
+    assert(reparsed.errors.len() == 0)
+    // File round-trip through the real filesystem.
+    val path = "kat-proof-roster.txt"
+    writeFile(path, serialized)
+    val fromDisk = readFile(path)
+    val diskReport = parseRoster(&fromDisk)
+    println("file roundtrip players={diskReport.players.len()}")
+    assert(diskReport.players.len() == registry.size())
+    deleteFile(path)
+    println("file cleaned={fileExists(path) == false}")
+
+    val upsets = upsetMatches(&registry)
+    println("upset matches recorded={upsets.len()}")
+    if upsets.len() > 0 {
+        println("first upset: {upsets.get(0).show()}")
+    }
+
+    println("allocLive baseline={baseline}")
+    println("proof ok")
+}

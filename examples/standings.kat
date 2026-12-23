@@ -1,0 +1,22 @@
+#strict
+// The starter packages composing: csv reads the match log,
+// collections counts wins, text titles the board, json emits it.
+// In your own project: katpkg add csv collections text json, then
+// import "kat_modules/<name>/<name>.kat" for each.
+import "../packages/csv/csv.kat"
+import "../packages/collections/collections.kat"
+import "../packages/text/text.kat"
+import "../packages/json/json.kat"
+
+fn main() {
+    val log = "winner,loser\nkaity,lily\n\"ww,5ts\",kaity\nkaity,ww5ts\nlily,kaity\nkaity,lily\n"
+    val rows = csvParse(log)
+    val winners = csvColumnByName(&rows, "winner")
+    val wins = cxCountsStr(&winners)
+
+    println(txTitle("lextion vanilla standings"))
+    for top in cxTopStr(&wins, 3) {
+        println("  {top.name}: {top.count}")
+    }
+    println(jsonEncode(jsonFromMapI64(&wins)))
+}

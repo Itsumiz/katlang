@@ -1,0 +1,44 @@
+#strict
+enum Color {
+    Red,
+    Green,
+    Blue
+}
+
+fn next(c: Color) -> Color {
+    return match c {
+        Color.Red => Color.Green,
+        Color.Green => Color.Blue,
+        Color.Blue => Color.Red,
+    }
+}
+
+enum Shape {
+    Circle(f64),
+    Rect(f64),
+    None
+}
+
+fn area(s: &Shape) -> f64 {
+    return match s {
+        Shape.Circle(r) => 3.0 * r * r,
+        Shape.Rect(w) => w * w,
+        Shape.None => 0.0,
+    }
+}
+
+fn main() {
+    var c = Color.Red
+    for _i in 0..4 {
+        println("{c} -> {next(c)}")
+        c = next(c)
+    }
+    println(Color.Red < Color.Blue)
+    match c {
+        Color.Red | Color.Green => println("warm or go")
+        Color.Blue => println("cool")
+    }
+    val shape = Shape.Circle(2.0)
+    println("{shape} area={area(&shape)}")
+    println(Shape.None)
+}

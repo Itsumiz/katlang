@@ -1,0 +1,229 @@
+#strict
+// katcord -- Discord bot library for Kat. REST over real TLS
+// (httpsRequest, OpenSSL, cert verified). Gateway websocket is
+// the documented next stage; today bot.run() polls watched
+// channels via REST. Token comes from env, never code.
+
+fn katcordEscape(s: &str) -> str {
+    var out = ""
+    var i = 0
+    while i < len(s) {
+        val c = byteAt(s, i)
+        if c == 34 {
+            out += "\\\""
+        } else if c == 92 {
+            out += "\\\\"
+        } else if c == 10 {
+            out += "\\n"
+        } else if c == 13 {
+            out += "\\r"
+        } else if c == 9 {
+            out += "\\t"
+        } else if c >= 128 {
+            out += chr(codepointAt(s, i))
+            // skip UTF-8 continuation bytes
+            while i + 1 < len(s) && byteAt(s, i + 1) >= 128 && byteAt(s, i + 1) < 192 {
+                i += 1
+            }
+        } else {
+            out += substring(s, i, 1)
+        }
+        i += 1
+    }
+    return out
+}
+
+struct Embed {
+    title: str,
+    description: str,
+    color: i64,
+    footer: str,
+    fields: str
+}
+
+impl Embed {
+    fn new() -> Embed {
+        return Embed { title: "", description: "", color: 16766986, footer: "Kat 🐱", fields: "" }
+    }
+    fn title(move self, t: str) -> Embed {
+        self.title = t
+        return self
+    }
+    fn description(move self, d: str) -> Embed {
+        self.description = d
+        return self
+    }
+    fn color(move self, c: i64) -> Embed {
+        self.color = c
+        return self
+    }
+    fn footer(move self, f: str) -> Embed {
+        self.footer = f
+        return self
+    }
+    fn field(move self, name: str, value: str, inline: bool) -> Embed {
+        if len(self.fields) > 0 {
+            self.fields += ","
+        }
+        self.fields += "{{\"name\":\"" + katcordEscape(name) + "\",\"value\":\"" + katcordEscape(value) + "\",\"inline\":" + strOf(inline) + "}}"
+        return self
+    }
+    fn toJson(self) -> str {
+        var out = "{{\"title\":\"" + katcordEscape(self.title) + "\",\"description\":\"" + katcordEscape(self.description) + "\",\"color\":" + strOf(self.color)
+        if len(self.fields) > 0 {
+            out += ",\"fields\":[" + self.fields + "]"
+        }
+        out += ",\"footer\":{{\"text\":\"" + katcordEscape(self.footer) + "\"}}"
+        return out
+    }
+}
+
+fn katcordRest(token: &str, method: str, path: str, body: str) -> str {
+    val headers = "Authorization: Bot {token}\r\nContent-Type: application/json\r\nUser-Agent: Katcord (Kat, 0.1)\r\n"
+    var resp = httpsRequest(method, "discord.com", path, headers, body)
+    if contains(resp, " 429") {
+        // rate limited: honour retry_after (seconds, float) roughly
+        sleepMs(1000)
+        resp = httpsRequest(method, "discord.com", path, headers, body)
+    }
+    return resp
+}
+
+fn katcordStatus(resp: &str) -> i64 {
+    // "HTTP/1.1 200 OK" -> 200
+    val sp = indexOf(resp, " ")
+    if sp < 0 {
+        return 0
+    }
+    return parseI64(substring(resp, sp + 1, 3))
+}
+
+struct Ctx {
+    token: str,
+    channelId: str,
+    author: str,
+    content: str,
+    args: str,
+    pingMs: i64
+}
+
+impl Ctx {
+    fn reply(self, text: str) -> bool {
+        val body = "{{\"content\":\"" + katcordEscape(text) + "\"}}"
+        val resp = katcordRest(self.token, "POST", "/api/v10/channels/{self.channelId}/messages", body)
+        return katcordStatus(resp) == 200
+    }
+    fn replyEmbed(self, embed: Embed) -> bool {
+        val body = "{{\"embeds\":[" + embed.toJson() + "]}}"
+        val resp = katcordRest(self.token, "POST", "/api/v10/channels/{self.channelId}/messages", body)
+        return katcordStatus(resp) == 200
+    }
+}
+
+struct Message {
+    token: str,
+    channelId: str,
+    author: str,
+    content: str
+}
+
+impl Message {
+    fn reply(self, text: str) -> bool {
+        val ctx = Ctx { token: self.token + "", channelId: self.channelId + "", author: self.author + "", content: self.content + "", args: "", pingMs: 0 }
+        return ctx.reply(text)
+    }
+}
+
+struct Bot {
+    token: str,
+    prefix: str,
+    names: Vec<str>,
+    handlers: Vec < fn(Ctx) -> void >,
+    channels: Vec<str>,
+    lastId: str,
+    hasOnMessage: bool,
+    onMessageFn: fn(Message) -> void
+}
+
+fn katcordNoop(msg: Message) {
+    println(msg.content)
+}
+
+impl Bot {
+    fn new(token: str) -> Bot {
+        return Bot { token: token, prefix: "!", names: vecNew<str>(), handlers: vecNew < fn(Ctx) -> void >(), channels: vecNew<str>(), lastId: "", hasOnMessage: false, onMessageFn: | msg: Message | println(msg.content) }
+    }
+    fn command(&mut self, name: str, handler: fn(Ctx) -> void) {
+        self.names.push(name)
+        self.handlers.push(handler)
+    }
+    fn onMessage(&mut self, handler: fn(Message) -> void) {
+        self.onMessageFn = handler
+        self.hasOnMessage = true
+    }
+    fn watch(&mut self, channelId: str) {
+        self.channels.push(channelId)
+    }
+    fn dispatch(self, ctx: Ctx) -> bool {
+        // "!ping args" -> handler for "ping" with ctx.args = "args"
+        if!startsWith(ctx.content, self.prefix) {
+            return false
+        }
+        val rest = substring(ctx.content, len(self.prefix), len(ctx.content) - len(self.prefix))
+        val sp = indexOf(rest, " ")
+        var name = rest + ""
+        var args = ""
+        if sp >= 0 {
+            name = substring(rest, 0, sp)
+            args = substring(rest, sp + 1, len(rest) - sp - 1)
+        }
+        var i = 0
+        while i < self.names.len() {
+            if self.names.get(i) == name {
+                val c = Ctx { token: ctx.token + "", channelId: ctx.channelId + "", author: ctx.author + "", content: ctx.content + "", args: args + "", pingMs: ctx.pingMs }
+                val h = self.handlers.get(i)
+                h(c)
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    fn send(self, channelId: str, text: str) -> bool {
+        val ctx = Ctx { token: self.token + "", channelId: channelId, author: "", content: "", args: "", pingMs: 0 }
+        return ctx.reply(text)
+    }
+    fn run(self) {
+        // REST polling stage: gateway websocket is next (see README).
+        // Polls watched channels for new messages, dispatches commands.
+        println("katcord: polling {self.channels.len()} channel(s), prefix {self.prefix}")
+        while true {
+            var ci = 0
+            while ci < self.channels.len() {
+                val ch = self.channels.get(ci) + ""
+                var path = "/api/v10/channels/{ch}/messages?limit=5"
+                if len(self.lastId) > 0 {
+                    path += "&after={self.lastId}"
+                }
+                val t0 = monotonicMs()
+                val resp = katcordRest(self.token, "GET", path, "")
+                val ping = monotonicMs() - t0
+                if katcordStatus(resp) == 200 {
+                    // minimal extraction: first "content" + "id" + author
+                    val cpos = indexOf(resp, "\"content\": \"")
+                    if cpos >= 0 {
+                        val start = cpos + 12
+                        val end = indexOf(substring(resp, start, len(resp) - start), "\"")
+                        if end > 0 {
+                            val content = substring(resp, start, end)
+                            val ctx = Ctx { token: self.token + "", channelId: ch, author: "", content: content, args: "", pingMs: ping }
+                            self.dispatch(ctx)
+                        }
+                    }
+                }
+                ci += 1
+            }
+            sleepMs(2000)
+        }
+    }
+}

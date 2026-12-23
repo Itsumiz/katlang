@@ -1,0 +1,33 @@
+#strict
+struct Point {
+    x: i64,
+    y: i64
+}
+
+fn dist2(p: &Point) -> i64 {
+    return p.x * p.x + p.y * p.y
+}
+
+fn main() {
+    var p = Point { x: 3, y: 4 }
+    println(dist2(&p))
+    p.x = 6
+    println("p = ({p.x}, {p.y}) dist2 = {dist2(&p)}")
+
+    val xs: [i64; 5] = [10, 20, 30, 40, 50]
+    var sum = 0
+    for x in xs {
+        sum += x
+    }
+    println("array sum = {sum}, len = {len(xs)}")
+
+    var n = 0
+    while n < 5 {
+        n += 1
+        if n == 3 {
+            continue
+        }
+        print(n)
+    }
+    println("")
+}

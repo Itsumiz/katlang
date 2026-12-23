@@ -1,0 +1,22 @@
+#strict
+// text example. In your own project:
+//   katpkg add text
+//   import "kat_modules/text/text.kat";
+import "text.kat"
+
+fn main() {
+    var b: TextBuilder = TextBuilder.new()
+    b.line(txCenter("standings", 21))
+    b.line("1. kaity")
+    b.line("2. lily")
+    print(b.build())
+    println(txSlug("Hello, Kat World!"))
+    println(txTitle("  hello   kat "))
+    println(txTruncate("a very long announcement", 12))
+    val wrapped: Vec<str> = txWrap("kat makes coding feel like play again", 16)
+    var i: i64 = 0
+    while i < wrapped.len() {
+        println("| {wrapped[i]}")
+        i += 1
+    }
+}

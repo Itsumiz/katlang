@@ -1,0 +1,335 @@
+// mathx -- extra math for Kat, beyond the builtins.
+//
+// No #strict/#nonstrict directive on purpose: an imported file with no
+// directive inherits the root file's rules, so this package works in
+// both modes. (An explicit directive here would make the opposite-mode
+// root a compile error.)
+//
+// All public names are prefixed mx because Kat imports are a flat
+// namespace. Builtins already cover min/max/abs/sqrt/floor/ceil/round/
+// trunc/toI64/toF64, so they are not re-wrapped here.
+//
+// Usage:
+//   katpkg add mathx
+//   import "kat_modules/mathx/mathx.kat";
+
+// ---- constants ----
+
+pub const mxPi: f64 = 3.141592653589793
+pub const mxTau: f64 = 6.283185307179586
+pub const mxE: f64 = 2.718281828459045
+// ---- clamping / interpolation ----
+
+// Clamp x into [lo, hi]. If lo > hi the bounds are swapped first, so
+// the result is always inside the interval between them.
+pub fn mxClampI64(x: i64, lo: i64, hi: i64) -> i64 {
+    var a: i64 = lo
+    var b: i64 = hi
+    if a > b {
+        val t: i64 = a
+        a = b
+        b = t
+    }
+    if x < a {
+        return a
+    }
+    if x > b {
+        return b
+    }
+    return x
+}
+
+pub fn mxClampF64(x: f64, lo: f64, hi: f64) -> f64 {
+    var a: f64 = lo
+    var b: f64 = hi
+    if a > b {
+        val t: f64 = a
+        a = b
+        b = t
+    }
+    if x < a {
+        return a
+    }
+    if x > b {
+        return b
+    }
+    return x
+}
+
+// Clamp to [0.0, 1.0] -- handy for lerp factors and alpha values.
+pub fn mxClamp01(x: f64) -> f64 {
+    return mxClampF64(x, 0.0, 1.0)
+}
+
+// Linear interpolation: t = 0 gives a, t = 1 gives b. t is NOT
+// clamped, so t outside [0, 1] extrapolates.
+pub fn mxLerp(a: f64, b: f64, t: f64) -> f64 {
+    return a + (b - a) * t
+}
+
+// Inverse of mxLerp: where does x sit between a and b, as a t value?
+// Returns 0.0 when a == b (no meaningful answer).
+pub fn mxInverseLerp(a: f64, b: f64, x: f64) -> f64 {
+    if a == b {
+        return 0.0
+    }
+    return (x - a) / (b - a)
+}
+
+// Rescale x from [in_lo, in_hi] onto [out_lo, out_hi] (not clamped).
+// Returns out_lo when the input range is empty.
+pub fn mxMapRange(x: f64, in_lo: f64, in_hi: f64, out_lo: f64, out_hi: f64) -> f64 {
+    return mxLerp(out_lo, out_hi, mxInverseLerp(in_lo, in_hi, x))
+}
+
+// True when lo <= x <= hi (bounds swapped if given backwards).
+pub fn mxBetweenI64(x: i64, lo: i64, hi: i64) -> bool {
+    return mxClampI64(x, lo, hi) == x
+}
+
+pub fn mxBetweenF64(x: f64, lo: f64, hi: f64) -> bool {
+    return mxClampF64(x, lo, hi) == x
+}
+
+// ---- sign / parity ----
+
+pub fn mxSignI64(x: i64) -> i64 {
+    if x > 0 {
+        return 1
+    }
+    if x < 0 {
+        return - 1
+    }
+    return 0
+}
+
+// -1.0 / 0.0 / 1.0. NaN gives 0.0 (both comparisons are false).
+pub fn mxSignF64(x: f64) -> f64 {
+    if x > 0.0 {
+        return 1.0
+    }
+    if x < 0.0 {
+        return - 1.0
+    }
+    return 0.0
+}
+
+pub fn mxIsEven(x: i64) -> bool {
+    return x % 2 == 0
+}
+
+pub fn mxIsOdd(x: i64) -> bool {
+    return x % 2 != 0
+}
+
+// ---- integer number theory ----
+
+// Greatest common divisor, always >= 0. mxGcd(0, 0) is 0.
+pub fn mxGcd(a: i64, b: i64) -> i64 {
+    var x: i64 = abs(a)
+    var y: i64 = abs(b)
+    while y != 0 {
+        val r: i64 = x % y
+        x = y
+        y = r
+    }
+    return x
+}
+
+// Least common multiple, always >= 0. 0 if either input is 0.
+// Divides before multiplying to delay overflow; the result still
+// wraps (Kat i64 arithmetic) if the true lcm exceeds i64.
+pub fn mxLcm(a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    val g: i64 = mxGcd(a, b)
+    return abs(a / g * b)
+}
+
+// base ** exp for exp >= 0. Negative exponents return 0 (the true
+// result is a fraction; use mxPowF64 if you need it). Overflow
+// wraps like all Kat i64 arithmetic.
+pub fn mxPowI64(base: i64, exp: i64) -> i64 {
+    if exp < 0 {
+        return 0
+    }
+    var result: i64 = 1
+    var b: i64 = base
+    var e: i64 = exp
+    while e > 0 {
+        if e % 2 == 1 {
+            result = result * b
+        }
+        e = e / 2
+        if e > 0 {
+            b = b * b
+        }
+    }
+    return result
+}
+
+// base ** exp with a float base; negative exponents give the
+// reciprocal. mxPowF64(0.0, negative) is +inf (IEEE division).
+pub fn mxPowF64(base: f64, exp: i64) -> f64 {
+    if exp == 0 {
+        return 1.0
+    }
+    var result: f64 = 1.0
+    var b: f64 = base
+    var e: i64 = exp
+    if e < 0 {
+        e = -e
+    }
+    while e > 0 {
+        if e % 2 == 1 {
+            result = result * b
+        }
+        e = e / 2
+        if e > 0 {
+            b = b * b
+        }
+    }
+    if exp < 0 {
+        return 1.0 / result
+    }
+    return result
+}
+
+// n! -- exact up to 20!; 21! and beyond wrap. Asserts n >= 0.
+pub fn mxFactorial(n: i64) -> i64 {
+    assert(n >= 0, "mxFactorial: negative input {n}")
+    var result: i64 = 1
+    var i: i64 = 2
+    while i <= n {
+        result = result * i
+        i += 1
+    }
+    return result
+}
+
+// Trial division up to sqrt(n). Fine for everyday values; do not use
+// it to hunt for large primes.
+pub fn mxIsPrime(n: i64) -> bool {
+    if n < 2 {
+        return false
+    }
+    if n == 2 || n == 3 {
+        return true
+    }
+    if n % 2 == 0 || n % 3 == 0 {
+        return false
+    }
+    var i: i64 = 5
+    while i <= n / i {
+        if n % i == 0 || n % (i + 2) == 0 {
+            return false
+        }
+        i += 6
+    }
+    return true
+}
+
+// Iterative Fibonacci: mxFib(0) = 0, mxFib(1) = 1. Exact up to
+// mxFib(92); beyond that the result wraps. Asserts n >= 0.
+pub fn mxFib(n: i64) -> i64 {
+    assert(n >= 0, "mxFib: negative input {n}")
+    var a: i64 = 0
+    var b: i64 = 1
+    var i: i64 = 0
+    while i < n {
+        val next: i64 = a + b
+        a = b
+        b = next
+        i += 1
+    }
+    return a
+}
+
+// Floor of log2(n) for n >= 1 (position of the highest set bit).
+// Returns -1 for n <= 0.
+pub fn mxLog2Floor(n: i64) -> i64 {
+    if n <= 0 {
+        return - 1
+    }
+    var result: i64 = 0
+    var v: i64 = n
+    while v > 1 {
+        v = v / 2
+        result += 1
+    }
+    return result
+}
+
+// Euclidean modulo: result always has the sign of b (or is 0), unlike
+// Kat's % which follows the dividend. mxModEuclid(-7, 3) == 2.
+// Panics on b == 0, like %.
+pub fn mxModEuclid(a: i64, b: i64) -> i64 {
+    val r: i64 = a % b
+    if r != 0 && (r < 0) != (b < 0) {
+        return r + b
+    }
+    return r
+}
+
+// Euclidean division, paired with mxModEuclid:
+// a == mxDivEuclid(a, b) * b + mxModEuclid(a, b). Panics on b == 0.
+pub fn mxDivEuclid(a: i64, b: i64) -> i64 {
+    val q: i64 = a / b
+    val r: i64 = a % b
+    if r != 0 && (r < 0) != (b < 0) {
+        return q - 1
+    }
+    return q
+}
+
+// ---- angles / geometry ----
+
+pub fn mxDegToRad(deg: f64) -> f64 {
+    return deg * mxPi / 180.0
+}
+
+pub fn mxRadToDeg(rad: f64) -> f64 {
+    return rad * 180.0 / mxPi
+}
+
+// sqrt(a*a + b*b). No overflow scaling: huge inputs give inf.
+pub fn mxHypot(a: f64, b: f64) -> f64 {
+    return sqrt(a * a + b * b)
+}
+
+// Euclidean distance between two 2D points.
+pub fn mxDistance(x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    return mxHypot(x2 - x1, y2 - y1)
+}
+
+// ---- float helpers ----
+
+// Round to a number of decimal places (half away from zero, matching
+// the round() builtin). Negative places round to tens/hundreds/etc.
+pub fn mxRoundPlaces(x: f64, places: i64) -> f64 {
+    val scale: f64 = mxPowF64(10.0, places)
+    return round(x * scale) / scale
+}
+
+// |a - b| <= eps (default 1e-6, so mxApproxEq(a, b) just works).
+// NaN on either side gives false.
+pub fn mxApproxEq(a: f64, b: f64, eps: f64 = 0.000001) -> bool {
+    return abs(a - b) <= eps
+}
+
+// ---- random ----
+
+// Random integer in [lo, hi], both ends inclusive (wraps the
+// randomI64 builtin; bounds are swapped if given backwards).
+// Note: randomI64 is an OS builtin -- on WASM it is stubbed and
+// returns lo, so this is deterministic there.
+pub fn mxRandomRange(lo: i64, hi: i64) -> i64 {
+    return randomI64(lo, hi)
+}
+
+// Random float in [0.0, 1.0) with 2^-31 granularity. On WASM the
+// stubbed randomI64 makes this always 0.0.
+pub fn mxRandomF64() -> f64 {
+    return toF64(randomI64(0, 2147483647)) / 2147483648.0
+}

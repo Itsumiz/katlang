@@ -1,0 +1,280 @@
+// collections -- Vec/Map jobs Kat's builtins do not cover yet:
+// order-preserving unique, frequency counts, top-N of a counter,
+// chunk/flatten, zip pairs, range/repeat, sorted copies.
+//
+// Vec already has map/filter/find/count/any/all/sort/sum/min/max
+// and friends as builtins, so none of that is re-wrapped here.
+//
+// No #strict/#nonstrict directive on purpose: an imported file
+// with no directive inherits the root file's rules, so this
+// package works in both modes.
+//
+// Public surface is explicit `pub` (the cx* functions +
+// CxCount/CxPair with pub fields); _cx internals are private
+// and enforced (E_VIS) across files. Names are prefixed
+// cx / Cx for the flat import namespace.
+// Inputs are borrowed (&Vec / &Map) and never mutated; results
+// are fresh owned values. Concrete i64/str variants instead of
+// generics: a generic fn cannot move an owned element out of a
+// borrowed Vec<T> in #strict, so generic unique/chunk would not
+// compile for the types people actually hold.
+//
+// Usage:
+//   katpkg add collections
+//   import "kat_modules/collections/collections.kat";
+//
+//   val hits: Vec<str> = ["/", "/about", "/", "/"]  // annotation: bare [...] is a fixed array
+//   val counts = cxCountsStr(&hits)
+//   for top in cxTopStr(&counts, 2) {
+//       println("{top.name}: {top.count}")
+//   }
+
+// ---- unique, first occurrence wins, order kept ----
+
+pub fn cxUniqueI64(xs: &Vec<i64>) -> Vec<i64> {
+    var out = []
+    var i: i64 = 0
+    while i < xs.len() {
+        if!out.contains(xs[i]) {
+            out.push(xs[i])
+        }
+        i += 1
+    }
+    return out
+}
+
+pub fn cxUniqueStr(xs: &Vec<str>) -> Vec<str> {
+    var out = []
+    var i: i64 = 0
+    while i < xs.len() {
+        if!out.contains(xs[i] + "") {
+            out.push(xs[i] + "")
+        }
+        i += 1
+    }
+    return out
+}
+
+// ---- frequency counts ----
+
+// How many times each value appears: cxCountsStr(["a","b","a"])
+// is {"a": 2, "b": 1}. Missing keys read back with getOr(k, 0).
+pub fn cxCountsStr(xs: &Vec<str>) -> Map<str, i64> {
+    var out = [:]
+    var i: i64 = 0
+    while i < xs.len() {
+        out[xs[i] + ""] += 1
+        i += 1
+    }
+    return out
+}
+
+pub fn cxCountsI64(xs: &Vec<i64>) -> Map<i64, i64> {
+    var out = [:]
+    var i: i64 = 0
+    while i < xs.len() {
+        out[xs[i]] += 1
+        i += 1
+    }
+    return out
+}
+
+// Add every count in extra into into (a counter merge: two
+// servers' hit counts become one). Keys only in extra appear.
+pub fn cxMergeCounts(into: &mut Map<str, i64>, extra: &Map<str, i64>) {
+    for k, v in extra {
+        into[k + ""] += v
+    }
+}
+
+pub struct CxCount {
+    pub name: str,
+    pub count: i64
+}
+
+// The n highest counts, biggest first; ties break by name A-Z so
+// the output is stable run to run. n <= 0 gives [], n past the
+// end gives everything.
+pub fn cxTopStr(counts: &Map<str, i64>, n: i64) -> Vec<CxCount> {
+    var rows = []
+    for k, v in counts {
+        rows.push(CxCount { name: k + "", count: v })
+    }
+    // Insertion sort: count desc, then name asc. Counters are
+    // small; a plain loop beats cleverness here.
+    var i: i64 = 1
+    while i < rows.len() {
+        var j: i64 = i
+        while j > 0 && _cxBefore(&rows, j, j - 1) {
+            rows.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+    if n <= 0 {
+        return []
+    }
+    rows.truncate(n)
+    return rows
+}
+
+fn _cxBefore(rows: &Vec<CxCount>, a: i64, b: i64) -> bool {
+    if rows[a].count != rows[b].count {
+        return rows[a].count > rows[b].count
+    }
+    return rows[a].name < rows[b].name
+}
+
+// ---- chunk / flatten ----
+
+// Split into groups of size; the last group may be short.
+// cxChunkI64([1,2,3,4,5], 2) is [[1,2],[3,4],[5]].
+// Asserts size >= 1.
+pub fn cxChunkI64(xs: &Vec<i64>, size: i64) -> Vec<Vec<i64>> {
+    assert(size >= 1, "cxChunkI64: size must be >= 1, got {size}")
+    var out = []
+    var i: i64 = 0
+    while i < xs.len() {
+        out.push(xs.slice(i, i + size))
+        i += size
+    }
+    return out
+}
+
+pub fn cxChunkStr(xs: &Vec<str>, size: i64) -> Vec<Vec<str>> {
+    assert(size >= 1, "cxChunkStr: size must be >= 1, got {size}")
+    var out = []
+    var i: i64 = 0
+    while i < xs.len() {
+        out.push(xs.slice(i, i + size))
+        i += size
+    }
+    return out
+}
+
+// One level of nesting removed, order kept:
+// cxFlattenI64([[1,2],[3],[]]) is [1,2,3].
+pub fn cxFlattenI64(xss: &Vec<Vec<i64>>) -> Vec<i64> {
+    var out: Vec<i64> = []
+    var i: i64 = 0
+    while i < xss.len() {
+        var j: i64 = 0
+        while j < xss[i].len() {
+            out.push(xss[i][j])
+            j += 1
+        }
+        i += 1
+    }
+    return out
+}
+
+pub fn cxFlattenStr(xss: &Vec<Vec<str>>) -> Vec<str> {
+    var out: Vec<str> = []
+    var i: i64 = 0
+    while i < xss.len() {
+        var j: i64 = 0
+        while j < xss[i].len() {
+            out.push(xss[i][j] + "")
+            j += 1
+        }
+        i += 1
+    }
+    return out
+}
+
+// ---- zip ----
+
+pub struct CxPair {
+    pub name: str,
+    pub value: i64
+}
+
+// Pair names with values position by position; the longer side
+// is cut to the shorter (zip never invents a partner).
+pub fn cxZipStrI64(names: &Vec<str>, values: &Vec<i64>) -> Vec<CxPair> {
+    var n: i64 = names.len()
+    if values.len() < n {
+        n = values.len()
+    }
+    var out = []
+    var i: i64 = 0
+    while i < n {
+        out.push(CxPair { name: names[i] + "", value: values[i] })
+        i += 1
+    }
+    return out
+}
+
+// name -> first index it appears at (later repeats ignored),
+// for "where is X in this list" lookups without rescanning.
+pub fn cxIndexStr(xs: &Vec<str>) -> Map<str, i64> {
+    var out = [:]
+    var i: i64 = 0
+    while i < xs.len() {
+        if!out.has(xs[i] + "") {
+            out.set(xs[i] + "", i)
+        }
+        i += 1
+    }
+    return out
+}
+
+// ---- building lists ----
+
+// [lo, lo+1, ..., hi-1]; empty when hi <= lo.
+pub fn cxRange(lo: i64, hi: i64) -> Vec<i64> {
+    var out = []
+    var i: i64 = lo
+    while i < hi {
+        out.push(i)
+        i += 1
+    }
+    return out
+}
+
+// n copies of value; n <= 0 gives [].
+pub fn cxRepeatI64(value: i64, n: i64) -> Vec<i64> {
+    var out = []
+    var i: i64 = 0
+    while i < n {
+        out.push(value)
+        i += 1
+    }
+    return out
+}
+
+pub fn cxRepeatStr(value: str, n: i64) -> Vec<str> {
+    var out = []
+    var i: i64 = 0
+    while i < n {
+        out.push(value + "")
+        i += 1
+    }
+    return out
+}
+
+// ---- sorted copies (input order untouched) ----
+
+pub fn cxSortedI64(xs: &Vec<i64>) -> Vec<i64> {
+    var out: Vec<i64> = xs.slice(0, xs.len())
+    out.sort()
+    return out
+}
+
+pub fn cxSortedStr(xs: &Vec<str>) -> Vec<str> {
+    var out: Vec<str> = xs.slice(0, xs.len())
+    out.sort()
+    return out
+}
+
+// Biggest first, as a fresh Vec.
+pub fn cxSortedDescI64(xs: &Vec<i64>) -> Vec<i64> {
+    val sorted: Vec<i64> = cxSortedI64(xs)
+    var out = []
+    var i: i64 = sorted.len() - 1
+    while i >= 0 {
+        out.push(sorted[i])
+        i -= 1
+    }
+    return out
+}

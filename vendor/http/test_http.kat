@@ -1,0 +1,502 @@
+#strict
+// http tests: parsing units + a real client/server round trip over
+// loopback (fork: child serves, parent requests). Prints PASS lines;
+// a failed assert exits 101.
+import "http.kat"
+
+fn main() {
+    // ---- request parsing ----
+    val raw: str = "POST /submit?x=1 HTTP/1.1\r\nHost: example.test\r\nContent-Type: text/plain\r\nX-Custom:  spaced value \r\nContent-Length: 5\r\n\r\nhello"
+    val req: HttpRequest = httpParseRequest(raw)
+    assert(req.conn == -1)
+    assert(req.method == "POST")
+    assert(req.path == "/submit?x=1")
+    assert(req.version == "HTTP/1.1")
+    assert(req.body == "hello")
+    assert(httpHeader(&req, "Host") == "example.test")
+    assert(httpHeader(&req, "host") == "example.test")  // case-insensitive
+    assert(httpHeader(&req, "HOST") == "example.test")
+    assert(httpHeader(&req, "x-custom") == "spaced value")  // trimmed
+    assert(httpHeader(&req, "Content-Length") == "5")
+    assert(httpHeader(&req, "Missing") == "")
+    // loose \n line endings also parse
+    val loose: HttpRequest = httpParseRequest("GET /a HTTP/1.0\nHost: h\n\n")
+    assert(loose.method == "GET")
+    assert(loose.path == "/a")
+    assert(httpHeader(&loose, "host") == "h")
+    assert(loose.body == "")
+    // garbage does not crash, fields come back empty-ish
+    val junk: HttpRequest = httpParseRequest("garbage")
+    assert(junk.method == "garbage")
+    assert(junk.path == "")
+    assert(junk.body == "")
+    println("PASS request parsing")
+    // ---- response building / parsing ----
+    assert(httpStatusText(200) == "OK")
+    assert(httpStatusText(404) == "Not Found")
+    assert(httpStatusText(500) == "Internal Server Error")
+    assert(httpStatusText(408) == "Request Timeout")
+    assert(httpStatusText(799) == "Status")
+    val resp: str = httpResponse(200, "text/plain", "hello")
+    assert(startsWith(resp, "HTTP/1.1 200 OK\r\n"))
+    assert(contains(resp, "Content-Type: text/plain\r\n"))
+    assert(contains(resp, "Content-Length: 5\r\n"))
+    assert(httpStatusCode(resp + "") == 200)
+    assert(httpBody(resp + "") == "hello")
+    assert(httpResponseHeader(resp + "", "content-length") == "5")
+    assert(httpResponseHeader(resp, "Connection") == "close")
+    assert(httpStatusCode("HTTP/1.1 404 Not Found\r\n\r\nnope") == 404)
+    assert(httpBody("HTTP/1.1 404 Not Found\r\n\r\nnope") == "nope")
+    assert(httpStatusCode("not http at all") == -1)
+    assert(httpStatusCode("") == -1)
+    assert(httpBody("no separator here") == "")
+    val defaulted: str = httpResponse(200, "", "x")
+    assert(contains(defaulted, "Content-Type: text/plain; charset=utf-8"))
+    println("PASS response build/parse")
+    // ---- end to end: routing server in a forked child ----
+    val listener: i64 = tcpListen(0)  // ephemeral port
+    assert(listener >= 0, "tcpListen failed")
+    val port: i64 = tcpPort(listener)
+    assert(port > 0)
+    val pid: i64 = fork()
+    assert(pid >= 0, "fork failed")
+    if pid == 0 {
+        // Child: serve exactly 3 requests, then exit.
+        for _i in 0..3 {
+            val r: HttpRequest = httpAccept(listener)
+            if r.conn < 0 {
+                exit(1)
+            }
+            if r.path == "/" {
+                httpRespond(r.conn, 200, "text/plain", "hello from kat")
+            } else if r.path == "/echo" {
+                val echoed: str = r.body + ""
+                httpRespond(r.conn, 200, "text/plain", echoed)
+            } else {
+                httpRespond(r.conn, 404, "text/plain", "not found")
+            }
+            tcpClose(r.conn)
+        }
+        exit(0)
+    }
+    // Parent: collect responses first, assert after the child exits
+    // so a failed assert cannot leave a server blocked on accept.
+    val home: str = httpGet("127.0.0.1", port, "/")
+    val missing: str = httpGet("127.0.0.1", port, "/nope")
+    val echoed: str = httpPost("127.0.0.1", port, "/echo", "text/plain", "ping body")
+    val child_status: i64 = waitPid(pid)
+    tcpClose(listener)
+    assert(child_status == 0, "server child exited with {child_status}")
+    assert(httpStatusCode(home + "") == 200)
+    assert(httpBody(home) == "hello from kat")
+    assert(httpStatusCode(missing + "") == 404)
+    assert(httpBody(missing) == "not found")
+    assert(httpStatusCode(echoed + "") == 200)
+    assert(httpBody(echoed) == "ping body")
+    println("PASS end-to-end routing server")
+    // ---- httpServeOnce + httpRequest ----
+    val listener2: i64 = tcpListen(0)
+    assert(listener2 >= 0)
+    val port2: i64 = tcpPort(listener2)
+    val pid2: i64 = fork()
+    assert(pid2 >= 0)
+    if pid2 == 0 {
+        val ok: bool = httpServeOnce(listener2, 201, "application/json", "{{\"ok\":true}")
+        if ok {
+            exit(0)
+        }
+        exit(1)
+    }
+    val created: str = httpRequest("127.0.0.1", port2, "PUT", "/thing", "text/plain", "data")
+    val child2_status: i64 = waitPid(pid2)
+    tcpClose(listener2)
+    assert(child2_status == 0)
+    assert(httpStatusCode(created + "") == 201)
+    assert(httpResponseHeader(created + "", "Content-Type") == "application/json")
+    assert(httpBody(created) == "{{\"ok\":true}")
+    println("PASS serve_once")
+    // ---- connection refused gives "", not a crash ----
+    // (Bind then close a listener to get a port nobody serves.)
+    val dead: i64 = tcpListen(0)
+    val dead_port: i64 = tcpPort(dead)
+    tcpClose(dead)
+    assert(httpGet("127.0.0.1", dead_port, "/") == "")
+    println("PASS connection refused")
+    // ---- router dispatch (pure, no sockets) ----
+    var seen: Mutex<i64> = Mutex.new(0)
+    var app: HttpRouter = HttpRouter.new()
+    app.before(|_req| {
+        seen.lock {
+            n => n += 1
+        }
+    })
+    app.get("/", |_req| HttpResponse.html("<h1>hi</h1>"))
+    app.get("/api/hits", |_req| HttpResponse.json("{{\"hits\":3}"))
+    app.post("/echo", |req| HttpResponse.text(req.body.clone()).status(201))
+    app.get("/static/*", |req| HttpResponse.text(httpPathOnly(req.path.clone())))
+    app.put("/thing", |_req| HttpResponse.text("put"))
+    app.patch("/thing", |_req| HttpResponse.text("patch"))
+    app.delete("/thing", |_req| HttpResponse.text("gone").status(204))
+    val home_res: HttpResponse = app.handle(httpParseRequest("GET /?utm=x HTTP/1.1\r\nHost: h\r\n\r\n"))
+    assert(home_res.status == 200)
+    assert(home_res.contentType == "text/html; charset=utf-8")
+    assert(home_res.body == "<h1>hi</h1>")
+    val hits_res: HttpResponse = app.handle(httpParseRequest("GET /api/hits HTTP/1.1\r\n\r\n"))
+    assert(hits_res.contentType == "application/json")
+    assert(hits_res.body == "{{\"hits\":3}")
+    val echo_res: HttpResponse = app.handle(httpParseRequest("POST /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\nping"))
+    assert(echo_res.status == 201)
+    assert(echo_res.body == "ping")
+    val static_res: HttpResponse = app.handle(httpParseRequest("GET /static/css/site.css HTTP/1.1\r\n\r\n"))
+    assert(static_res.body == "/static/css/site.css")
+    val static_bare: HttpResponse = app.handle(httpParseRequest("GET /static HTTP/1.1\r\n\r\n"))
+    assert(static_bare.status == 404)
+    val missing_res: HttpResponse = app.handle(httpParseRequest("GET /nope HTTP/1.1\r\n\r\n"))
+    assert(missing_res.status == 404)
+    assert(missing_res.body == "not found")
+    val wrong_method: HttpResponse = app.handle(httpParseRequest("GET /echo HTTP/1.1\r\n\r\n"))
+    assert(wrong_method.status == 405)
+    assert(wrong_method.headers.len() == 1)
+    assert(wrong_method.headers[0] == "Allow: POST")
+    val head_res: HttpResponse = app.handle(httpParseRequest("HEAD / HTTP/1.1\r\n\r\n"))
+    assert(head_res.status == 200)
+    assert(head_res.body == "")
+    val del_res: HttpResponse = app.handle(httpParseRequest("DELETE /thing HTTP/1.1\r\n\r\n"))
+    assert(del_res.status == 204)
+    val seen_n: i64 = seen.lock {
+        n => n
+    }
+    assert(seen_n == 9, "before hook ran {seen_n} times, want 9")
+    println("PASS router dispatch")
+    // ---- query strings + header cleaning ----
+    val qreq: HttpRequest = httpParseRequest("GET /search?q=kat+lang&page=2&empty=&enc=%3Ctag%3E HTTP/1.1\r\n\r\n")
+    assert(httpQuery(&qreq, "q") == "kat lang")
+    assert(httpQuery(&qreq, "page") == "2")
+    assert(httpQuery(&qreq, "empty") == "")
+    assert(httpQuery(&qreq, "enc") == "<tag>")
+    assert(httpQuery(&qreq, "missing") == "")
+    assert(httpPathOnly("/a?x=1") == "/a")
+    assert(httpPathOnly("/a") == "/a")
+    val evil: HttpResponse = HttpResponse.text("x").header("X-Test", "ok\r\nInjected: yes")
+    assert(evil.headers[0] == "X-Test: okInjected: yes")
+    println("PASS query + header cleaning")
+    // ---- form bodies + url encode/decode ----
+    val freq: HttpRequest = httpParseRequest("POST /login HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 41\r\n\r\nname=kat+lang&note=a%26b%3Dc&empty=&flag")
+    assert(httpForm(&freq, "name") == "kat lang")
+    assert(httpForm(&freq, "note") == "a&b=c")
+    assert(httpForm(&freq, "empty") == "")
+    assert(httpForm(&freq, "flag") == "")
+    assert(httpForm(&freq, "missing") == "")
+    assert(httpUrlEncode("kat lang&x=1") == "kat%20lang%26x%3D1")
+    assert(httpUrlEncode("a-b_c.d~e09AZaz") == "a-b_c.d~e09AZaz")
+    assert(httpUrlDecode("kat+lang%26x%3D1") == "kat lang&x=1")
+    assert(httpUrlDecode("100%zz") == "100%zz")
+    assert(httpUrlDecode(httpUrlEncode("a b+c%d")) == "a b+c%d")
+    val fields = ["q": "kat lang"]
+    assert(httpFormEncode(&fields) == "q=kat%20lang")
+    val empty_fields: Map<str, str> = [:]
+    assert(httpFormEncode(&empty_fields) == "")
+    println("PASS form + url coding")
+    // ---- router over real sockets (serveN owns close) ----
+    val listener3: i64 = tcpListen(0)
+    assert(listener3 >= 0)
+    val port3: i64 = tcpPort(listener3)
+    val pid3: i64 = fork()
+    assert(pid3 >= 0)
+    if pid3 == 0 {
+        var srv: HttpRouter = HttpRouter.new()
+        srv.get("/", |_req| HttpResponse.html("<h1>routed</h1>"))
+        srv.post("/echo", |req| HttpResponse.text(req.body.clone()).status(201).header("X-Echo", "yes"))
+        if srv.serveN(listener3, 3) {
+            exit(0)
+        }
+        exit(1)
+    }
+    val r_home: str = httpGet("127.0.0.1", port3, "/")
+    val r_echo: str = httpPost("127.0.0.1", port3, "/echo", "text/plain", "routed ping")
+    val r_405: str = httpGet("127.0.0.1", port3, "/echo")
+    val child3_status: i64 = waitPid(pid3)
+    tcpClose(listener3)
+    assert(child3_status == 0, "router child exited with {child3_status}")
+    assert(httpStatusCode(r_home + "") == 200)
+    assert(httpBody(r_home) == "<h1>routed</h1>")
+    assert(httpStatusCode(r_echo + "") == 201)
+    assert(httpResponseHeader(r_echo + "", "X-Echo") == "yes")
+    assert(httpBody(r_echo) == "routed ping")
+    assert(httpStatusCode(r_405 + "") == 405)
+    assert(httpResponseHeader(r_405, "Allow") == "POST")
+    println("PASS router end-to-end")
+    // ---- keep-alive decision (pure) ----
+    val ka11: HttpRequest = httpParseRequest("GET / HTTP/1.1\r\nHost: h\r\n\r\n")
+    assert(httpKeepAlive(&ka11))  // 1.1 defaults to keep-alive
+    val ka11_close: HttpRequest = httpParseRequest("GET / HTTP/1.1\r\nConnection: close\r\n\r\n")
+    assert(!httpKeepAlive(&ka11_close))
+    val ka11_mixed: HttpRequest = httpParseRequest("GET / HTTP/1.1\r\nConnection: keep-alive, Close\r\n\r\n")
+    assert(!httpKeepAlive(&ka11_mixed))  // close token wins
+    val ka10: HttpRequest = httpParseRequest("GET / HTTP/1.0\r\nHost: h\r\n\r\n")
+    assert(!httpKeepAlive(&ka10))  // 1.0 defaults to close
+    val ka10_keep: HttpRequest = httpParseRequest("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n")
+    assert(httpKeepAlive(&ka10_keep))
+    val ka_junk: HttpRequest = httpParseRequest("GET / HTTP/1.1\r\nConnection: xclose\r\n\r\n")
+    assert(httpKeepAlive(&ka_junk))  // token match, not substring
+    println("PASS keep-alive decision")
+    // ---- keep-alive over one socket: 3 requests, 1 connection ----
+    val listener4: i64 = tcpListen(0)
+    assert(listener4 >= 0)
+    val port4: i64 = tcpPort(listener4)
+    val pid4: i64 = fork()
+    assert(pid4 >= 0)
+    if pid4 == 0 {
+        var srv4: HttpRouter = HttpRouter.new()
+        srv4.get("/one", |_req| HttpResponse.text("one"))
+        srv4.post("/echo", |req| HttpResponse.text(req.body.clone()))
+        if srv4.serveN(listener4, 3) {
+            exit(0)
+        }
+        exit(1)
+    }
+    val fd4: i64 = tcpConnect("127.0.0.1", port4)
+    assert(fd4 >= 0)
+    assert(tcpSend(fd4, "GET /one HTTP/1.1\r\nHost: h\r\n\r\n"))
+    val ka_r1: str = httpReadMessage(fd4, false)
+    assert(tcpSend(fd4, "POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nping"))
+    val ka_r2: str = httpReadMessage(fd4, false)
+    assert(tcpSend(fd4, "GET /one HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"))
+    val ka_r3: str = httpReadMessage(fd4, false)
+    tcpClose(fd4)
+    val child4_status: i64 = waitPid(pid4)
+    tcpClose(listener4)
+    assert(child4_status == 0, "keep-alive child exited with {child4_status}")
+    assert(httpBody(ka_r1 + "") == "one")
+    assert(httpResponseHeader(ka_r1, "Connection") == "keep-alive")
+    assert(httpBody(ka_r2 + "") == "ping")
+    assert(httpResponseHeader(ka_r2, "Connection") == "keep-alive")
+    assert(httpBody(ka_r3 + "") == "one")
+    assert(httpResponseHeader(ka_r3, "Connection") == "close")
+    println("PASS keep-alive reuse")
+    // ---- pipelined: two requests in one send, neither lost ----
+    val listener5: i64 = tcpListen(0)
+    assert(listener5 >= 0)
+    val port5: i64 = tcpPort(listener5)
+    val pid5: i64 = fork()
+    assert(pid5 >= 0)
+    if pid5 == 0 {
+        var srv5: HttpRouter = HttpRouter.new()
+        srv5.get("/a", |_req| HttpResponse.text("aaa"))
+        srv5.get("/b", |_req| HttpResponse.text("bbb"))
+        if srv5.serveN(listener5, 2) {
+            exit(0)
+        }
+        exit(1)
+    }
+    val fd5: i64 = tcpConnect("127.0.0.1", port5)
+    assert(fd5 >= 0)
+    assert(tcpSend(fd5, "GET /a HTTP/1.1\r\nHost: h\r\n\r\nGET /b HTTP/1.1\r\nHost: h\r\n\r\n"))
+    var piped: str = ""
+    var reading: bool = true
+    while reading {
+        val chunk: str = tcpRecv(fd5, 8192)
+        if len(chunk) == 0 {
+            reading = false
+        } else {
+            piped = piped + chunk
+        }
+    }
+    tcpClose(fd5)
+    val child5_status: i64 = waitPid(pid5)
+    tcpClose(listener5)
+    assert(child5_status == 0, "pipelined child exited with {child5_status}")
+    val a_at: i64 = indexOf(piped, "aaa")
+    val b_at: i64 = indexOf(piped, "bbb")
+    assert(a_at >= 0 && b_at > a_at, "pipelined replies out of order: {piped}")
+    assert(contains(piped, "Connection: keep-alive"))
+    assert(contains(piped, "Connection: close"))  // serveN budget spent
+    println("PASS pipelined requests")
+    // ---- chunked decoding (pure) ----
+    val chunked_req: HttpRequest = httpParseRequest("POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nping\r\n5; ext=1\r\n pong\r\n0\r\nX-Trailer: done\r\n\r\n")
+    assert(chunked_req.body == "ping pong", "chunked body: {chunked_req.body}")
+    val chunked_upper: HttpRequest = httpParseRequest("POST /e HTTP/1.1\r\nTransfer-Encoding: gzip, Chunked\r\nContent-Length: 2\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n")
+    assert(chunked_upper.body == "0123456789")  // chunked wins over Content-Length
+    val not_chunked: HttpRequest = httpParseRequest("POST /e HTTP/1.1\r\nTransfer-Encoding: xchunked\r\nContent-Length: 4\r\n\r\nping")
+    assert(not_chunked.body == "ping")  // token match, not substring
+    val chunked_resp: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n"
+    assert(httpBody(chunked_resp) == "onetwo")
+    val truncated: HttpRequest = httpParseRequest("POST /e HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n5\r\nxy")
+    assert(truncated.body == "abc")  // complete chunks only
+    val malformed: HttpRequest = httpParseRequest("POST /e HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n")
+    assert(malformed.body == "")
+    println("PASS chunked parsing")
+    // ---- chunked POST pipelined with a GET on one connection ----
+    val listener6: i64 = tcpListen(0)
+    assert(listener6 >= 0)
+    val port6: i64 = tcpPort(listener6)
+    val pid6: i64 = fork()
+    assert(pid6 >= 0)
+    if pid6 == 0 {
+        var srv6: HttpRouter = HttpRouter.new()
+        srv6.post("/echo", |req| HttpResponse.text(req.body.clone()))
+        srv6.get("/one", |_req| HttpResponse.text("one"))
+        if srv6.serveN(listener6, 2) {
+            exit(0)
+        }
+        exit(1)
+    }
+    val fd6: i64 = tcpConnect("127.0.0.1", port6)
+    assert(fd6 >= 0)
+    assert(tcpSend(fd6, "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nping\r\n6\r\n chunk\r\n0\r\nX-T: 1\r\n\r\nGET /one HTTP/1.1\r\nHost: h\r\n\r\n"))
+    var piped6: str = ""
+    var reading6: bool = true
+    while reading6 {
+        val chunk6: str = tcpRecv(fd6, 8192)
+        if len(chunk6) == 0 {
+            reading6 = false
+        } else {
+            piped6 = piped6 + chunk6
+        }
+    }
+    tcpClose(fd6)
+    val child6_status: i64 = waitPid(pid6)
+    tcpClose(listener6)
+    assert(child6_status == 0, "chunked child exited with {child6_status}")
+    val echo_at: i64 = indexOf(piped6, "ping chunk")
+    val one_at: i64 = indexOf(piped6, "\r\n\r\none")
+    assert(echo_at >= 0 && one_at > echo_at, "chunked pipelined replies wrong: {piped6}")
+    println("PASS chunked pipelined")
+    // ---- malformed chunk framing closes, does not hang/desync ----
+    val listener7: i64 = tcpListen(0)
+    assert(listener7 >= 0)
+    val port7: i64 = tcpPort(listener7)
+    val pid7: i64 = fork()
+    assert(pid7 >= 0)
+    if pid7 == 0 {
+        var srv7: HttpRouter = HttpRouter.new()
+        srv7.post("/echo", |req| HttpResponse.text(req.body.clone()))
+        srv7.serveOnce(listener7)
+        exit(0)
+    }
+    val fd7: i64 = tcpConnect("127.0.0.1", port7)
+    assert(fd7 >= 0)
+    assert(tcpSend(fd7, "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n"))
+    val bad_reply: str = tcpRecv(fd7, 8192)
+    tcpClose(fd7)
+    val child7_status: i64 = waitPid(pid7)
+    tcpClose(listener7)
+    assert(child7_status == 0, "malformed-chunk child exited with {child7_status}")
+    assert(bad_reply == "", "malformed chunking got a reply: {bad_reply}")
+    println("PASS malformed chunk closes")
+    // ---- client decodes a chunked response ----
+    val listener8: i64 = tcpListen(0)
+    assert(listener8 >= 0)
+    val port8: i64 = tcpPort(listener8)
+    val pid8: i64 = fork()
+    assert(pid8 >= 0)
+    if pid8 == 0 {
+        val conn8: i64 = tcpAccept(listener8)
+        if conn8 < 0 {
+            exit(1)
+        }
+        val _req8: str = httpReadRequest(conn8)
+        tcpSend(conn8, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n chunk\r\n0\r\nX-T: 1\r\n\r\n")
+        tcpClose(conn8)
+        exit(0)
+    }
+    val chunked_home: str = httpGet("127.0.0.1", port8, "/")
+    val child8_status: i64 = waitPid(pid8)
+    tcpClose(listener8)
+    assert(child8_status == 0, "chunked-response child exited with {child8_status}")
+    assert(httpStatusCode(chunked_home + "") == 200)
+    assert(httpBody(chunked_home) == "hello chunk")
+    println("PASS chunked client response")
+    // ---- idle client times out, server serves the next one ----
+    val listener9: i64 = tcpListen(0)
+    assert(listener9 >= 0)
+    val port9: i64 = tcpPort(listener9)
+    val pid9: i64 = fork()
+    assert(pid9 >= 0)
+    if pid9 == 0 {
+        var srv9: HttpRouter = HttpRouter.new()
+        srv9.timeout(300)
+        srv9.get("/", |_req| HttpResponse.text("after idle"))
+        srv9.serveN(listener9, 1)
+        exit(0)
+    }
+    val idle9: i64 = tcpConnect("127.0.0.1", port9)
+    assert(idle9 >= 0)
+    val t9: i64 = monotonicMs()
+    val idle_reply: str = tcpRecv(idle9, 8192)
+    val idle_ms: i64 = monotonicMs() - t9
+    tcpClose(idle9)
+    val after_idle: str = httpGet("127.0.0.1", port9, "/")
+    val child9_status: i64 = waitPid(pid9)
+    tcpClose(listener9)
+    assert(child9_status == 0, "idle-timeout child exited with {child9_status}")
+    assert(idle_reply == "", "idle client got a reply: {idle_reply}")
+    assert(idle_ms >= 200 && idle_ms < 5000, "idle close took {idle_ms}ms")
+    assert(httpBody(after_idle) == "after idle")
+    println("PASS idle timeout")
+    // ---- partial / slow-drip request gets 408 at the deadline ----
+    val listener10: i64 = tcpListen(0)
+    assert(listener10 >= 0)
+    val port10: i64 = tcpPort(listener10)
+    val pid10: i64 = fork()
+    assert(pid10 >= 0)
+    if pid10 == 0 {
+        var srv10: HttpRouter = HttpRouter.new()
+        srv10.timeout(400)
+        srv10.get("/", |_req| HttpResponse.text("never"))
+        srv10.serveOnce(listener10)
+        exit(0)
+    }
+    val drip10: i64 = tcpConnect("127.0.0.1", port10)
+    assert(drip10 >= 0)
+    val t10: i64 = monotonicMs()
+    assert(tcpSend(drip10, "GET / HTTP/1.1\r\nHost: h"))
+    sleepMs(300)
+    assert(tcpSend(drip10, "\r\n"))
+    var drip_reply: str = ""
+    var reading10: bool = true
+    while reading10 {
+        val chunk10: str = tcpRecv(drip10, 8192)
+        if len(chunk10) == 0 {
+            reading10 = false
+        } else {
+            drip_reply = drip_reply + chunk10
+        }
+    }
+    val drip_ms: i64 = monotonicMs() - t10
+    tcpClose(drip10)
+    val child10_status: i64 = waitPid(pid10)
+    tcpClose(listener10)
+    assert(child10_status == 0, "drip child exited with {child10_status}")
+    assert(httpStatusCode(drip_reply + "") == 408, "drip reply: {drip_reply}")
+    assert(drip_ms >= 350 && drip_ms < 650, "drip 408 took {drip_ms}ms (deadline must not extend per byte)")
+    println("PASS slow-drip 408")
+    // ---- client timeout: slow server gives "", fast ----
+    val listener11: i64 = tcpListen(0)
+    assert(listener11 >= 0)
+    val port11: i64 = tcpPort(listener11)
+    val pid11: i64 = fork()
+    assert(pid11 >= 0)
+    if pid11 == 0 {
+        val conn11: i64 = tcpAccept(listener11)
+        if conn11 < 0 {
+            exit(1)
+        }
+        val _req11: str = httpReadRequestTimeout(conn11, 5000)
+        sleepMs(1500)
+        tcpSend(conn11, httpResponse(200, "text/plain", "too late"))
+        tcpClose(conn11)
+        exit(0)
+    }
+    val t11: i64 = monotonicMs()
+    val slow_reply: str = httpGetTimeout("127.0.0.1", port11, "/", 250)
+    val slow_ms: i64 = monotonicMs() - t11
+    val child11_status: i64 = waitPid(pid11)
+    tcpClose(listener11)
+    assert(child11_status == 0, "slow-server child exited with {child11_status}")
+    assert(slow_reply == "", "slow server reply not discarded: {slow_reply}")
+    assert(slow_ms >= 150 && slow_ms < 1200, "client timeout took {slow_ms}ms")
+    println("PASS client timeout")
+
+    println("ALL PASS http")
+}

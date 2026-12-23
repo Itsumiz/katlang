@@ -1,0 +1,40 @@
+#strict
+enum Intent {
+    Guilds,
+    GuildMessages,
+    MessageContent
+}
+struct Bot {
+    token: str,
+    intents: Vec<Intent>
+}
+fn configure(bot: mut Bot) {
+    bot.intents.push(Guilds)
+}
+fn _find(xs: &Vec<i64>, want: i64) -> Option<i64> {
+    for x in xs {
+        if x == want {
+            return Some(x)
+        }
+    }
+    return None
+}
+fn _run()!Error {
+    val xs: Vec<i64> = [1, 2, 3]  // annotation picks Vec over fixed [i64; 3]
+    val v = _find(&xs, 9)else fail "not found"
+    println(v)
+}
+fn main()!Error {
+    val token: Option<str> = Some("secret")
+    val tok = token else fail "DISCORD_TOKEN not set"
+    var bot = Bot(tok, [Guilds, GuildMessages, MessageContent])
+    configure(&mut bot)
+    val reason: Option<str> = None
+    val r = reason else "no reason"
+    val n: Option<i64> = None
+    val m = n else {
+        println("diverging")
+        return
+    }
+    println("{bot.token} {len(bot.intents)} {r} {m}")
+}

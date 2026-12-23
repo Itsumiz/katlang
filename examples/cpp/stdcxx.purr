@@ -1,0 +1,32 @@
+# Real C++ from Kat: std::vector, std::string, std::unordered_map.
+# Templates are instantiated in the generated shim, concretely.
+lib stdcxx
+header <vector>
+header <string>
+header <unordered_map>
+header <cmath>
+header <algorithm>
+link stdc++
+
+class IntVec = std::vector<int64_t>
+  ctor new()
+  dtor free()
+  fn push(self, value: i64) -> void = push_back
+  fn get(self, index: i64) -> i64 = at
+  fn len(self) -> i64 = size
+
+class CppStr = std::string
+  ctor new(s: &str)
+  dtor free()
+  fn len(self) -> i64 = size
+  fn append(self, s: &str) -> void = append
+  fn cstr(self) -> str = c_str
+
+class StrMap = std::unordered_map<std::string, int64_t>
+  ctor new()
+  dtor free()
+  fn put(self, key: &str, value: i64) -> void = insert_or_assign
+  fn get(self, key: &str) -> i64 = at
+  fn len(self) -> i64 = size
+
+fn cpp_hypot(x: f64, y: f64) -> f64 = std::hypot

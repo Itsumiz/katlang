@@ -1,0 +1,36 @@
+#strict
+// Kat using real C++ (libstdc++): vector, string, unordered_map.
+// Build: katbind build examples/cpp/stdcxx.purr examples/cpp/main.kat -o /tmp/cpp-demo
+import "stdcxx.kat"
+
+fn main() {
+    val v: i64 = intVecNew()
+    defer intVecFree(v)
+    var i: i64 = 1
+    while i <= 5 {
+        intVecPush(v, i * i)
+        i += 1
+    }
+    var sum: i64 = 0
+    var j: i64 = 0
+    while j < intVecLen(v) {
+        sum += intVecGet(v, j)
+        j += 1
+    }
+    println("std::vector squares sum = {sum} (len {intVecLen(v)})")
+
+    val hello: str = "hello from std::string"
+    val s: i64 = cppStrNew(&hello)
+    defer cppStrFree(s)
+    val tail: str = ", via Kat"
+    cppStrAppend(s, &tail)
+    val text: str = cppStrCstr(s) + ""
+    println("{text} (len {cppStrLen(s)})")
+
+    val m: i64 = strMapNew()
+    defer strMapFree(m)
+    val key: str = "kaity"
+    strMapPut(m, &key, 100)
+    println("std::unordered_map[kaity] = {strMapGet(m, &key)}")
+    println("std::hypot(3, 4) = {cppHypot(3.0, 4.0)}")
+}

@@ -1,0 +1,16 @@
+#strict
+import "../../packages/katcord/katcord.kat"
+import "modules/ping.kat"
+import "modules/fun.kat"
+// Modular bot: each module registers its commands. Enable/disable
+// by commenting a register line (config-file loader is roadmap).
+fn main() {
+    var bot = Bot.new(envGet("DISCORD_TOKEN") else "")
+    registerPing(&mut bot)
+    registerFun(&mut bot)
+    bot.onMessage(|msg| {
+        if msg.content == "hi kat" { msg.reply("hi {msg.author} 🐱") }
+    })
+    bot.watch(envGet("DISCORD_CHANNEL") else "")
+    bot.run()
+}

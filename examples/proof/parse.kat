@@ -1,0 +1,178 @@
+#strict
+// Proof program, module 2: text format.
+// One player per line: name|TIER|wins|losses|rating
+// Parsing never panics: every failure is a typed Result error
+// carrying the line number and the reason.
+
+import "model.kat"
+
+pub enum ParseError {
+    BadFieldCount(i64),
+    BadTier(i64),
+    BadNumber(i64),
+    EmptyName(i64),
+    NegativeValue(i64)
+}
+
+impl ParseError {
+    fn describe(self) -> str {
+        match self {
+            ParseError.BadFieldCount(line) => return "line {line}: expected 5 fields",
+            ParseError.BadTier(line) => return "line {line}: unknown tier",
+            ParseError.BadNumber(line) => return "line {line}: bad number",
+            ParseError.EmptyName(line) => return "line {line}: empty name",
+            ParseError.NegativeValue(line) => return "line {line}: negative value",
+        }
+    }
+
+    fn line(self) -> i64 {
+        match self {
+            ParseError.BadFieldCount(line) => return line,
+            ParseError.BadTier(line) => return line,
+            ParseError.BadNumber(line) => return line,
+            ParseError.EmptyName(line) => return line,
+            ParseError.NegativeValue(line) => return line,
+        }
+    }
+}
+
+pub fn isDigitByte(b: i64) -> bool {
+    return b >= 48 && b <= 57
+}
+
+pub fn parseNonNegative(text: &str) -> Option<i64> {
+    if len(text) == 0 {
+        return None
+    }
+    var value = 0
+    var i = 0
+    while i < len(text) {
+        val b = byteAt(text, i)
+        if!isDigitByte(b) {
+            return None
+        }
+        value = value * 10 +(b - 48)
+        if value > 1000000000 {
+            return None
+        }
+        i += 1
+    }
+    return Some(value)
+}
+
+pub fn parseSigned(text: &str) -> Option<i64> {
+    if len(text) == 0 {
+        return None
+    }
+    if startsWith(text, "-") {
+        val rest = substring(text, 1, len(text))
+        val magnitude = parseNonNegative(&rest)?
+        return Some(0 - magnitude)
+    }
+    return parseNonNegative(text)
+}
+
+pub fn validName(name: &str) -> bool {
+    if len(name) == 0 {
+        return false
+    }
+    if len(name) > 24 {
+        return false
+    }
+    var i = 0
+    while i < len(name) {
+        val b = byteAt(name, i)
+        val letter =(b >= 97 && b <= 122) ||(b >= 65 && b <= 90)
+        val digit = isDigitByte(b)
+        val extra = b == 95 || b == 45
+        if!letter && !digit && !extra {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn parsePlayerLine(line: &str, lineNo: i64) -> Result<Player, ParseError> {
+    val fields = split(line, "|")
+    if fields.len() != 5 {
+        return Err(ParseError.BadFieldCount(lineNo))
+    }
+    val name = fields.get(0)
+    if!validName(name) {
+        return Err(ParseError.EmptyName(lineNo))
+    }
+    val tierLabel = fields.get(1)
+    val tier = tierFromLabel(tierLabel)
+    if tier.isNone() {
+        return Err(ParseError.BadTier(lineNo))
+    }
+    val winsText = fields.get(2)
+    val wins = parseNonNegative(winsText)
+    if wins.isNone() {
+        return Err(ParseError.BadNumber(lineNo))
+    }
+    val lossesText = fields.get(3)
+    val losses = parseNonNegative(lossesText)
+    if losses.isNone() {
+        return Err(ParseError.BadNumber(lineNo))
+    }
+    val ratingText = fields.get(4)
+    val rating = parseSigned(ratingText)
+    if rating.isNone() {
+        return Err(ParseError.BadNumber(lineNo))
+    }
+    if rating.unwrapOr(0) < 0 {
+        return Err(ParseError.NegativeValue(lineNo))
+    }
+    var player = newPlayer(name + "", tier.unwrapOr(Tier.LT5), rating.unwrapOr(0))
+    player.wins = wins.unwrapOr(0)
+    player.losses = losses.unwrapOr(0)
+    return Ok(player)
+}
+
+pub fn serializePlayer(player: &Player) -> str {
+    val tierLabel = player.tier.label()
+    return "{player.name}|{tierLabel}|{player.wins}|{player.losses}|{player.rating}"
+}
+
+pub struct ParseReport {
+    players: Vec<Player>,
+    errors: Vec<ParseError>,
+    skipped: i64
+}
+
+pub fn parseRoster(text: &str) -> ParseReport {
+    var players: Vec<Player> = []
+    var errors: Vec<ParseError> = []
+    var skipped = 0
+    val lines = split(text, "\n")
+    var i = 0
+    while i < lines.len() {
+        val raw = lines.get(i)
+        val line = trim(raw)
+        if len(line) == 0 {
+            skipped += 1
+        } else if startsWith(&line, "#") {
+            skipped += 1
+        } else {
+            val parsed = parsePlayerLine(&line, i + 1)
+            if parsed.isOk() {
+                players.push(parsed.unwrapOr(newPlayer("?", Tier.LT5, 0)))
+            } else {
+                errors.push(parsed.err().unwrapOr(ParseError.BadFieldCount(0)))
+            }
+        }
+        i += 1
+    }
+    return ParseReport { players: players, errors: errors, skipped: skipped }
+}
+
+pub fn serializeRoster(players: &Vec<Player>) -> str {
+    var out = "# kat proof roster v1\n"
+    for player in players {
+        val line = serializePlayer(&player)
+        out = out + line + "\n"
+    }
+    return out
+}

@@ -1,0 +1,33 @@
+#strict
+// defer: cleanup that runs when the enclosing scope exits --
+// fallthrough, return, break, or continue -- last-in-first-out.
+// Reads are by reference: the deferred statement sees values as
+// they are at scope exit, not as they were at the defer line.
+fn serve(port: i64) -> i64 {
+    val listener = tcpListen(port)
+    if listener < 0 {
+        println("listen failed")
+        return 1
+    }
+    defer tcpClose(listener)  // runs on every return below
+    println("listening on {tcpPort(listener)}")
+    return 0
+}
+
+fn main() {
+    defer println("main done")
+    defer println("cleaning up")
+    println("start")
+    {
+        defer println("inner scope done")
+        println("inner")
+    }
+    for i in 0..3 {
+        defer println("iteration {i} done")
+        if i == 1 {
+            continue
+        }  // defer still runs
+        println("body {i}")
+    }
+    println(serve(0))
+}

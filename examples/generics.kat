@@ -1,0 +1,47 @@
+#strict
+// Generics + collections + methods + closures: Kat declares its
+// memory model up front (#strict), then gets out of your way.
+struct Pair<A, B> {
+    first: A,
+    second: B
+}
+
+impl Pair<A, B> {
+    fn describe(self) -> str {
+        return "pair"
+    }
+}
+
+fn max_of<T>(a: T, b: T) -> T {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn main() {
+    val p = Pair { first: 41, second: "kaity" }
+    println("{p.describe()} {p.first + 1} {p.second}")
+    println(max_of(3, 9))
+    println(max_of("apple", "banana"))
+
+    var xs: Vec<i64> = []
+    xs.push(3)
+    xs.push(1)
+    xs.push(2)
+    xs.sort()
+    val doubled = xs.map(|x| x * 2)
+    for v in doubled {
+        println(v)
+    }
+    val big = xs.filter(|x| x > 1)
+    println(big.len())
+
+    val scores = ["kaity": 100, "itsumiz": 99]
+    println(scores.get("kaity"))
+    println(scores.has("nobody"))
+    println(scores.getOr("nobody", 0))
+
+    val add = |x: i64| x + 1
+    println(add(41))
+}

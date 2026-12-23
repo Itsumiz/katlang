@@ -1,0 +1,18 @@
+#strict
+// csv demo: parse a little standings sheet (one name has a comma
+// in it, which is exactly where split(",") would fall over),
+// read a column by header name, write it back out.
+import "csv.kat"
+
+fn main() {
+    val sheet: str = "name,score,note\nkaity,10,\"hello, kat\"\nlily,7,gg\n\"ww,5ts\",3,\"say \"\"hi\"\"\"\n"
+    val rows: Vec<Vec<str>> = csvParse(sheet)
+    val names: Vec<str> = csvColumnByName(&rows, "name")
+    val scores: Vec<str> = csvColumnByName(&rows, "score")
+    var i: i64 = 0
+    while i < names.len() {
+        println("{names[i]}: {scores[i]}")
+        i += 1
+    }
+    print(csvWrite(&rows))
+}

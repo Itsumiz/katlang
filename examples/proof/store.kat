@@ -1,0 +1,200 @@
+#strict
+// Proof program, module 3: the registry.
+// Players live in a Vec (stable order), names index into it via a
+// Map, and every match is recorded. Promotion and demotion are
+// rating-band driven with hysteresis so players do not flap.
+
+import "model.kat"
+import "parse.kat"
+
+pub struct Registry {
+    players: Vec<Player>,
+    index: Map<str,
+    i64>,
+    matches: Vec<MatchRecord>,
+    totalRounds: i64,
+    upsets: i64
+}
+
+pub fn newRegistry() -> Registry {
+    return Registry { players: [], index: [:], matches: [], totalRounds: 0, upsets: 0 }
+}
+
+pub enum RegistryError {
+    Duplicate(str),
+    Unknown(str),
+    SamePlayer(str)
+}
+
+impl RegistryError {
+    fn describe(self) -> str {
+        match self {
+            RegistryError.Duplicate(name) => return "duplicate player: {name}",
+            RegistryError.Unknown(name) => return "unknown player: {name}",
+            RegistryError.SamePlayer(name) => return "player cannot face themselves: {name}",
+        }
+    }
+}
+
+impl Registry {
+    fn size(self) -> i64 {
+        return self.players.len()
+    }
+
+    fn has(self, name: &str) -> bool {
+        return self.index.has(name + "")
+    }
+
+    fn findIndex(self, name: &str) -> Option<i64> {
+        if self.index.has(name + "") {
+            return Some(self.index.get(name + ""))
+        }
+        return None
+    }
+
+    fn addPlayer(&mut self, player: Player) -> Result<i64, RegistryError> {
+        if self.index.has(player.name + "") {
+            return Err(RegistryError.Duplicate(player.name + ""))
+        }
+        val at = self.players.len()
+        self.index.set(player.name + "", at)
+        self.players.push(player)
+        return Ok(at)
+    }
+
+    fn addRoster(&mut self, roster: &Vec<Player>) -> i64 {
+        var added = 0
+        for player in roster {
+            val result = self.addPlayer(player.clonePlayer())
+            if result.isOk() {
+                added += 1
+            }
+        }
+        return added
+    }
+
+    fn playerAt(self, at: i64) -> Player {
+        val player = self.players.get(at)
+        return player.clonePlayer()
+    }
+
+    fn lookup(self, name: &str) -> Option<Player> {
+        val at = self.findIndex(name)?
+        return Some(self.playerAt(at))
+    }
+}
+
+// Rating bands: a player belongs in the highest tier whose floor
+// their rating clears. Hysteresis of 25 points stops flapping.
+pub fn tierFloor(tier: Tier) -> i64 {
+    match tier {
+        Tier.HT1 => return 2400,
+        Tier.LT1 => return 2250,
+        Tier.HT2 => return 2100,
+        Tier.LT2 => return 1950,
+        Tier.HT3 => return 1800,
+        Tier.LT3 => return 1650,
+        Tier.HT4 => return 1500,
+        Tier.LT4 => return 1350,
+        Tier.HT5 => return 1200,
+        Tier.LT5 => return 0,
+    }
+}
+
+pub fn tierForRating(rating: i64) -> Tier {
+    val tiers = allTiers()
+    for tier in tiers {
+        if rating >= tierFloor(tier) {
+            return tier
+        }
+    }
+    return Tier.LT5
+}
+
+pub fn settledTier(current: Tier, rating: i64) -> Tier {
+    val earned = tierForRating(rating)
+    if earned.rank() < current.rank() {
+        // Promotion needs to clear the floor by the hysteresis margin.
+        if rating >= tierFloor(earned) + 25 {
+            return earned
+        }
+        return current
+    }
+    if earned.rank() > current.rank() {
+        // Demotion only after falling well below the current floor.
+        if rating < tierFloor(current) - 25 {
+            return earned
+        }
+        return current
+    }
+    return current
+}
+
+impl Registry {
+    fn applyResult(&mut self, winnerName: &str, loserName: &str, rounds: i64) -> Result<MatchRecord, RegistryError> {
+        if winnerName == loserName {
+            return Err(RegistryError.SamePlayer(winnerName + ""))
+        }
+        val winnerAt = self.findIndex(winnerName)
+        if winnerAt.isNone() {
+            return Err(RegistryError.Unknown(winnerName + ""))
+        }
+        val loserAt = self.findIndex(loserName)
+        if loserAt.isNone() {
+            return Err(RegistryError.Unknown(loserName + ""))
+        }
+        val wi = winnerAt.unwrapOr(0)
+        val li = loserAt.unwrapOr(0)
+        val winnerBefore = self.playerAt(wi)
+        val loserBefore = self.playerAt(li)
+        val upset = winnerBefore.rating < loserBefore.rating - 100
+        val winnerDelta = ratingDelta(winnerBefore.rating, loserBefore.rating, true)
+        val loserDelta = ratingDelta(loserBefore.rating, winnerBefore.rating, false)
+
+        self.players[wi].wins += 1
+        self.players[wi].rating += winnerDelta
+        self.players[wi].streak += 1
+        if self.players[wi].streak > self.players[wi].bestStreak {
+            self.players[wi].bestStreak = self.players[wi].streak
+        }
+        self.players[li].losses += 1
+        self.players[li].rating += loserDelta
+        if self.players[li].rating < 0 {
+            self.players[li].rating = 0
+        }
+        self.players[li].streak = 0
+
+        val winnerTier = settledTier(self.players[wi].tier, self.players[wi].rating)
+        self.players[wi].tier = winnerTier
+        if winnerTier.rank() < self.players[wi].peak.rank() {
+            self.players[wi].peak = winnerTier
+        }
+        val loserTier = settledTier(self.players[li].tier, self.players[li].rating)
+        self.players[li].tier = loserTier
+
+        val record = MatchRecord { winner: winnerName + "", loser: loserName + "", winnerTier: winnerBefore.tier, loserTier: loserBefore.tier, rounds: rounds, upset: upset }
+        self.matches.push(record.cloneRecord())
+        self.totalRounds += rounds
+        if upset {
+            self.upsets += 1
+        }
+        return Ok(record)
+    }
+
+    fn matchCount(self) -> i64 {
+        return self.matches.len()
+    }
+
+    fn averageRoundsPermille(self) -> i64 {
+        if self.matches.len() == 0 {
+            return 0
+        }
+        return self.totalRounds * 1000 / self.matches.len()
+    }
+}
+
+impl MatchRecord {
+    fn cloneRecord(self) -> MatchRecord {
+        return MatchRecord { winner: self.winner + "", loser: self.loser + "", winnerTier: self.winnerTier, loserTier: self.loserTier, rounds: self.rounds, upset: self.upset }
+    }
+}

@@ -1,0 +1,72 @@
+#strict
+// fs tests: lines, read/write round-trip, append separation,
+// path helpers. Uses a scratch file and deletes it after.
+import "fs.kat"
+
+fn main() {
+    // fsLines: pure splitting
+    assert(fsLines("").len() == 0)
+    val one: Vec<str> = fsLines("hello")
+    assert(one.len() == 1 && one[0] == "hello")
+    val two: Vec<str> = fsLines("a\nb\n")
+    assert(two.len() == 2 && two[0] == "a" && two[1] == "b")
+    val crlf: Vec<str> = fsLines("a\r\nb\r\n")
+    assert(crlf.len() == 2 && crlf[0] == "a" && crlf[1] == "b")
+    val gaps: Vec<str> = fsLines("a\n\nb")
+    assert(gaps.len() == 3 && gaps[1] == "")
+    val just_nl: Vec<str> = fsLines("\n")
+    assert(just_nl.len() == 1 && just_nl[0] == "")
+    println("PASS lines")
+    // paths: pure
+    assert(fsBase("a/b/notes.txt") == "notes.txt")
+    assert(fsBase("a/b/") == "b")
+    assert(fsBase("notes.txt") == "notes.txt")
+    assert(fsBase("") == "")
+    assert(fsBase("/") == "")
+    assert(fsDir("a/b/notes.txt") == "a/b")
+    assert(fsDir("notes.txt") == ".")
+    assert(fsDir("/notes.txt") == "/")
+    assert(fsDir("") == ".")
+    assert(fsExt("notes.txt") == "txt")
+    assert(fsExt("archive.tar.gz") == "gz")
+    assert(fsExt("notes") == "")
+    assert(fsExt(".gitignore") == "")
+    assert(fsExt("a.b/notes") == "")
+    assert(fsStem("a/notes.txt") == "notes")
+    assert(fsStem(".gitignore") == ".gitignore")
+    assert(fsJoin("a/", "/b") == "a/b")
+    assert(fsJoin("a", "b") == "a/b")
+    assert(fsJoin("a", "") == "a")
+    assert(fsJoin("", "b") == "b")
+    assert(fsJoin("/", "b") == "/b")
+    assert(fsJoin("a//", "//b") == "a/b")
+    println("PASS paths")
+    // file round-trip
+    val path: str = "fs_test_scratch.txt"
+    if fileExists(path + "") {
+        val _old: bool = deleteFile(path + "")
+    }
+    assert(fsReadOr(path + "", "fallback") == "fallback")
+    assert(fsReadLines(path + "").len() == 0)
+    val lines: Vec<str> = ["first", "second"]
+    assert(fsWriteLines(path + "", &lines))
+    assert(lines.len() == 2)
+    assert(readFile(path + "") == "first\nsecond\n")
+    val back: Vec<str> = fsReadLines(path + "")
+    assert(back.len() == 2 && back[0] == "first" && back[1] == "second")
+    assert(fsAppendLine(path + "", "third"))
+    assert(readFile(path + "") == "first\nsecond\nthird\n")
+    // append onto a file with no trailing newline: no gluing
+    assert(writeFile(path + "", "no-newline"))
+    assert(fsAppendLine(path + "", "next"))
+    assert(readFile(path + "") == "no-newline\nnext\n")
+    // existing empty file is "" from fsReadOr, not the fallback
+    assert(writeFile(path + "", ""))
+    assert(fsReadOr(path + "", "fallback") == "")
+    val none: Vec<str> = []
+    assert(fsWriteLines(path + "", &none))
+    assert(readFile(path + "") == "")
+    assert(deleteFile(path))
+    println("PASS files")
+    println("ALL PASS")
+}

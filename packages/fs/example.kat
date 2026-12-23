@@ -1,0 +1,22 @@
+#strict
+// fs example: write lines, append one, read them back, and pick
+// a path apart. Run from anywhere; cleans up after itself.
+import "fs.kat"
+
+fn main() {
+    val path: str = "kat_fs_example.txt"
+    val lines: Vec<str> = ["hello", "from kat"]
+    if!fsWriteLines(path + "", &lines) {
+        eprintln("could not write {path}")
+        exit(1)
+    }
+    val _ok: bool = fsAppendLine(path + "", "one more line")
+    for line in fsReadLines(path + "") {
+        println(line)
+    }
+    val dir: str = fsDir(path + "")
+    val stem: str = fsStem(path + "")
+    val ext: str = fsExt(path + "")
+    println("{dir} / {stem}.{ext}")
+    val _gone: bool = deleteFile(path)
+}

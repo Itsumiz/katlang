@@ -1,0 +1,16 @@
+#nonstrict
+// Same shape as borrow.kat, but the borrow checker is off:
+// use-after-move and val reassignment are allowed (C-like aliasing).
+fn consume(s: str) {
+    println("consumed: {s}")
+}
+
+fn main() {
+    val owned = "still here"
+    consume(owned)
+    println(owned)  // fine in #nonstrict, error in #strict
+
+    val x = 1
+    x = 2  // fine in #nonstrict, error in #strict
+    println(x)
+}

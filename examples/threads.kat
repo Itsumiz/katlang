@@ -1,0 +1,52 @@
+#strict
+// Easy multithreading, Go-flavoured: spawn + channels.
+// Captures move into the thread; channels share safely.
+fn worker(ch: Chan<i64>, n: i64) {
+    ch.send(n * n)
+}
+
+fn main() {
+    val ch = chan<i64>()
+    spawn worker(ch, 7)
+    println(ch.recv())
+
+    val results = chan<i64>(16)
+    for i in 1..=4 {
+        spawn worker(results, i)
+    }
+    var total = 0
+    for _i in 0..4 {
+        total += results.recv()
+    }
+    println(total)
+
+    val msgs = chan<str>(4)
+    spawn {
+        msgs.send("hello")
+        msgs.send("threads")
+        msgs.close()
+    }
+    for m in msgs {
+        println(m)
+    }
+
+    val slow = chan<i64>()
+    select {
+        v = slow.recv() => println(v), _ = timeout(50) => println("timed out"),
+    }
+
+    var xs: Vec<i64> = []
+    xs.push(1)
+    xs.push(2)
+    xs.push(3)
+    val squares = chan<i64>(8)
+    parallel for x in xs {
+        squares.send(x * x)
+    }
+    squares.close()
+    var sum = 0
+    for v in squares {
+        sum += v
+    }
+    println(sum)
+}

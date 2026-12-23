@@ -1,0 +1,29 @@
+#strict
+// Ownership: owned str moves; &str borrows; &mut str mutates through the borrow.
+fn shout(s: &str) -> str {
+    return s + "!"
+}
+
+fn consume(s: str) {
+    println("consumed: {s}")
+}
+
+fn main() {
+    val name = "Itsumiz"
+    val loud = shout(&name)  // borrow: name still usable
+    println(loud)
+    println(name)
+
+    var counter = 41
+    {
+        val r: &mut i64 = &mut counter
+        r += 1
+        println(r)
+    }  // mutable borrow ends here
+    println(counter)
+
+    val owned = "moved value"
+    consume(owned)  // move into consume()
+    // println(owned);               // <- #strict ERROR: use of moved value
+    println("done")
+}

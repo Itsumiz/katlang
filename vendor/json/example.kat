@@ -1,0 +1,19 @@
+#strict
+// json example. In your own project:
+//   katpkg add json
+//   import "kat_modules/json/json.kat";
+import "json.kat"
+
+fn main() {
+    // Collections -> JSON, no manual string building.
+    val hits = ["/": 3, "/about": 1]
+    println(jsonEncode(jsonFromMapI64(&hits)))
+    // Parse -> walk -> encode.
+    val wire: str = "{{\"name\":\"Kaity\",\"age\":20,\"tags\":[\"kat\",\"🎀\"]}}"
+    val doc: Json = jsonParse(wire)else Json.Null
+    println(jsonAsStr(jsonField(&doc, "name"), "?"))
+    println(jsonAsI64(jsonField(&doc, "age"), 0))
+    val tags: Json = jsonField(&doc, "tags")
+    println(jsonAsStr(jsonAt(&tags, 1), "?"))
+    println(jsonEncode(doc))
+}

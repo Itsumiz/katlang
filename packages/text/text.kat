@@ -1,0 +1,270 @@
+// text -- string-building and word ergonomics for Kat, over the
+// trim/toUpper/toLower/split/join/repeat builtins. Building a
+// report stops being a chain of `out = out + ...` reallocations,
+// and the small word jobs (slug, title, wrap, truncate) stop
+// being hand-rolled byte loops at every call site.
+//
+// No #strict/#nonstrict directive on purpose: an imported file
+// with no directive inherits the root file's rules, so this
+// package works in both modes.
+//
+// Public surface is explicit `pub` (TextBuilder + the tx*
+// functions); _tx internals are private and enforced (E_VIS)
+// across files. Names are prefixed tx / Text for the flat
+// import namespace. String parameters are by value,
+// like Kat's own builtins: in #strict, pass `s + ""` when you
+// still need your copy afterwards.
+//
+// Usage:
+//   katpkg add text
+//   import "kat_modules/text/text.kat";
+//
+//   var b: TextBuilder = TextBuilder.new()
+//   b.line("standings")
+//   b.line("1. kaity")
+//   println(b.build())
+//   println(txSlug("Hello, Kat World!"))   // hello-kat-world
+//
+// Limits, honestly: widths and lengths are bytes (Kat strings
+// are byte-indexed), txSlug keeps ASCII letters/digits only,
+// txWrap breaks on whitespace and never splits a long word.
+
+pub struct TextBuilder {
+    parts: Vec<str>,
+    total: i64
+}
+
+impl TextBuilder {
+    fn new() -> TextBuilder {
+        return TextBuilder { parts: [], total: 0 }
+    }
+    // Append text as-is. Parts are joined once in build(), so
+    // many small adds stay cheap.
+    fn add(&mut self, s: str) {
+        self.total += len(s)
+        self.parts.push(s)
+    }
+    // Append text plus a newline.
+    fn line(&mut self, s: str) {
+        self.add(s)
+        self.add("\n")
+    }
+    // Append a blank line.
+    fn blank(&mut self) {
+        self.add("\n")
+    }
+    // Byte length of everything added so far.
+    fn len(&mut self) -> i64 {
+        return self.total
+    }
+    fn isEmpty(&mut self) -> bool {
+        return self.total == 0
+    }
+    // Forget everything added so far; the builder is reusable.
+    fn clear(&mut self) {
+        self.parts = []
+        self.total = 0
+    }
+    // The finished string. The builder keeps its parts, so
+    // build() twice gives the same text and you can keep adding.
+    fn build(&mut self) -> str {
+        return self.parts.join("")
+    }
+}
+
+// ---- words ----
+
+fn _txIsSpace(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+// Split on runs of whitespace (space/tab/newline/CR): no empty
+// words, "" and all-whitespace give [].
+pub fn txWords(s: str) -> Vec<str> {
+    var out: Vec<str> = []
+    val n: i64 = len(s)
+    var i: i64 = 0
+    while i < n {
+        while i < n && _txIsSpace(byteAt(s, i)) {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        val start: i64 = i
+        while i < n && !_txIsSpace(byteAt(s, i)) {
+            i += 1
+        }
+        out.push(substring(s, start, i - start))
+    }
+    return out
+}
+
+// First character upper, the rest untouched: "kat" -> "Kat",
+// "" -> "". (Use txTitle for every word.)
+pub fn txCapitalize(s: str) -> str {
+    if len(s) == 0 {
+        return s + ""
+    }
+    val n: i64 = len(s)
+    val head: str = toUpper(substring(s + "", 0, 1))
+    return head + substring(s, 1, n - 1)
+}
+
+// Every word capitalized, joined with single spaces (whitespace
+// runs collapse): "  hello   kat " -> "Hello Kat". The rest of
+// each word is lowercased, so "hELLO" -> "Hello".
+pub fn txTitle(s: str) -> str {
+    val words: Vec<str> = txWords(s)
+    var out = []
+    var i: i64 = 0
+    while i < words.len() {
+        out.push(txCapitalize(toLower(words[i] + "")))
+        i += 1
+    }
+    return out.join(" ")
+}
+
+// URL-style slug: ASCII letters lowercased, digits kept, every
+// other run of characters becomes one "-", no leading/trailing
+// "-": "Hello, Kat World!" -> "hello-kat-world". Non-ASCII
+// characters are dropped into the separator runs.
+pub fn txSlug(s: str) -> str {
+    var b: TextBuilder = TextBuilder.new()
+    val n: i64 = len(s)
+    var pendingDash: bool = false
+    var i: i64 = 0
+    while i < n {
+        val c: i64 = byteAt(s, i)
+        val isLower: bool = c >= 97 && c <= 122
+        val isUpper: bool = c >= 65 && c <= 90
+        val isDigit: bool = c >= 48 && c <= 57
+        if isLower || isUpper || isDigit {
+            if pendingDash && !b.isEmpty() {
+                b.add("-")
+            }
+            pendingDash = false
+            if isUpper {
+                b.add(chr(c + 32))
+            } else {
+                b.add(substring(s, i, 1))
+            }
+        } else {
+            pendingDash = true
+        }
+        i += 1
+    }
+    return b.build()
+}
+
+// ---- shaping ----
+
+// Fit text into max bytes, ending with "…" when it had to cut:
+// txTruncate("hello world", 8) -> "hello w…". Text that fits is
+// returned as-is; max <= 0 gives "", max == 1 gives "…" when
+// the text is non-empty.
+pub fn txTruncate(s: str, max: i64) -> str {
+    if max <= 0 {
+        return ""
+    }
+    if len(s) <= max {
+        return s + ""
+    }
+    if max == 1 {
+        return "…"
+    }
+    return substring(s, 0, max - 1) + "…"
+}
+
+// Center text in width bytes with spaces (extra space goes
+// right). Text already at/over width is returned as-is.
+pub fn txCenter(s: str, width: i64) -> str {
+    val n: i64 = len(s)
+    if n >= width {
+        return s + ""
+    }
+    val left: i64 = (width - n) / 2
+    val right: i64 = width - n - left
+    return repeat(" ", left) + s + repeat(" ", right)
+}
+
+// Greedy word wrap to lines of at most width bytes. A word
+// longer than width gets its own line, unbroken. Whitespace
+// collapses like txWords; "" gives []. width < 1 gives the
+// text back as one line (or [] when empty).
+pub fn txWrap(s: str, width: i64) -> Vec<str> {
+    if width < 1 {
+        if len(s) == 0 {
+            return []
+        }
+        return [s + ""]
+    }
+    val words: Vec<str> = txWords(s)
+    var lines = []
+    var cur: str = ""
+    var i: i64 = 0
+    while i < words.len() {
+        val word: str = words[i] + ""
+        if len(cur) == 0 {
+            cur = word
+        } else if len(cur) + 1 + len(word) <= width {
+            cur = cur + " " + word
+        } else {
+            lines.push(cur + "")
+            cur = word
+        }
+        i += 1
+    }
+    if len(cur) > 0 {
+        lines.push(cur + "")
+    }
+    return lines
+}
+
+// Prefix every line with prefix (for nesting reports/logs).
+// A trailing newline stays a trailing newline; "" stays "".
+pub fn txIndent(s: str, prefix: str) -> str {
+    if len(s) == 0 {
+        return s + ""
+    }
+    val trailing: bool = endsWith(s + "", "\n")
+    var lines: Vec<str> = split(s, "\n")
+    if trailing && lines.len() > 0 {
+        lines.truncate(lines.len() - 1)
+    }
+    var b: TextBuilder = TextBuilder.new()
+    var i: i64 = 0
+    while i < lines.len() {
+        if i > 0 {
+            b.add("\n")
+        }
+        b.add(prefix + "")
+        b.add(lines[i] + "")
+        i += 1
+    }
+    if trailing {
+        b.add("\n")
+    }
+    return b.build()
+}
+
+// ---- affixes ----
+
+// Remove prefix when present, else return s unchanged.
+pub fn txStripPrefix(s: str, prefix: str) -> str {
+    if startsWith(s + "", prefix + "") {
+        val pn: i64 = len(prefix)
+        val sn: i64 = len(s)
+        return substring(s, pn, sn - pn)
+    }
+    return s
+}
+
+// Remove suffix when present, else return s unchanged.
+pub fn txStripSuffix(s: str, suffix: str) -> str {
+    if endsWith(s + "", suffix + "") {
+        val keep: i64 = len(s) - len(suffix)
+        return substring(s, 0, keep)
+    }
+    return s
+}

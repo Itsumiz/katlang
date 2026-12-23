@@ -1,0 +1,26 @@
+#nonstrict
+// #nonstrict = garbage-collected. Strings can alias freely; the
+// generational GC frees the ones nobody can reach anymore.
+// (In #strict this file would use ownership instead, and the
+// gc_* builtins are a compile error there.)
+struct Box {
+    s: str,
+}
+
+fn main() {
+    val keep = "keep-" + strOf(12345)
+    val alias = keep  // aliasing is fine, GC tracks it
+    val box = Box { s: "boxed-" + strOf(999) }
+    var s = ""
+    for i in 0..200000 {
+        // Each iteration orphans 3 strings; GC reclaims them.
+        s = "item-" + strOf(i) + "-padding-padding-padding"
+    }
+    println(s)
+    println(keep)
+    println(alias)
+    println(box.s)
+    println(gcCollect())  // objects freed by a manual collection
+    println(gcLive())  // heap strings still tracked after it
+    println(gcCollections())  // automatic + manual collections so far
+}

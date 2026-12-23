@@ -1,0 +1,87 @@
+#strict
+// csv tests: parse (quoted/escapes/CRLF/blank/ragged), tryParse
+// error, escape/row/write round-trip, column/header helpers.
+import "csv.kat"
+
+fn main() {
+    // basic parse
+    val rows: Vec<Vec<str>> = csvParse("name,score\nkaity,10\nlily,7\n")
+    assert(rows.len() == 3)
+    assert(rows[0][0] == "name" && rows[0][1] == "score")
+    assert(rows[1][0] == "kaity" && rows[1][1] == "10")
+    assert(rows[2][0] == "lily")
+    assert(csvParse("").len() == 0)
+    assert(csvParse("a,b").len() == 1)
+    assert(csvParse("a,b\n").len() == 1)
+    println("PASS parse basic")
+    // quoted fields: commas, newlines, "" escapes, empty
+    val q: Vec<Vec<str>> = csvParse("\"hello, kat\",\"say \"\"hi\"\"\",\"line1\nline2\",\"\"\n")
+    assert(q.len() == 1 && q[0].len() == 4)
+    assert(q[0][0] == "hello, kat")
+    assert(q[0][1] == "say \"hi\"")
+    assert(q[0][2] == "line1\nline2")
+    assert(q[0][3] == "")
+    println("PASS parse quoted")
+    // CRLF, lone CR, interior blank line, spaces kept, ragged
+    val c: Vec<Vec<str>> = csvParse("a,b\r\nc\r\n\r\nd, e ,f")
+    assert(c.len() == 4)
+    assert(c[1][0] == "c" && c[1].len() == 1)
+    assert(c[2].len() == 1 && c[2][0] == "")
+    assert(c[3].len() == 3 && c[3][1] == " e ")
+    val lone: Vec<Vec<str>> = csvParse("a\rb\r")
+    assert(lone.len() == 2 && lone[1][0] == "b")
+    println("PASS parse endings")
+    // lenient bits: quote mid-field is literal, text after a
+    // closing quote is kept, unterminated runs to the end
+    val l: Vec<Vec<str>> = csvParse("a\"b,\"x\"y,\"open")
+    assert(l[0][0] == "a\"b")
+    assert(l[0][1] == "xy")
+    assert(l[0][2] == "open")
+    println("PASS parse lenient")
+    // tryParse: Err names the opening quote, Ok otherwise
+    val bad = csvTryParse("a,\"open")
+    assert(bad.isErr())
+    val good = csvTryParse("a,\"closed\"\n")
+    assert(good.isOk())
+    println("PASS tryParse")
+    // escape / row / write
+    assert(csvEscape("plain") == "plain")
+    assert(csvEscape("") == "")
+    assert(csvEscape("a,b") == "\"a,b\"")
+    assert(csvEscape("say \"hi\"") == "\"say \"\"hi\"\"\"")
+    assert(csvEscape(" lead") == "\" lead\"")
+    assert(csvEscape("trail ") == "\"trail \"")
+    val one: Vec<str> = ["kaity", "hello, kat", "10"]
+    assert(csvRow(&one) == "kaity,\"hello, kat\",10")
+    assert(csvWrite(&rows) == "name,score\nkaity,10\nlily,7\n")
+    val none: Vec<Vec<str>> = []
+    assert(csvWrite(&none) == "")
+    println("PASS write")
+    // round-trip: write then parse gives the same fields back,
+    // including the nasty ones
+    val nasty: Vec<Vec<str>> = csvParse("\"a,b\",\"c\"\"d\",\"e\nf\", plain ,\"\"\n1,2,3\n")
+    val again: Vec<Vec<str>> = csvParse(csvWrite(&nasty))
+    assert(again.len() == nasty.len())
+    assert(again[0][0] == "a,b" && again[0][1] == "c\"d")
+    assert(again[0][2] == "e\nf" && again[0][3] == " plain ")
+    assert(again[0][4] == "")
+    assert(again[1][2] == "3")
+    println("PASS round-trip")
+    // get / column / header helpers, ragged-safe
+    assert(csvGet(&rows, 1, 0, "?") == "kaity")
+    assert(csvGet(&rows, 9, 0, "?") == "?")
+    assert(csvGet(&rows, 1, 9, "?") == "?")
+    assert(csvGet(&rows, -1, 0, "?") == "?")
+    val scores: Vec<str> = csvColumn(&rows, 1)
+    assert(scores.len() == 3 && scores[0] == "score" && scores[2] == "7")
+    assert(csvColumn(&rows, -1).len() == 0)
+    val header: Vec<str> = rows[0].slice(0, rows[0].len())
+    assert(csvHeaderIndex(&header, "score") == 1)
+    assert(csvHeaderIndex(&header, "nope") == -1)
+    val byName: Vec<str> = csvColumnByName(&rows, "score")
+    assert(byName.len() == 2 && byName[0] == "10" && byName[1] == "7")
+    assert(csvColumnByName(&rows, "nope").len() == 0)
+    assert(csvColumnByName(&none, "score").len() == 0)
+    println("PASS helpers")
+    println("ALL PASS csv")
+}

@@ -1,0 +1,267 @@
+#strict
+// Proof program, module 1: domain model.
+// A tier-list engine: tiers, players, match records, and the
+// rating arithmetic that moves players between tiers.
+
+pub enum Tier {
+    HT1,
+    LT1,
+    HT2,
+    LT2,
+    HT3,
+    LT3,
+    HT4,
+    LT4,
+    HT5,
+    LT5
+}
+
+impl Tier {
+    fn points(self) -> i64 {
+        match self {
+            Tier.HT1 => return 60,
+            Tier.LT1 => return 45,
+            Tier.HT2 => return 30,
+            Tier.LT2 => return 20,
+            Tier.HT3 => return 10,
+            Tier.LT3 => return 6,
+            Tier.HT4 => return 4,
+            Tier.LT4 => return 3,
+            Tier.HT5 => return 2,
+            Tier.LT5 => return 1,
+        }
+    }
+
+    fn label(self) -> str {
+        match self {
+            Tier.HT1 => return "HT1",
+            Tier.LT1 => return "LT1",
+            Tier.HT2 => return "HT2",
+            Tier.LT2 => return "LT2",
+            Tier.HT3 => return "HT3",
+            Tier.LT3 => return "LT3",
+            Tier.HT4 => return "HT4",
+            Tier.LT4 => return "LT4",
+            Tier.HT5 => return "HT5",
+            Tier.LT5 => return "LT5",
+        }
+    }
+
+    fn rank(self) -> i64 {
+        match self {
+            Tier.HT1 => return 0,
+            Tier.LT1 => return 1,
+            Tier.HT2 => return 2,
+            Tier.LT2 => return 3,
+            Tier.HT3 => return 4,
+            Tier.LT3 => return 5,
+            Tier.HT4 => return 6,
+            Tier.LT4 => return 7,
+            Tier.HT5 => return 8,
+            Tier.LT5 => return 9,
+        }
+    }
+
+    fn isHigh(self) -> bool {
+        return self.rank() % 2 == 0
+    }
+
+    fn promoted(self) -> Tier {
+        match self {
+            Tier.HT1 => return Tier.HT1,
+            Tier.LT1 => return Tier.HT1,
+            Tier.HT2 => return Tier.LT1,
+            Tier.LT2 => return Tier.HT2,
+            Tier.HT3 => return Tier.LT2,
+            Tier.LT3 => return Tier.HT3,
+            Tier.HT4 => return Tier.LT3,
+            Tier.LT4 => return Tier.HT4,
+            Tier.HT5 => return Tier.LT4,
+            Tier.LT5 => return Tier.HT5,
+        }
+    }
+
+    fn demoted(self) -> Tier {
+        match self {
+            Tier.HT1 => return Tier.LT1,
+            Tier.LT1 => return Tier.HT2,
+            Tier.HT2 => return Tier.LT2,
+            Tier.LT2 => return Tier.HT3,
+            Tier.HT3 => return Tier.LT3,
+            Tier.LT3 => return Tier.HT4,
+            Tier.HT4 => return Tier.LT4,
+            Tier.LT4 => return Tier.HT5,
+            Tier.HT5 => return Tier.LT5,
+            Tier.LT5 => return Tier.LT5,
+        }
+    }
+}
+
+pub fn tierFromLabel(label: &str) -> Option<Tier> {
+    if label == "HT1" {
+        return Some(Tier.HT1)
+    }
+    if label == "LT1" {
+        return Some(Tier.LT1)
+    }
+    if label == "HT2" {
+        return Some(Tier.HT2)
+    }
+    if label == "LT2" {
+        return Some(Tier.LT2)
+    }
+    if label == "HT3" {
+        return Some(Tier.HT3)
+    }
+    if label == "LT3" {
+        return Some(Tier.LT3)
+    }
+    if label == "HT4" {
+        return Some(Tier.HT4)
+    }
+    if label == "LT4" {
+        return Some(Tier.LT4)
+    }
+    if label == "HT5" {
+        return Some(Tier.HT5)
+    }
+    if label == "LT5" {
+        return Some(Tier.LT5)
+    }
+    return None
+}
+
+pub fn allTiers() -> Vec<Tier> {
+    var tiers = []
+    tiers.push(Tier.HT1)
+    tiers.push(Tier.LT1)
+    tiers.push(Tier.HT2)
+    tiers.push(Tier.LT2)
+    tiers.push(Tier.HT3)
+    tiers.push(Tier.LT3)
+    tiers.push(Tier.HT4)
+    tiers.push(Tier.LT4)
+    tiers.push(Tier.HT5)
+    tiers.push(Tier.LT5)
+    return tiers
+}
+
+pub trait Show {
+    fn show(self) -> str
+}
+
+pub struct Player {
+    name: str,
+    tier: Tier,
+    wins: i64,
+    losses: i64,
+    rating: i64,
+    streak: i64,
+    bestStreak: i64,
+    peak: Tier
+}
+
+impl Player {
+    fn games(self) -> i64 {
+        return self.wins + self.losses
+    }
+
+    fn winRatePermille(self) -> i64 {
+        val played = self.games()
+        if played == 0 {
+            return 0
+        }
+        return self.wins * 1000 / played
+    }
+
+    fn score(self) -> i64 {
+        return self.tier.points() * 100 + self.rating
+    }
+
+    fn clonePlayer(self) -> Player {
+        return Player { name: self.name + "", tier: self.tier, wins: self.wins, losses: self.losses, rating: self.rating, streak: self.streak, bestStreak: self.bestStreak, peak: self.peak }
+    }
+}
+
+impl Show for Player {
+    fn show(self) -> str {
+        val tierLabel = self.tier.label()
+        return "{self.name} [{tierLabel}] rating={self.rating} W{self.wins}/L{self.losses}"
+    }
+}
+
+pub fn newPlayer(name: str, tier: Tier, rating: i64) -> Player {
+    return Player { name: name, tier: tier, wins: 0, losses: 0, rating: rating, streak: 0, bestStreak: 0, peak: tier }
+}
+
+pub struct MatchRecord {
+    winner: str,
+    loser: str,
+    winnerTier: Tier,
+    loserTier: Tier,
+    rounds: i64,
+    upset: bool
+}
+
+impl Show for MatchRecord {
+    fn show(self) -> str {
+        if self.upset {
+            return "{self.winner} upset {self.loser} in {self.rounds}"
+        }
+        return "{self.winner} beat {self.loser} in {self.rounds}"
+    }
+}
+
+pub enum MatchOutcome {
+    Win(i64),
+    Loss(i64),
+    Draw
+}
+
+pub fn outcomePoints(outcome: MatchOutcome) -> i64 {
+    match outcome {
+        MatchOutcome.Win(points) => return points,
+        MatchOutcome.Loss(points) => return 0 - points,
+        MatchOutcome.Draw => return 0,
+    }
+}
+
+// Elo-style expected score in permille, integer-only so output is
+// identical on every backend and platform.
+pub fn expectedPermille(ratingA: i64, ratingB: i64) -> i64 {
+    val diff = ratingA - ratingB
+    if diff >= 400 {
+        return 909
+    }
+    if diff <= -400 {
+        return 91
+    }
+    // Logistic curve sampled every 50 points, linearly interpolated.
+    val table: Vec<i64> = [91, 130, 182, 250, 333, 429, 500, 571, 667, 750, 818, 870, 909]
+    val shifted = diff + 600
+    val slot = shifted / 100
+    val frac = shifted % 100
+    if slot >= 12 {
+        return 909
+    }
+    val lo = table.get(slot)
+    val hi = table.get(slot + 1)
+    return lo +(hi - lo) * frac / 100
+}
+
+pub fn ratingDelta(ratingA: i64, ratingB: i64, won: bool) -> i64 {
+    val expected = expectedPermille(ratingA, ratingB)
+    val actual = if won {
+        1000
+    } else {
+        0
+    }
+    val delta = 32 *(actual - expected) / 1000
+    if won && delta < 1 {
+        return 1
+    }
+    if!won && delta > -1 {
+        return - 1
+    }
+    return delta
+}

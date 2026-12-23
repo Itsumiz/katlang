@@ -1,0 +1,205 @@
+// fs -- file-IO ergonomics for Kat, over the readFile/writeFile/
+// appendFile/fileExists builtins. Lines and paths without the
+// manual split/join/brace work; the builtins stay the layer below.
+//
+// No #strict/#nonstrict directive on purpose: an imported file with
+// no directive inherits the root file's rules, so this package
+// works in both modes.
+//
+// All public names are prefixed fs (flat import namespace) and
+// marked pub; _fs internals are private to this file (E_VIS if
+// an importer calls them). String parameters are by value, like Kat's
+// own builtins: in #strict, pass `path + ""` when you still need
+// your copy afterwards.
+//
+// Usage:
+//   katpkg add fs
+//   import "kat_modules/fs/fs.kat";
+//
+//   val lines: Vec<str> = fsReadLines("notes.txt")
+//   fsAppendLine("notes.txt", "one more")
+//   println(fsBase("a/b/notes.txt"))   // notes.txt
+//
+// Limits: whole-file reads (the builtins are whole-file too), no
+// directory listing or metadata -- those need new builtins, they
+// are not faked here. Paths are POSIX-style "/" separated.
+
+// ---- reading ----
+
+// File contents, or fallback when the file does not exist.
+// (readFile alone returns "" for missing AND empty; this tells
+// them apart: an existing empty file gives "".)
+pub fn fsReadOr(path: str, fallback: str) -> str {
+    if!fileExists(path + "") {
+        return fallback
+    }
+    return readFile(path)
+}
+
+// Split text into lines: "\n" and "\r\n" both end a line, a
+// trailing newline does not add an empty last line, "" gives [].
+// Interior empty lines are kept.
+pub fn fsLines(text: str) -> Vec<str> {
+    var out = []
+    var start: i64 = 0
+    var i: i64 = 0
+    val n: i64 = len(text)
+    while i < n {
+        if byteAt(text, i) == 10 {
+            var end: i64 = i
+            if end > start && byteAt(text, end - 1) == 13 {
+                end -= 1
+            }
+            out.push(substring(text, start, end - start))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        out.push(substring(text, start, n - start))
+    }
+    return out
+}
+
+// Lines of a file, [] when it is missing or empty.
+pub fn fsReadLines(path: str) -> Vec<str> {
+    return fsLines(readFile(path))
+}
+
+// ---- writing ----
+
+// Write lines, each terminated with "\n" (so the file ends with
+// a newline; [] writes an empty file). False when the write
+// fails. Lines are borrowed: yours stay yours.
+pub fn fsWriteLines(path: str, lines: &Vec<str>) -> bool {
+    var text: str = ""
+    var i: i64 = 0
+    while i < lines.len() {
+        text = text + lines[i] + "\n"
+        i += 1
+    }
+    return writeFile(path, text)
+}
+
+// Append one line, adding the separating newline first when the
+// file exists, is non-empty, and does not end with one -- so
+// appending never glues onto the last line. (That check reads
+// the file; for hot append loops use appendFile directly.)
+pub fn fsAppendLine(path: str, line: str) -> bool {
+    var prefix: str = ""
+    if fileExists(path + "") {
+        val old: str = readFile(path + "")
+        if len(old) > 0 && !endsWith(old, "\n") {
+            prefix = "\n"
+        }
+    }
+    return appendFile(path, prefix + line + "\n")
+}
+
+// ---- paths (pure, "/" separated) ----
+
+// Last component: "a/b/notes.txt" -> "notes.txt", "a/b/" -> "b",
+// "" -> "", "/" -> "".
+pub fn fsBase(path: str) -> str {
+    val clean: str = _fsTrimSlashes(path)
+    val slash: i64 = _fsLastSlash(&clean)
+    val n: i64 = len(clean)
+    if slash < 0 {
+        return substring(clean, 0, n)
+    } else {
+        return substring(clean, slash + 1, n - slash - 1)
+    }
+}
+
+// Everything before the last component: "a/b/notes.txt" -> "a/b",
+// "notes.txt" -> ".", "/notes.txt" -> "/", "" -> ".".
+pub fn fsDir(path: str) -> str {
+    val clean: str = _fsTrimSlashes(path)
+    val slash: i64 = _fsLastSlash(&clean)
+    if slash < 0 {
+        return "."
+    }
+    if slash == 0 {
+        return "/"
+    }
+    return substring(clean, 0, slash)
+}
+
+// Extension without the dot: "notes.txt" -> "txt",
+// "archive.tar.gz" -> "gz", "notes" -> "", ".gitignore" -> ""
+// (a leading dot is part of the name, not an extension).
+pub fn fsExt(path: str) -> str {
+    val base: str = fsBase(path)
+    var i: i64 = len(base) - 1
+    while i > 0 {
+        if byteAt(base, i) == 46 {
+            val n: i64 = len(base)
+            return substring(base, i + 1, n - i - 1)
+        }
+        i -= 1
+    }
+    return ""
+}
+
+// Base name without its extension: "a/notes.txt" -> "notes",
+// ".gitignore" -> ".gitignore".
+pub fn fsStem(path: str) -> str {
+    val base: str = fsBase(path)
+    var cut: i64 = len(base)
+    var i: i64 = len(base) - 1
+    while i > 0 {
+        if byteAt(base, i) == 46 {
+            cut = i
+            break
+        }
+        i -= 1
+    }
+    return substring(base, 0, cut)
+}
+
+// Join two path pieces with exactly one "/": ("a/", "/b") ->
+// "a/b", ("a", "") -> "a", ("", "b") -> "b", ("/", "b") -> "/b".
+pub fn fsJoin(a: str, b: str) -> str {
+    var left: str = a
+    var right: str = b
+    while len(left) > 1 && endsWith(left, "/") {
+        val n: i64 = len(left) - 1
+        left = substring(left, 0, n)
+    }
+    while startsWith(right, "/") {
+        val n: i64 = len(right) - 1
+        right = substring(right, 1, n)
+    }
+    if len(left) == 0 {
+        return right
+    } else if len(right) == 0 {
+        return left
+    } else if endsWith(left, "/") {
+        return left + right
+    } else {
+        return left + "/" + right
+    }
+}
+
+// ---- internals ----
+
+// Strip trailing slashes, keeping a lone "/" as "/".
+fn _fsTrimSlashes(path: str) -> str {
+    var clean: str = path
+    while len(clean) > 1 && endsWith(clean, "/") {
+        val n: i64 = len(clean) - 1
+        clean = substring(clean, 0, n)
+    }
+    return clean
+}
+
+fn _fsLastSlash(s: &str) -> i64 {
+    var i: i64 = len(s) - 1
+    while i >= 0 {
+        if byteAt(s, i) == 47 {
+            return i
+        }
+        i -= 1
+    }
+    return - 1
+}

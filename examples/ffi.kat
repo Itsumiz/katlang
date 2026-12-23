@@ -1,0 +1,20 @@
+#strict
+// FFI: declare C functions, call them like Kat fns. Link the library
+// with:  katc build examples/ffi.kat --link m
+// (or KAT_LINK=m katc run examples/ffi.kat)
+// The optional = "symbol" aliases the C name when Kat's name differs.
+extern fn puts(s: &str) -> i64
+extern fn strlen(s: &str) -> i64
+extern fn c_sqrt(x: f64) -> f64 = "sqrt"
+extern fn c_pow(x: f64, y: f64) -> f64 = "pow"
+extern fn getpid() -> i64
+
+fn main() {
+    val hello = "hello from libc puts, via Kat FFI"
+    val _r = puts(&hello)
+    val msg = "kat-ffi"
+    println("strlen(kat-ffi) = {strlen(&msg)}")
+    println("sqrt(144) = {c_sqrt(144.0)}")
+    println("pow(2, 10) = {c_pow(2.0, 10.0)}")
+    println("getpid() > 0 = {getpid() > 0}")
+}
