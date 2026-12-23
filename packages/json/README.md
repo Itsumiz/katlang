@@ -30,17 +30,29 @@ first match).
 |---|---|
 | `jsonParse(s)` | `Result<Json, str>`, Err names the byte offset |
 | `jsonEncode(j)` | compact JSON; by value, so `jsonEncode(jsonFromMapI64(&m))` just works |
+| `jsonEncodePretty(j, indent = 2)` | indented JSON, one element/pair per line; empty `[]`/`{}` stay inline, parses back to the same value |
 | `jsonClone(&j)` | deep copy (keep yours in `#strict` before a consuming call) |
+| `jsonMerge(&a, &b)` | shallow object merge for config layering: `b` wins, `a` key order kept, `b`-only keys appended, duplicates collapse to first position, nested objects replaced whole; either side non-object → clone of `b` |
+| `jsonPick(&j, &keys)` / `jsonOmit(&j, &keys)` | public view of a record: pick keeps only named fields in requested order (missing skipped, duplicates once/first value, non-object → `{}`); omit drops named fields in source order (every occurrence, non-object → clone) |
+| `jsonSetField(&j, key, &value)` / `jsonRemoveField(&j, key)` | fresh copy with one field set (position kept, later duplicates dropped, new key appended, non-object → `{key: value}`) or removed (every occurrence, non-object → clone); inputs untouched |
 | `jsonField(&j, key)` / `jsonAt(&j, i)` | owned copy, `Json.Null` when absent — walking a missing path yields Null, not an error |
 | `jsonAsStr/I64/F64/Bool(j, fallback)` | by value, pairs with `jsonField`/`jsonAt` results |
 | `jsonIsNull(&j)` / `jsonLen(&j)` | len = elements/keys, byte length for Str |
+| `jsonKeys(&j)` | object keys in document order (duplicates kept), `[]` for non-objects — walk unknown-shape docs with `jsonField` |
+| `jsonHasField(&j, key)` | present-but-`null` counts; distinguishes absent from null |
+| `jsonPath(&j, "user.tags.0")` | dotted walk in one call (key or array index per segment); missing/wrong-type/empty segment → `Json.Null`, `""` → root |
 | `jsonFromMapI64/Str/F64/Bool(&m)` | `Map<str, _>` → `Json.Obj` |
 | `jsonFromVecI64/Str/F64/Bool(&v)` | `Vec<_>` → `Json.Arr` |
 | `jsonFromVecVecStr/I64(&rows)` | `Vec<Vec<_>>` (CSV rows) → nested `Json.Arr` |
 | `jsonFromMapVecStr/I64(&m)` | `Map<str, Vec<_>>` (grouped lists) → `Json.Obj` of arrays |
+| `jsonToMapStr/I64/F64/Bool(&j)` | `Json.Obj` → `Map<str, _>`; wrong-typed fields skipped, duplicate keys last wins, non-object → empty map; F64 widens `Int` like `jsonAsF64` |
+| `jsonToVecStr/I64/F64/Bool(&j)` | `Json.Arr` → `Vec<_>`; wrong-typed elements skipped (order kept), non-array → empty vec; I64 truncates finite `Num` like `jsonAsI64`, F64 widens `Int` |
+| `jsonToVecVecStr/I64(&j)` | nested `Json.Arr` → `Vec<Vec<_>>` (CSV rows); non-array element → empty row (positions kept), inner wrong-typed skipped, non-array → empty |
+| `jsonToMapVecStr/I64(&j)` | `Json.Obj` of arrays → `Map<str, Vec<_>>` (grouped lists); non-array fields skipped, duplicate keys last wins, non-object → empty |
 
 The package has no `#strict`/`#nonstrict` directive, so it inherits
-your root file's mode and works in both.
+your root file's mode and works in both. String parameters are
+borrowed (`&str`): `jsonGetStr(doc, "name")` leaves `doc` yours.
 
 > **Kat gotcha:** `{` inside a string literal starts interpolation,
 > and `}}` collapses to one `}`. JSON literals in your code need

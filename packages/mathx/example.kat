@@ -8,6 +8,7 @@ fn main() {
     println("clamp(150, 0, 100) = {mxClampI64(150, 0, 100)}")
     println("lerp(0, 10, 0.3) = {mxLerp(0.0, 10.0, 0.3)}")
     println("health bar 37/120 -> {mxMapRange(37.0, 0.0, 120.0, 0.0, 100.0)}%")
+    println("fade at 25%: smooth={mxSmoothstep(0.0, 1.0, 0.25)} smoother={mxSmootherstep(0.0, 1.0, 0.25)}")
     println("gcd(1071, 462) = {mxGcd(1071, 462)}")
     println("2^32 = {mxPowI64(2, 32)}")
     println("fib(20) = {mxFib(20)}")
@@ -15,5 +16,10 @@ fn main() {
     println("distance (0,0)-(3,4) = {mxDistance(0.0, 0.0, 3.0, 4.0)}")
     println("90deg in rad = {mxDegToRad(90.0)} (pi = {mxPi})")
     println("0.1 + 0.2 ~= 0.3: {mxApproxEq(0.1 + 0.2, 0.3)}")
+    val scores: Vec<f64> = [72.0, 85.0, 90.0, 85.0, 60.0]
+    println("scores mean={mxMeanF64(scores).unwrapOr(0.0)} median={mxMedianF64(scores).unwrapOr(0.0)} stddev={mxRoundPlaces(mxStdDevF64(scores).unwrapOr(0.0), 2)}")
+    println("scores p95={mxPercentileF64(scores, 95.0).unwrapOr(0.0)} range={mxRangeF64(scores).unwrapOr(0.0)}")
+    val credits: Vec<f64> = [3.0, 1.0, 2.0, 1.0, 3.0]
+    println("scores weighted by credits = {mxWeightedMeanF64(scores, credits).unwrapOr(0.0)} iqr={mxIqrF64(scores).unwrapOr(0.0)}")
     println("dice roll = {mxRandomRange(1, 6)}")
 }

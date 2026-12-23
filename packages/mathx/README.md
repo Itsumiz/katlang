@@ -40,6 +40,7 @@ inherits your root file's mode and works in both. The whole API is
 | `mxLerp(a, b, t)` | `t` not clamped — extrapolates |
 | `mxInverseLerp(a, b, x)` | where `x` sits between `a` and `b`; `0.0` if `a == b` |
 | `mxMapRange(x, in_lo, in_hi, out_lo, out_hi)` | rescale between ranges |
+| `mxSmoothstep(edge0, edge1, x)` `mxSmootherstep(edge0, edge1, x)` | clamped 0→1 easing across the edges (reversed edges ease 1→0; equal edges = step) |
 | `mxBetweenI64(x, lo, hi)` `mxBetweenF64(x, lo, hi)` | inclusive |
 | `mxSignI64(x)` `mxSignF64(x)` | `-1` / `0` / `1` (NaN → `0.0`) |
 | `mxIsEven(x)` `mxIsOdd(x)` | |
@@ -56,6 +57,13 @@ inherits your root file's mode and works in both. The whole API is
 | `mxHypot(a, b)` `mxDistance(x1, y1, x2, y2)` | no overflow scaling |
 | `mxRoundPlaces(x, places)` | half away from zero; negative places ok |
 | `mxApproxEq(a, b, eps = 0.000001)` | `\|a - b\| <= eps`; eps optional |
+| `mxSumF64(xs)` | `0.0` for empty |
+| `mxMeanF64(xs)` `mxMedianF64(xs)` | `Option<f64>`, `None` for empty; median sorts a copy, input untouched |
+| `mxVarianceF64(xs)` `mxStdDevF64(xs)` | population variance (÷n); `None` for empty |
+| `mxPercentileF64(xs, p)` | linear interpolation (numpy default); `p` clamped 0–100, `p50` = median; `None` for empty |
+| `mxRangeF64(xs)` | `max - min`; `None` for empty |
+| `mxWeightedMeanF64(xs, weights)` | `sum(x*w)/sum(w)`; `None` for empty, length mismatch, or zero total weight |
+| `mxIqrF64(xs)` | `p75 - p25`, outlier-robust spread; `None` for empty |
 | `mxRandomRange(lo, hi)` | inclusive both ends |
 | `mxRandomF64()` | `[0.0, 1.0)`, 2⁻³¹ granularity |
 

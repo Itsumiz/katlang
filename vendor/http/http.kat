@@ -9,11 +9,10 @@
 // Public names are prefixed http (flat import namespace) and
 // marked pub; internals are _http* and private (E_VIS cross-file).
 // HttpRouter's fields are internal (not pub) -- build one with
-// HttpRouter.new() and register handlers; don't touch fields. String parameters are
-// by value, like Kat's
-// own builtins, because a string literal cannot be passed where &str
-// is expected. In #strict, passing a variable moves it -- pass
-// `body + ""` when you still need your copy afterwards.
+// HttpRouter.new() and register handlers; don't touch fields.
+// String parameters are borrowed (&str): a literal, a variable,
+// a field (req.body), or a fresh temporary all pass without
+// moving, so your copy stays yours afterwards.
 //
 // Usage:
 //   katpkg add http
@@ -24,18 +23,22 @@
 //
 //   var app: HttpRouter = HttpRouter.new()
 //   app.get("/", |req| HttpResponse.html("<h1>hello</h1>"))
-//   app.post("/echo", |req| HttpResponse.text(req.body.clone()))
+//   app.post("/echo", |req| HttpResponse.text(req.body))
 //   app.serve(tcpListen(8080))
 //
 // Unmatched paths get 404, a known path with the wrong method
-// gets 405 (+ Allow). Patterns are exact paths, a trailing "/*"
-// prefix, or "*" for everything; the query string is not part of
-// matching (read it with httpQuery(&req, "name")).
+// gets 405 (+ Allow). Patterns are exact paths, "/users/:id"
+// (a :name segment captures one path segment, read it back with
+// httpParam(&req, "id")), a trailing "/*" prefix (the rest is
+// captured as httpParam(&req, "*")), or "*" for everything.
+// Exact beats :param beats /* regardless of registration order;
+// within one kind, first registered wins. The query string is
+// not part of matching (read it with httpQuery(&req, "name")).
 //
 // Client:
 //
 //   val resp: str = httpGet("127.0.0.1", 8080, "/");
-//   println(httpStatusCode(resp + ""));
+//   println(httpStatusCode(resp));
 //   println(httpBody(resp));
 //
 // Limits: HTTP only, no TLS. Chunked transfer-encoding is
@@ -66,7 +69,11 @@ pub struct HttpRequest {
     pub path: str,
     pub version: str,
     pub headers: str,
-    pub body: str
+    pub body: str,
+    // :name captures from the matched route pattern (plus "*"
+    // for a trailing /*). Empty until the router dispatches;
+    // read with httpParam(&req, "id").
+    pub params: Map<str, str> = [:]
 }
 
 // ---- parsing ----
@@ -75,35 +82,35 @@ pub struct HttpRequest {
 // A chunked body is decoded, so req.body is the payload either
 // way. Malformed input gives empty fields rather than an error:
 // check req.method / req.path if you care.
-pub fn httpParseRequest(raw: str) -> HttpRequest {
+pub fn httpParseRequest(raw: &str) -> HttpRequest {
     var req: HttpRequest = HttpRequest { conn: -1, method: "", path: "", version: "", headers: "", body: "" }
     var head_end: i64 = 0
     var body_start: i64 = 0
-    val _found: bool = _httpSplitHead(&raw, &mut head_end, &mut body_start)
+    val _found: bool = _httpSplitHead(raw, &mut head_end, &mut body_start)
     val head: str = substring(raw, 0, head_end)
     val nl: i64 = indexOf(head, "\n")
-    var line: str = head + ""
+    var line: str = head.clone()
     if nl >= 0 {
         line = substring(head, 0, nl)
         req.headers = substring(head, nl + 1, len(head) - nl - 1)
     }
     val raw_body: str = substring(raw, body_start, len(raw) - body_start)
-    if _httpIsChunked(req.headers + "") {
-        req.body = _httpDecodeChunked(raw_body.clone())
+    if _httpIsChunked(req.headers) {
+        req.body = _httpDecodeChunked(raw_body)
     } else {
         req.body = raw_body
     }
     var pos: i64 = 0
-    req.method = _httpNextToken(&line, &mut pos)
-    req.path = _httpNextToken(&line, &mut pos)
-    req.version = _httpNextToken(&line, &mut pos)
+    req.method = _httpNextToken(line, &mut pos)
+    req.path = _httpNextToken(line, &mut pos)
+    req.version = _httpNextToken(line, &mut pos)
     return req
 }
 
 // Case-insensitive header lookup on a parsed request.
 // Returns "" when the header is absent.
-pub fn httpHeader(req: &HttpRequest, name: str) -> str {
-    return _httpHeaderIn(req.headers + "", name)
+pub fn httpHeader(req: &HttpRequest, name: &str) -> str {
+    return _httpHeaderIn(req.headers, name)
 }
 
 // Should this connection stay open for another request?
@@ -114,7 +121,7 @@ pub fn httpKeepAlive(req: &HttpRequest) -> bool {
     var keep: bool = req.version == "HTTP/1.1"
     var rest: str = toLower(httpHeader(req, "Connection"))
     while len(rest) > 0 {
-        var token: str = rest + ""
+        var token: str = rest.clone()
         val comma: i64 = indexOf(rest, ",")
         if comma >= 0 {
             token = substring(rest, 0, comma)
@@ -134,13 +141,13 @@ pub fn httpKeepAlive(req: &HttpRequest) -> bool {
 
 // Status code from a raw response ("HTTP/1.1 200 OK" -> 200).
 // Returns -1 when the response does not look like HTTP.
-pub fn httpStatusCode(response: str) -> i64 {
+pub fn httpStatusCode(response: &str) -> i64 {
     var pos: i64 = 0
-    val proto: str = _httpNextToken(&response, &mut pos)
+    val proto: str = _httpNextToken(response, &mut pos)
     if!startsWith(proto, "HTTP/") {
         return - 1
     }
-    val code: str = _httpNextToken(&response, &mut pos)
+    val code: str = _httpNextToken(response, &mut pos)
     if len(code) == 0 {
         return - 1
     }
@@ -158,10 +165,10 @@ pub fn httpStatusCode(response: str) -> i64 {
 // Body of a raw response: everything after the blank line,
 // decoded when the response is chunked. "" when there is no
 // header/body separator.
-pub fn httpBody(response: str) -> str {
+pub fn httpBody(response: &str) -> str {
     var head_end: i64 = 0
     var body_start: i64 = 0
-    if!_httpSplitHead(&response, &mut head_end, &mut body_start) {
+    if!_httpSplitHead(response, &mut head_end, &mut body_start) {
         return ""
     }
     val raw_body: str = substring(response, body_start, len(response) - body_start)
@@ -172,16 +179,16 @@ pub fn httpBody(response: str) -> str {
         headers = substring(head, nl + 1, len(head) - nl - 1)
     }
     if _httpIsChunked(headers) {
-        return _httpDecodeChunked(raw_body.clone())
+        return _httpDecodeChunked(raw_body)
     }
     return raw_body
 }
 
 // Case-insensitive header lookup on a raw response.
-pub fn httpResponseHeader(response: str, name: str) -> str {
+pub fn httpResponseHeader(response: &str, name: &str) -> str {
     var head_end: i64 = 0
     var body_start: i64 = 0
-    val _found: bool = _httpSplitHead(&response, &mut head_end, &mut body_start)
+    val _found: bool = _httpSplitHead(response, &mut head_end, &mut body_start)
     val head: str = substring(response, 0, head_end)
     val nl: i64 = indexOf(head, "\n")
     if nl < 0 {
@@ -209,8 +216,17 @@ pub fn httpStatusText(code: i64) -> str {
     if code == 302 {
         return "Found"
     }
+    if code == 303 {
+        return "See Other"
+    }
     if code == 304 {
         return "Not Modified"
+    }
+    if code == 307 {
+        return "Temporary Redirect"
+    }
+    if code == 308 {
+        return "Permanent Redirect"
     }
     if code == 400 {
         return "Bad Request"
@@ -256,8 +272,8 @@ pub fn httpStatusText(code: i64) -> str {
 
 // Build a complete HTTP/1.1 response with Content-Length and
 // Connection: close. An empty content_type means text/plain.
-pub fn httpResponse(status: i64, content_type: str, body: str) -> str {
-    var ct: str = content_type
+pub fn httpResponse(status: i64, content_type: &str, body: &str) -> str {
+    var ct: str = content_type.clone()
     if len(ct) == 0 {
         ct = "text/plain; charset=utf-8"
     }
@@ -269,7 +285,7 @@ pub fn httpResponse(status: i64, content_type: str, body: str) -> str {
 // Send a response on a client socket. Does not close it -- the
 // caller owns the socket (tcpClose when done). Returns the
 // tcpSend result.
-pub fn httpRespond(conn: i64, status: i64, content_type: str, body: str) -> bool {
+pub fn httpRespond(conn: i64, status: i64, content_type: &str, body: &str) -> bool {
     return tcpSend(conn, httpResponse(status, content_type, body))
 }
 
@@ -316,9 +332,9 @@ pub fn httpAccept(listener: i64) -> HttpRequest {
 //
 //   while httpServeOnce(listener, 200, "text/plain", "hi") { }
 //
-// (body/content_type move into each call, so pass copies --
-// `body + ""` -- when they are variables you reuse.)
-pub fn httpServeOnce(listener: i64, status: i64, content_type: str, body: str) -> bool {
+// (body/content_type are borrowed, so variables you reuse in
+// the loop pass as-is.)
+pub fn httpServeOnce(listener: i64, status: i64, content_type: &str, body: &str) -> bool {
     val req: HttpRequest = httpAccept(listener)
     if req.conn < 0 {
         return false
@@ -337,7 +353,7 @@ pub fn httpServeOnce(listener: i64, status: i64, content_type: str, body: str) -
 //   var app: HttpRouter = HttpRouter.new()
 //   app.get("/", |_req| HttpResponse.html("<h1>hello 🎀</h1>"))
 //   app.get("/api/hits", |_req| HttpResponse.json(jsonEncode(jsonFromMapI64(&hits))))
-//   app.post("/echo", |req| HttpResponse.text(req.body.clone()).status(201))
+//   app.post("/echo", |req| HttpResponse.text(req.body).status(201))
 //   app.serve(tcpListen(8080))
 //
 // (jsonEncode/jsonFromMapI64 are from the json package; this
@@ -357,15 +373,29 @@ pub struct HttpResponse {
 }
 
 impl HttpResponse {
-    fn text(body: str) -> HttpResponse {
-        return HttpResponse { status: 200, contentType: "text/plain; charset=utf-8", body: body, headers: [] }
+    fn text(body: &str) -> HttpResponse {
+        return HttpResponse { status: 200, contentType: "text/plain; charset=utf-8", body: body.clone(), headers: [] }
     }
-    fn html(body: str) -> HttpResponse {
-        return HttpResponse { status: 200, contentType: "text/html; charset=utf-8", body: body, headers: [] }
+    fn html(body: &str) -> HttpResponse {
+        return HttpResponse { status: 200, contentType: "text/html; charset=utf-8", body: body.clone(), headers: [] }
     }
     // body is already-encoded JSON (see the json package).
-    fn json(body: str) -> HttpResponse {
-        return HttpResponse { status: 200, contentType: "application/json", body: body, headers: [] }
+    fn json(body: &str) -> HttpResponse {
+        return HttpResponse { status: 200, contentType: "application/json", body: body.clone(), headers: [] }
+    }
+    // Redirect to another path or URL:
+    // HttpResponse.redirect("/login") is a 302 with a Location
+    // header and no body. Chain .status(301) for permanent,
+    // .status(303) after a POST (the browser re-GETs), or
+    // .status(307)/.status(308) to keep the method. CR/LF are
+    // stripped so the location cannot split the response, and
+    // an empty location redirects to "/".
+    fn redirect(location: &str) -> HttpResponse {
+        var target: str = _httpCleanHeader(location)
+        if len(target) == 0 {
+            target = "/"
+        }
+        return HttpResponse { status: 302, contentType: "text/plain; charset=utf-8", body: "", headers: ["Location: " + target] }
     }
     fn status(move self, code: i64) -> HttpResponse {
         self.status = code
@@ -373,8 +403,21 @@ impl HttpResponse {
     }
     // Extra response header. CR/LF are stripped from name and
     // value so a header can never split the response.
-    fn header(move self, name: str, value: str) -> HttpResponse {
+    fn header(move self, name: &str, value: &str) -> HttpResponse {
         self.headers.push(_httpCleanHeader(name) + ": " + _httpCleanHeader(value))
+        return self
+    }
+    // Set one cookie: HttpResponse.text("hi").cookie("session", id)
+    // The value is percent-encoded (httpCookie reads it back), the
+    // path is / so every route sees it, and separators/CR/LF are
+    // stripped from the name so it cannot split the header. A name
+    // that cleans down to "" adds nothing. For Max-Age/HttpOnly/
+    // SameSite, use .header("Set-Cookie", ...) directly.
+    fn cookie(move self, name: &str, value: &str) -> HttpResponse {
+        val clean: str = _httpCleanCookieName(name)
+        if len(clean) > 0 {
+            self.headers.push("Set-Cookie: " + clean + "=" + httpUrlEncode(value) + "; Path=/")
+        }
         return self
     }
 }
@@ -401,24 +444,24 @@ impl HttpRouter {
     fn timeout(&mut self, ms: i64) {
         self.timeoutMs = ms
     }
-    fn route(&mut self, method: str, path: str, handler: fn(HttpRequest) -> HttpResponse) {
+    fn route(&mut self, method: &str, path: &str, handler: fn(HttpRequest) -> HttpResponse) {
         self.methods.push(toUpper(method))
-        self.paths.push(path)
+        self.paths.push(path.clone())
         self.handlers.push(handler)
     }
-    fn get(&mut self, path: str, handler: fn(HttpRequest) -> HttpResponse) {
+    fn get(&mut self, path: &str, handler: fn(HttpRequest) -> HttpResponse) {
         self.route("GET", path, handler)
     }
-    fn post(&mut self, path: str, handler: fn(HttpRequest) -> HttpResponse) {
+    fn post(&mut self, path: &str, handler: fn(HttpRequest) -> HttpResponse) {
         self.route("POST", path, handler)
     }
-    fn put(&mut self, path: str, handler: fn(HttpRequest) -> HttpResponse) {
+    fn put(&mut self, path: &str, handler: fn(HttpRequest) -> HttpResponse) {
         self.route("PUT", path, handler)
     }
-    fn patch(&mut self, path: str, handler: fn(HttpRequest) -> HttpResponse) {
+    fn patch(&mut self, path: &str, handler: fn(HttpRequest) -> HttpResponse) {
         self.route("PATCH", path, handler)
     }
-    fn delete(&mut self, path: str, handler: fn(HttpRequest) -> HttpResponse) {
+    fn delete(&mut self, path: &str, handler: fn(HttpRequest) -> HttpResponse) {
         self.route("DELETE", path, handler)
     }
     // Run before routing on every request (logging, counting).
@@ -431,42 +474,67 @@ impl HttpRouter {
     // sockets), so routing is unit-testable: build a request with
     // httpParseRequest and assert on the HttpResponse.
     fn handle(self, req: HttpRequest) -> HttpResponse {
-        for hook in self.befores {
-            hook(&req)
-        }
-        val path: str = httpPathOnly(req.path + "")
+        var r: HttpRequest = req
+        val path: str = httpPathOnly(r.path)
         var allow: str = ""
         var found: i64 = -1
+        var best: i64 = 0
+        var found_params: Map<str, str> = [:]
         var i: i64 = 0
         while i < self.paths.len() {
-            if _httpPathMatches(self.paths[i] + "", path + "") {
-                if self.methods[i] == req.method {
-                    found = i
-                    break
+            var cand: Map<str, str> = [:]
+            val score: i64 = _httpMatchPattern(self.paths[i], path, &mut cand)
+            if score > 0 {
+                if self.methods[i] == r.method {
+                    // Exact (3) beats :param (2) beats /* (1);
+                    // ties keep the first registered route.
+                    if score > best {
+                        best = score
+                        found = i
+                        found_params = cand
+                    }
+                } else {
+                    // (nested if, not else-if: an else-if condition
+                    // holding an owned concat temp ICEs C codegen)
+                    if indexOf(", " + allow + ", ", ", " + self.methods[i] + ", ") < 0 {
+                        if len(allow) > 0 {
+                            allow = allow + ", "
+                        }
+                        allow = allow + self.methods[i]
+                    }
                 }
-                if len(allow) > 0 {
-                    allow = allow + ", "
-                }
-                allow = allow + self.methods[i]
             }
             i += 1
         }
         // HEAD falls back to the GET handler, body stripped.
         var head_fallback: bool = false
-        if found < 0 && req.method == "HEAD" {
+        if found < 0 && r.method == "HEAD" {
             var j: i64 = 0
             while j < self.paths.len() {
-                if self.methods[j] == "GET" && _httpPathMatches(self.paths[j] + "", path + "") {
-                    found = j
-                    head_fallback = true
-                    break
+                if self.methods[j] == "GET" {
+                    var cand: Map<str, str> = [:]
+                    val score: i64 = _httpMatchPattern(self.paths[j], path, &mut cand)
+                    if score > best {
+                        best = score
+                        found = j
+                        found_params = cand
+                        head_fallback = true
+                    }
                 }
                 j += 1
             }
         }
         if found >= 0 {
+            r.params = found_params
+        }
+        // Hooks run on every request (404/405 included), after
+        // matching so they can read httpParam too.
+        for hook in self.befores {
+            hook(&r)
+        }
+        if found >= 0 {
             val h: fn(HttpRequest) -> HttpResponse = self.handlers[found]
-            var res: HttpResponse = h(req)
+            var res: HttpResponse = h(r)
             if head_fallback {
                 res.body = ""
             }
@@ -563,7 +631,7 @@ impl HttpRouter {
 // follow on this socket. The router picks this from
 // httpKeepAlive. Does not close.
 fn _httpSendResponseKeepAlive(conn: i64, res: HttpResponse, keep_alive: bool) -> bool {
-    var ct: str = res.contentType + ""
+    var ct: str = res.contentType.clone()
     if len(ct) == 0 {
         ct = "text/plain; charset=utf-8"
     }
@@ -582,17 +650,17 @@ fn _httpSendResponseKeepAlive(conn: i64, res: HttpResponse, keep_alive: bool) ->
 }
 
 // The path without its query string: "/a?x=1" -> "/a".
-pub fn httpPathOnly(path: str) -> str {
-    val q: i64 = indexOf(path + "", "?")
+pub fn httpPathOnly(path: &str) -> str {
+    val q: i64 = indexOf(path, "?")
     if q < 0 {
-        return path + ""
+        return path.clone()
     }
     return substring(path, 0, q)
 }
 
 // One query parameter, percent-decoded ("+" is a space).
 // "" when absent. First occurrence wins.
-pub fn httpQuery(req: &HttpRequest, name: str) -> str {
+pub fn httpQuery(req: &HttpRequest, name: &str) -> str {
     val q: i64 = indexOf(req.path, "?")
     if q < 0 {
         return ""
@@ -600,20 +668,67 @@ pub fn httpQuery(req: &HttpRequest, name: str) -> str {
     return _httpParam(substring(req.path, q + 1, len(req.path) - q - 1), name)
 }
 
+// One :name capture from the matched route pattern,
+// percent-decoded ("+" stays a literal plus in paths, unlike
+// query strings). "" when the pattern has no such capture --
+// including before dispatch and on 404/405. The trailing /*
+// remainder is httpParam(&req, "*").
+pub fn httpParam(req: &HttpRequest, name: &str) -> str {
+    return req.params.getOr(name, &"").clone()
+}
+
+// Every query parameter at once, percent-decoded ("+" is a
+// space), for handlers that forward, log or validate the whole
+// set instead of naming fields one by one. First occurrence
+// wins (same rule as httpQuery), a bare "?flag" is "", and
+// empty pairs from "&&" or a trailing "&" are skipped. No
+// query string = empty map.
+pub fn httpQueryMap(req: &HttpRequest) -> Map<str, str> {
+    val q: i64 = indexOf(req.path, "?")
+    if q < 0 {
+        val empty: Map<str, str> = [:]
+        return empty
+    }
+    return _httpParamMap(substring(req.path, q + 1, len(req.path) - q - 1))
+}
+
+// Every field of a urlencoded form body at once; same rules
+// as httpQueryMap. Pairs with httpFormEncode for a round trip:
+// httpFormEncode(&httpFormMap(&req)) re-encodes the body.
+pub fn httpFormMap(req: &HttpRequest) -> Map<str, str> {
+    return _httpParamMap(req.body)
+}
+
 // One field of an application/x-www-form-urlencoded body (the
 // usual HTML form POST), percent-decoded ("+" is a space).
 // "" when absent. First occurrence wins. The body is parsed as a
 // form whatever Content-Type says; check httpHeader yourself if
 // that matters.
-pub fn httpForm(req: &HttpRequest, name: str) -> str {
-    return _httpParam(req.body + "", name)
+pub fn httpForm(req: &HttpRequest, name: &str) -> str {
+    return _httpParam(req.body, name)
+}
+
+// One cookie from the request's Cookie header, percent-decoded
+// ("+" stays a literal plus, unlike query strings). "" when
+// absent. First occurrence wins; a quoted value ("a b") loses
+// its quotes. Pairs with HttpResponse.cookie(name, value).
+pub fn httpCookie(req: &HttpRequest, name: &str) -> str {
+    val cookies: Map<str, str> = httpCookieMap(req)
+    return cookies.getOr(name, &"").clone()
+}
+
+// Every cookie at once, same rules as httpCookie, for handlers
+// that log or forward the whole set. No Cookie header = empty
+// map; a bare "flag" pair is "", empty pairs are skipped.
+pub fn httpCookieMap(req: &HttpRequest) -> Map<str, str> {
+    return _httpCookieMap(httpHeader(req, "Cookie"))
 }
 
 // Percent-encode for a query value or form field: letters,
 // digits and -_.~ pass through, everything else becomes %XX
 // (space is %20, which httpUrlDecode/httpQuery/httpForm all
 // read back; they also accept "+" for space).
-pub fn httpUrlEncode(s: str) -> str {
+pub fn httpUrlEncode(s: &str) -> str {
     val hex: str = "0123456789ABCDEF"
     var out: str = ""
     var i: i64 = 0
@@ -645,7 +760,7 @@ fn _httpUrlPlain(b: i64) -> bool {
 
 // Percent-decode ("+" is a space). A "%" not followed by two
 // hex digits stays a literal "%".
-pub fn httpUrlDecode(s: str) -> str {
+pub fn httpUrlDecode(s: &str) -> str {
     return _httpUrlDecode(s)
 }
 
@@ -658,16 +773,46 @@ pub fn httpFormEncode(fields: &Map<str, str>) -> str {
         if len(out) > 0 {
             out = out + "&"
         }
-        out = out + httpUrlEncode(k + "") + "=" + httpUrlEncode(v + "")
+        out = out + httpUrlEncode(k) + "=" + httpUrlEncode(v)
+    }
+    return out
+}
+
+// Whole "a=1&b=2" set behind httpQueryMap/httpFormMap.
+fn _httpParamMap(encoded: &str) -> Map<str, str> {
+    var out: Map<str, str> = [:]
+    var rest: str = encoded.clone()
+    while len(rest) > 0 {
+        var pair: str = rest.clone()
+        val amp: i64 = indexOf(rest, "&")
+        if amp >= 0 {
+            pair = substring(rest, 0, amp)
+            rest = substring(rest, amp + 1, len(rest) - amp - 1)
+        } else {
+            rest = ""
+        }
+        if len(pair) > 0 {
+            val eq: i64 = indexOf(pair, "=")
+            var key: str = pair.clone()
+            var value: str = ""
+            if eq >= 0 {
+                key = substring(pair, 0, eq)
+                value = substring(pair, eq + 1, len(pair) - eq - 1)
+            }
+            val name: str = _httpUrlDecode(key)
+            if !out.has(name) {
+                out[name] = _httpUrlDecode(value)
+            }
+        }
     }
     return out
 }
 
 // Shared "a=1&b=2" lookup behind httpQuery/httpForm.
-fn _httpParam(encoded: str, name: str) -> str {
-    var rest: str = encoded + ""
+fn _httpParam(encoded: &str, name: &str) -> str {
+    var rest: str = encoded.clone()
     while len(rest) > 0 {
-        var pair: str = rest + ""
+        var pair: str = rest.clone()
         val amp: i64 = indexOf(rest, "&")
         if amp >= 0 {
             pair = substring(rest, 0, amp)
@@ -676,7 +821,7 @@ fn _httpParam(encoded: str, name: str) -> str {
             rest = ""
         }
         val eq: i64 = indexOf(pair, "=")
-        var key: str = pair + ""
+        var key: str = pair.clone()
         var value: str = ""
         if eq >= 0 {
             key = substring(pair, 0, eq)
@@ -689,20 +834,122 @@ fn _httpParam(encoded: str, name: str) -> str {
     return ""
 }
 
-// Exact match, "*" (everything), or a trailing "/*" prefix
-// ("/static/*" matches "/static/" and below, not "/static").
-fn _httpPathMatches(pattern: str, path: str) -> bool {
-    if pattern == "*" {
-        return true
+// Whole "a=1; b=2" Cookie header behind httpCookie/httpCookieMap.
+fn _httpCookieMap(header: &str) -> Map<str, str> {
+    var out: Map<str, str> = [:]
+    var rest: str = header.clone()
+    while len(rest) > 0 {
+        var pair: str = rest.clone()
+        val semi: i64 = indexOf(rest, ";")
+        if semi >= 0 {
+            pair = substring(rest, 0, semi)
+            rest = substring(rest, semi + 1, len(rest) - semi - 1)
+        } else {
+            rest = ""
+        }
+        pair = trim(pair)
+        if len(pair) > 0 {
+            val eq: i64 = indexOf(pair, "=")
+            var key: str = pair.clone()
+            var value: str = ""
+            if eq >= 0 {
+                key = trim(substring(pair, 0, eq))
+                value = trim(substring(pair, eq + 1, len(pair) - eq - 1))
+            }
+            if len(value) >= 2 && startsWith(value, "\"") && endsWith(value, "\"") {
+                value = substring(value, 1, len(value) - 2)
+            }
+            if len(key) > 0 && !out.has(key) {
+                out[key] = _httpDecode(value, false)
+            }
+        }
     }
-    if endsWith(pattern + "", "/*") {
-        val prefix: str = substring(pattern, 0, len(pattern) - 1)
-        return startsWith(path + "", prefix)
-    }
-    return pattern == path
+    return out
 }
 
-fn _httpCleanHeader(s: str) -> str {
+// Cookie names cannot carry separators, spaces or CR/LF; drop
+// those bytes so a name can never split the Set-Cookie header.
+fn _httpCleanCookieName(name: &str) -> str {
+    var out: str = ""
+    var i: i64 = 0
+    while i < len(name) {
+        val b: i64 = byteAt(name, i)
+        if b > 32 && b != 34 && b != 44 && b != 59 && b != 61 && b != 92 && b != 127 {
+            out = out + substring(name, i, 1)
+        }
+        i += 1
+    }
+    return out
+}
+
+// Match a route pattern against a path, filling params with
+// the :name captures. Returns specificity: 0 no match, 1
+// wildcard ("*" or a trailing "/*" -- "/static/*" matches
+// "/static/" and below, not "/static"; the remainder lands in
+// params["*"]), 2 :param segments, 3 exact. A :name segment
+// captures exactly one non-empty segment, percent-decoded.
+// Literal segments compare against the raw (still-encoded)
+// path segment.
+fn _httpMatchPattern(pattern: &str, path: &str, params: &mut Map<str, str>) -> i64 {
+    if pattern == "*" {
+        params["*"] = path.clone()
+        return 1
+    }
+    val pseg: Vec<str> = split(pattern, "/")
+    val aseg: Vec<str> = split(path, "/")
+    var wildcard: bool = false
+    var fixed: i64 = pseg.len()
+    if fixed > 0 && pseg[fixed - 1] == "*" {
+        wildcard = true
+        fixed -= 1
+        if aseg.len() < pseg.len() {
+            return 0
+        }
+    } else if aseg.len() != pseg.len() {
+        return 0
+    }
+    var captured: bool = false
+    var i: i64 = 0
+    while i < fixed {
+        val want: str = pseg[i].clone()
+        val got: str = aseg[i].clone()
+        if len(want) > 1 && startsWith(want, ":") {
+            if len(got) == 0 {
+                return 0
+            }
+            params[substring(want, 1, len(want) - 1)] = _httpPathDecode(got)
+            captured = true
+        } else if want != got {
+            return 0
+        }
+        i += 1
+    }
+    if wildcard {
+        var rest: str = ""
+        var j: i64 = fixed
+        while j < aseg.len() {
+            if j > fixed {
+                rest = rest + "/"
+            }
+            rest = rest + aseg[j]
+            j += 1
+        }
+        params["*"] = _httpPathDecode(rest)
+        return 1
+    }
+    if captured {
+        return 2
+    }
+    return 3
+}
+
+// Percent-decode a path segment: like _httpUrlDecode, but "+"
+// is a literal plus in a path, not a space.
+fn _httpPathDecode(s: &str) -> str {
+    return _httpDecode(s, false)
+}
+
+fn _httpCleanHeader(s: &str) -> str {
     var out: str = ""
     var i: i64 = 0
     while i < len(s) {
@@ -715,12 +962,16 @@ fn _httpCleanHeader(s: str) -> str {
     return trim(out)
 }
 
-fn _httpUrlDecode(s: str) -> str {
+fn _httpUrlDecode(s: &str) -> str {
+    return _httpDecode(s, true)
+}
+
+fn _httpDecode(s: &str, plus_space: bool) -> str {
     var out: str = ""
     var i: i64 = 0
     while i < len(s) {
         val b: i64 = byteAt(s, i)
-        if b == 43 {
+        if b == 43 && plus_space {
             out = out + " "
             i += 1
         } else if b == 37 && i + 2 < len(s) {
@@ -762,7 +1013,7 @@ fn _httpHexVal(b: i64) -> i64 {
 // complete within 30s. Sends Connection: close and reads until
 // Content-Length / the final chunk is satisfied or the server
 // closes. httpBody decodes a chunked reply.
-pub fn httpRequest(host: str, port: i64, method: str, path: str, content_type: str, body: str) -> str {
+pub fn httpRequest(host: &str, port: i64, method: &str, path: &str, content_type: &str, body: &str) -> str {
     return httpRequestTimeout(host, port, method, path, content_type, body, 30000)
 }
 
@@ -770,16 +1021,16 @@ pub fn httpRequest(host: str, port: i64, method: str, path: str, content_type: s
 // arrive within timeout_ms (slow-drip does not extend it), else
 // "" -- a partial response is discarded, never half-parsed.
 // timeout_ms <= 0 blocks forever.
-pub fn httpRequestTimeout(host: str, port: i64, method: str, path: str, content_type: str, body: str, timeout_ms: i64) -> str {
-    val fd: i64 = tcpConnect(host + "", port)
+pub fn httpRequestTimeout(host: &str, port: i64, method: &str, path: &str, content_type: &str, body: &str, timeout_ms: i64) -> str {
+    val fd: i64 = tcpConnect(host, port)
     if fd < 0 {
         return ""
     }
-    var p: str = path
+    var p: str = path.clone()
     if len(p) == 0 {
         p = "/"
     }
-    var host_header: str = host + ""
+    var host_header: str = host.clone()
     if port != 80 {
         host_header = "{host}:{port}"
     }
@@ -806,15 +1057,15 @@ pub fn httpRequestTimeout(host: str, port: i64, method: str, path: str, content_
     return response
 }
 
-pub fn httpGet(host: str, port: i64, path: str) -> str {
+pub fn httpGet(host: &str, port: i64, path: &str) -> str {
     return httpRequest(host, port, "GET", path, "", "")
 }
 
-pub fn httpGetTimeout(host: str, port: i64, path: str, timeout_ms: i64) -> str {
+pub fn httpGetTimeout(host: &str, port: i64, path: &str, timeout_ms: i64) -> str {
     return httpRequestTimeout(host, port, "GET", path, "", "", timeout_ms)
 }
 
-pub fn httpPost(host: str, port: i64, path: str, content_type: str, body: str) -> str {
+pub fn httpPost(host: &str, port: i64, path: &str, content_type: &str, body: &str) -> str {
     return httpRequest(host, port, "POST", path, content_type, body)
 }
 
@@ -864,7 +1115,7 @@ fn _httpNextToken(s: &str, pos: &mut i64) -> str {
     return substring(s, start, pos - start)
 }
 
-fn _httpHeaderIn(headers: str, name: str) -> str {
+fn _httpHeaderIn(headers: &str, name: &str) -> str {
     val want: str = toLower(trim(name))
     val n: i64 = len(headers)
     var pos: i64 = 0
@@ -890,7 +1141,7 @@ fn _httpHeaderIn(headers: str, name: str) -> str {
 }
 
 // Content-Length from a header block, or -1 when absent/not a number.
-fn _httpContentLength(headers: str) -> i64 {
+fn _httpContentLength(headers: &str) -> i64 {
     val value: str = _httpHeaderIn(headers, "content-length")
     if len(value) == 0 {
         return - 1
@@ -909,10 +1160,10 @@ fn _httpContentLength(headers: str) -> i64 {
 // Does this header block say Transfer-Encoding: chunked?
 // Token match (not substring) over the comma list, so
 // "gzip, chunked" counts and "xchunked" does not.
-fn _httpIsChunked(headers: str) -> bool {
+fn _httpIsChunked(headers: &str) -> bool {
     var rest: str = toLower(_httpHeaderIn(headers, "transfer-encoding"))
     while len(rest) > 0 {
-        var token: str = rest + ""
+        var token: str = rest.clone()
         val comma: i64 = indexOf(rest, ",")
         if comma >= 0 {
             token = substring(rest, 0, comma)
@@ -1017,9 +1268,9 @@ fn _httpChunkScan(data: &str, start: i64, out: &mut str) -> i64 {
 
 // Decode a chunked body held in a string. Complete chunks only:
 // a truncated or malformed tail is dropped, never guessed at.
-fn _httpDecodeChunked(body: str) -> str {
+fn _httpDecodeChunked(body: &str) -> str {
     var out: str = ""
-    val _end: i64 = _httpChunkScan(&body, 0, &mut out)
+    val _end: i64 = _httpChunkScan(body, 0, &mut out)
     return out
 }
 
@@ -1044,7 +1295,7 @@ fn _httpMessageLength(data: &str, read_to_close: bool) -> i64 {
     if nl >= 0 {
         headers = substring(head, nl + 1, len(head) - nl - 1)
     }
-    if _httpIsChunked(headers.clone()) {
+    if _httpIsChunked(headers) {
         var decoded: str = ""
         return _httpChunkScan(data, body_start, &mut decoded)
     }
@@ -1096,7 +1347,7 @@ fn _httpReadBufferedTimeout(conn: i64, buf: &mut str, read_to_close: bool, timeo
             buf = substring(buf, n, len(buf) - n)
             done = true
         } else if len(buf) >= 1048576 {
-            msg = buf + ""
+            msg = buf.clone()
             buf = ""
             done = true
         } else if deadline > 0 && !_httpWaitReadable(conn, deadline) {
@@ -1105,7 +1356,7 @@ fn _httpReadBufferedTimeout(conn: i64, buf: &mut str, read_to_close: bool, timeo
         } else {
             val chunk: str = tcpRecv(conn, 8192)
             if len(chunk) == 0 {
-                msg = buf + ""
+                msg = buf.clone()
                 buf = ""
                 done = true
             } else {

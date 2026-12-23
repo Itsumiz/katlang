@@ -8,9 +8,9 @@
 //
 // All public names are prefixed fs (flat import namespace) and
 // marked pub; _fs internals are private to this file (E_VIS if
-// an importer calls them). String parameters are by value, like Kat's
-// own builtins: in #strict, pass `path + ""` when you still need
-// your copy afterwards.
+// an importer calls them). String parameters are borrowed
+// (&str): pass a literal, a variable, or a field and it stays
+// yours afterwards -- no copy needed at the call site.
 //
 // Usage:
 //   katpkg add fs
@@ -29,9 +29,9 @@
 // File contents, or fallback when the file does not exist.
 // (readFile alone returns "" for missing AND empty; this tells
 // them apart: an existing empty file gives "".)
-pub fn fsReadOr(path: str, fallback: str) -> str {
-    if!fileExists(path + "") {
-        return fallback
+pub fn fsReadOr(path: &str, fallback: &str) -> str {
+    if!fileExists(path) {
+        return fallback.clone()
     }
     return readFile(path)
 }
@@ -39,7 +39,7 @@ pub fn fsReadOr(path: str, fallback: str) -> str {
 // Split text into lines: "\n" and "\r\n" both end a line, a
 // trailing newline does not add an empty last line, "" gives [].
 // Interior empty lines are kept.
-pub fn fsLines(text: str) -> Vec<str> {
+pub fn fsLines(text: &str) -> Vec<str> {
     var out = []
     var start: i64 = 0
     var i: i64 = 0
@@ -62,7 +62,7 @@ pub fn fsLines(text: str) -> Vec<str> {
 }
 
 // Lines of a file, [] when it is missing or empty.
-pub fn fsReadLines(path: str) -> Vec<str> {
+pub fn fsReadLines(path: &str) -> Vec<str> {
     return fsLines(readFile(path))
 }
 
@@ -71,7 +71,7 @@ pub fn fsReadLines(path: str) -> Vec<str> {
 // Write lines, each terminated with "\n" (so the file ends with
 // a newline; [] writes an empty file). False when the write
 // fails. Lines are borrowed: yours stay yours.
-pub fn fsWriteLines(path: str, lines: &Vec<str>) -> bool {
+pub fn fsWriteLines(path: &str, lines: &Vec<str>) -> bool {
     var text: str = ""
     var i: i64 = 0
     while i < lines.len() {
@@ -85,10 +85,10 @@ pub fn fsWriteLines(path: str, lines: &Vec<str>) -> bool {
 // file exists, is non-empty, and does not end with one -- so
 // appending never glues onto the last line. (That check reads
 // the file; for hot append loops use appendFile directly.)
-pub fn fsAppendLine(path: str, line: str) -> bool {
+pub fn fsAppendLine(path: &str, line: &str) -> bool {
     var prefix: str = ""
-    if fileExists(path + "") {
-        val old: str = readFile(path + "")
+    if fileExists(path) {
+        val old: str = readFile(path)
         if len(old) > 0 && !endsWith(old, "\n") {
             prefix = "\n"
         }
@@ -100,7 +100,7 @@ pub fn fsAppendLine(path: str, line: str) -> bool {
 
 // Last component: "a/b/notes.txt" -> "notes.txt", "a/b/" -> "b",
 // "" -> "", "/" -> "".
-pub fn fsBase(path: str) -> str {
+pub fn fsBase(path: &str) -> str {
     val clean: str = _fsTrimSlashes(path)
     val slash: i64 = _fsLastSlash(&clean)
     val n: i64 = len(clean)
@@ -113,7 +113,7 @@ pub fn fsBase(path: str) -> str {
 
 // Everything before the last component: "a/b/notes.txt" -> "a/b",
 // "notes.txt" -> ".", "/notes.txt" -> "/", "" -> ".".
-pub fn fsDir(path: str) -> str {
+pub fn fsDir(path: &str) -> str {
     val clean: str = _fsTrimSlashes(path)
     val slash: i64 = _fsLastSlash(&clean)
     if slash < 0 {
@@ -128,7 +128,7 @@ pub fn fsDir(path: str) -> str {
 // Extension without the dot: "notes.txt" -> "txt",
 // "archive.tar.gz" -> "gz", "notes" -> "", ".gitignore" -> ""
 // (a leading dot is part of the name, not an extension).
-pub fn fsExt(path: str) -> str {
+pub fn fsExt(path: &str) -> str {
     val base: str = fsBase(path)
     var i: i64 = len(base) - 1
     while i > 0 {
@@ -143,7 +143,7 @@ pub fn fsExt(path: str) -> str {
 
 // Base name without its extension: "a/notes.txt" -> "notes",
 // ".gitignore" -> ".gitignore".
-pub fn fsStem(path: str) -> str {
+pub fn fsStem(path: &str) -> str {
     val base: str = fsBase(path)
     var cut: i64 = len(base)
     var i: i64 = len(base) - 1
@@ -157,11 +157,40 @@ pub fn fsStem(path: str) -> str {
     return substring(base, 0, cut)
 }
 
+// Path with its extension replaced (or added when it has none):
+// ("a/notes.txt", "md") -> "a/notes.md", ("notes", "md") ->
+// "notes.md", ("archive.tar.gz", "zip") -> "archive.tar.zip",
+// (".gitignore", "bak") -> ".gitignore.bak" (leading dot is part
+// of the name). A leading dot on ext is optional; ext "" strips
+// the extension: ("a/notes.txt", "") -> "a/notes".
+pub fn fsWithExt(path: &str, ext: &str) -> str {
+    val clean: str = _fsTrimSlashes(path)
+    val slash: i64 = _fsLastSlash(&clean)
+    var cut: i64 = len(clean)
+    var i: i64 = len(clean) - 1
+    while i > slash + 1 {
+        if byteAt(clean, i) == 46 {
+            cut = i
+            break
+        }
+        i -= 1
+    }
+    var suffix: str = ext.clone()
+    if startsWith(suffix, ".") {
+        val n: i64 = len(suffix) - 1
+        suffix = substring(suffix, 1, n)
+    }
+    if len(suffix) == 0 {
+        return substring(clean, 0, cut)
+    }
+    return substring(clean, 0, cut) + "." + suffix
+}
+
 // Join two path pieces with exactly one "/": ("a/", "/b") ->
 // "a/b", ("a", "") -> "a", ("", "b") -> "b", ("/", "b") -> "/b".
-pub fn fsJoin(a: str, b: str) -> str {
-    var left: str = a
-    var right: str = b
+pub fn fsJoin(a: &str, b: &str) -> str {
+    var left: str = a.clone()
+    var right: str = b.clone()
     while len(left) > 1 && endsWith(left, "/") {
         val n: i64 = len(left) - 1
         left = substring(left, 0, n)
@@ -181,11 +210,83 @@ pub fn fsJoin(a: str, b: str) -> str {
     }
 }
 
+// Collapse a path to its clean form: duplicate slashes and "."
+// segments drop, ".." pops the segment before it. A leading ".."
+// that cannot pop is kept for relative paths ("../a" stays,
+// "a/../../b" -> "../b") and clamped away at the root
+// ("/../a" -> "/a"). "" and "." give ".", "/" gives "/",
+// trailing slashes drop: "a/./b/../c/" -> "a/c".
+pub fn fsNormalize(path: &str) -> str {
+    val absolute: bool = startsWith(path, "/")
+    var parts: Vec<str> = []
+    for seg in split(path, "/") {
+        if seg == "" || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if parts.len() > 0 && parts[parts.len() - 1] != ".." {
+                parts.truncate(parts.len() - 1)
+            } else if!absolute {
+                parts.push(seg.clone())
+            }
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    if parts.len() == 0 {
+        if absolute {
+            return "/"
+        }
+        return "."
+    }
+    val joined: str = parts.join("/")
+    if absolute {
+        return "/" + joined
+    }
+    return joined
+}
+
+// Path to `to` as seen from directory `from`, both normalized
+// first: ("a/b", "a/c.txt") -> "../c.txt", ("a/b", "a/b") -> ".",
+// ("/a", "/a/b") -> "b", (".", "a") -> "a". `from` is a directory,
+// not a file. Mixing absolute and relative has no relative answer,
+// so the normalized target comes back unchanged:
+// ("a", "/b/c") -> "/b/c".
+pub fn fsRelative(from: &str, to: &str) -> str {
+    val from_abs: bool = startsWith(from, "/")
+    val to_abs: bool = startsWith(to, "/")
+    val target: str = fsNormalize(to)
+    if from_abs != to_abs {
+        return target
+    }
+    val from_parts: Vec<str> = _fsParts(fsNormalize(from))
+    val to_parts: Vec<str> = _fsParts(target)
+    var common: i64 = 0
+    while common < from_parts.len() && common < to_parts.len() && from_parts[common] == to_parts[common] {
+        common += 1
+    }
+    var out: Vec<str> = []
+    var i: i64 = common
+    while i < from_parts.len() {
+        out.push("..")
+        i += 1
+    }
+    var j: i64 = common
+    while j < to_parts.len() {
+        out.push(to_parts[j].clone())
+        j += 1
+    }
+    if out.len() == 0 {
+        return "."
+    }
+    return out.join("/")
+}
+
 // ---- internals ----
 
 // Strip trailing slashes, keeping a lone "/" as "/".
-fn _fsTrimSlashes(path: str) -> str {
-    var clean: str = path
+fn _fsTrimSlashes(path: &str) -> str {
+    var clean: str = path.clone()
     while len(clean) > 1 && endsWith(clean, "/") {
         val n: i64 = len(clean) - 1
         clean = substring(clean, 0, n)
@@ -202,4 +303,16 @@ fn _fsLastSlash(s: &str) -> i64 {
         i -= 1
     }
     return - 1
+}
+
+// Segments of a normalized path: "a/b" -> ["a", "b"], "." and
+// "/" -> [] (the root and here have no segments to walk).
+fn _fsParts(normalized: str) -> Vec<str> {
+    var parts: Vec<str> = []
+    for seg in split(normalized, "/") {
+        if seg != "" && seg != "." {
+            parts.push(seg.clone())
+        }
+    }
+    return parts
 }

@@ -1,6 +1,6 @@
 #strict
 // collections tests: unique, counts/top/merge, chunk/flatten,
-// zip/index, range/repeat, sorted copies.
+// zip/index, range/repeat, sorted copies, sliding windows.
 import "collections.kat"
 
 fn main() {
@@ -86,6 +86,167 @@ fn main() {
     assert(desc[0] == 5 && desc[3] == 1)
     val wsorted: Vec<str> = cxSortedStr(&words)
     assert(wsorted.join(",") == "a,a,b,b,c")
+    val wdesc: Vec<str> = cxSortedDescStr(&words)
+    assert(wdesc.join(",") == "c,b,b,a,a")
+    assert(words.join(",") == "b,a,b,c,a")
+    val emptyS: Vec<str> = []
+    assert(cxSortedDescStr(&emptyS).len() == 0)
     println("PASS sorted")
+    // sliding windows: full runs only, step 1
+    val seq: Vec<i64> = [1, 2, 3, 4]
+    val wins: Vec<Vec<i64>> = cxWindowsI64(&seq, 3)
+    assert(wins.len() == 2)
+    assert(wins[0].sum() == 6 && wins[1].sum() == 9)
+    assert(cxWindowsI64(&seq, 1).len() == 4)
+    assert(cxWindowsI64(&seq, 4)[0].sum() == 10)
+    assert(cxWindowsI64(&seq, 5).len() == 0)
+    val emptyW: Vec<i64> = []
+    assert(cxWindowsI64(&emptyW, 2).len() == 0)
+    val wwords: Vec<Vec<str>> = cxWindowsStr(&words, 2)
+    assert(wwords.len() == 4)
+    assert(wwords[0].join("-") == "b-a" && wwords[3].join("-") == "c-a")
+    assert(words.join(",") == "b,a,b,c,a")
+    println("PASS windows")
+    // set ops: order-preserving, deduped, inputs untouched
+    val sa: Vec<i64> = [3, 1, 3, 2]
+    val sb: Vec<i64> = [2, 4, 1, 4]
+    val uni: Vec<i64> = cxUnionI64(&sa, &sb)
+    assert(uni.len() == 4 && uni[0] == 3 && uni[1] == 1 && uni[2] == 2 && uni[3] == 4)
+    val inter: Vec<i64> = cxIntersectI64(&sa, &sb)
+    assert(inter.len() == 2 && inter[0] == 1 && inter[1] == 2)
+    val diff: Vec<i64> = cxDifferenceI64(&sa, &sb)
+    assert(diff.len() == 1 && diff[0] == 3)
+    assert(cxDifferenceI64(&sb, &sa)[0] == 4)
+    val none: Vec<i64> = [9]
+    assert(cxIntersectI64(&sa, &none).len() == 0)
+    assert(cxUnionI64(&sa, &sa).len() == 3)
+    assert(cxDifferenceI64(&sa, &sa).len() == 0)
+    val emptySet: Vec<i64> = []
+    assert(cxUnionI64(&emptySet, &sb).len() == 3)
+    assert(cxIntersectI64(&sa, &emptySet).len() == 0)
+    assert(cxDifferenceI64(&sa, &emptySet).len() == 3)
+    assert(sa.len() == 4 && sa[0] == 3 && sb.len() == 4)
+    val wa: Vec<str> = ["kaity", "lily", "kaity", "ww5ts"]
+    val wb: Vec<str> = ["lily", "muse"]
+    assert(cxUnionStr(&wa, &wb).join(",") == "kaity,lily,ww5ts,muse")
+    assert(cxIntersectStr(&wa, &wb).join(",") == "lily")
+    assert(cxDifferenceStr(&wa, &wb).join(",") == "kaity,ww5ts")
+    assert(cxDifferenceStr(&wb, &wa).join(",") == "muse")
+    assert(wa.join(",") == "kaity,lily,kaity,ww5ts")
+    println("PASS setops")
+    // interleave: alternate, longer tail in order, dups kept
+    val ia: Vec<i64> = [1, 3, 5]
+    val ib: Vec<i64> = [2, 4]
+    val mixed: Vec<i64> = cxInterleaveI64(&ia, &ib)
+    assert(mixed.len() == 5 && mixed[0] == 1 && mixed[1] == 2)
+    assert(mixed[2] == 3 && mixed[3] == 4 && mixed[4] == 5)
+    assert(cxInterleaveI64(&ib, &ia)[4] == 5)
+    val emptyMix: Vec<i64> = []
+    assert(cxInterleaveI64(&emptyMix, &ib).len() == 2)
+    assert(cxInterleaveI64(&ia, &emptyMix).len() == 3)
+    assert(cxInterleaveI64(&emptyMix, &emptyMix).len() == 0)
+    val wa2: Vec<str> = ["a", "c", "a"]
+    val wb2: Vec<str> = ["b"]
+    assert(cxInterleaveStr(&wa2, &wb2).join(",") == "a,b,c,a")
+    assert(wa2.join(",") == "a,c,a" && wb2.join(",") == "b")
+    println("PASS interleave")
+    // rotate: left by k, negative right, k wraps, empty safe
+    val roster: Vec<str> = ["ana", "bo", "cy", "di"]
+    assert(cxRotateStr(&roster, 1).join(",") == "bo,cy,di,ana")
+    assert(cxRotateStr(&roster, -1).join(",") == "di,ana,bo,cy")
+    assert(cxRotateStr(&roster, 4).join(",") == "ana,bo,cy,di")
+    assert(cxRotateStr(&roster, 9).join(",") == "bo,cy,di,ana")
+    assert(cxRotateStr(&roster, -9).join(",") == "di,ana,bo,cy")
+    assert(roster.join(",") == "ana,bo,cy,di")
+    val spinNums: Vec<i64> = [1, 2, 3]
+    val spun: Vec<i64> = cxRotateI64(&spinNums, 2)
+    assert(spun[0] == 3 && spun[1] == 1 && spun[2] == 2)
+    val noNums: Vec<i64> = []
+    assert(cxRotateI64(&noNums, 5).len() == 0)
+    val oneName: Vec<str> = ["solo"]
+    assert(cxRotateStr(&oneName, -3).join(",") == "solo")
+    println("PASS rotate")
+    // prefix sums / deltas: running totals and step changes
+    val sales: Vec<i64> = [10, 20, 30, -5]
+    val running: Vec<i64> = cxPrefixSumsI64(&sales)
+    assert(running.len() == 4 && running[0] == 10 && running[1] == 30)
+    assert(running[2] == 60 && running[3] == 55)
+    assert(running[3] == sales.sum())
+    val steps: Vec<i64> = cxDeltasI64(&running)
+    assert(steps.len() == 3 && steps[0] == 20 && steps[1] == 30 && steps[2] == -5)
+    val rebuilt: Vec<i64> = cxPrefixSumsI64(&steps)
+    assert(rebuilt[2] + running[0] == running[3])
+    assert(sales[0] == 10 && sales[3] == -5)
+    val noSales: Vec<i64> = []
+    assert(cxPrefixSumsI64(&noSales).len() == 0)
+    assert(cxDeltasI64(&noSales).len() == 0)
+    val oneSale: Vec<i64> = [7]
+    assert(cxPrefixSumsI64(&oneSale)[0] == 7)
+    assert(cxDeltasI64(&oneSale).len() == 0)
+    println("PASS prefix/deltas")
+    // unzip: inverse of zip, order/dups kept, input untouched
+    val pages2: Vec<str> = ["ana", "bo", "ana", "extra"]
+    val scores2: Vec<i64> = [9, -2, 9]
+    val board: Vec<CxPair> = cxZipStrI64(&pages2, &scores2)
+    val split: CxUnzipped = cxUnzipStrI64(&board)
+    assert(split.names.join(",") == "ana,bo,ana")
+    assert(split.values.len() == 3 && split.values[0] == 9 && split.values[1] == -2 && split.values[2] == 9)
+    assert(board.len() == 3 && board[1].name == "bo" && board[1].value == -2)
+    val noPairs: Vec<CxPair> = []
+    val splitEmpty: CxUnzipped = cxUnzipStrI64(&noPairs)
+    assert(splitEmpty.names.len() == 0 && splitEmpty.values.len() == 0)
+    val onePair: Vec<CxPair> = [CxPair { name: "solo", value: 7 }]
+    val splitOne: CxUnzipped = cxUnzipStrI64(&onePair)
+    assert(splitOne.names.join(",") == "solo" && splitOne.values[0] == 7)
+    println("PASS unzip")
+    // mode: most frequent, ties first-seen, empty None
+    val modeNums: Vec<i64> = [3, 1, 3, 2, 1, 3]
+    assert(cxModeI64(&modeNums).unwrapOr(0) == 3)
+    val modeTie: Vec<i64> = [9, 4, 4, 9]
+    assert(cxModeI64(&modeTie).unwrapOr(0) == 9)
+    val modeOne: Vec<i64> = [-7]
+    assert(cxModeI64(&modeOne).unwrapOr(0) == -7)
+    val modeEmpty: Vec<i64> = []
+    assert(cxModeI64(&modeEmpty).isNone())
+    assert(modeNums.len() == 6 && modeNums[0] == 3)
+    val modeWords: Vec<str> = ["/", "/about", "/", "/api", "/about", "/"]
+    assert(cxModeStr(&modeWords).unwrapOr("") == "/")
+    val modeWordTie: Vec<str> = ["zebra", "apple", "apple", "zebra"]
+    assert(cxModeStr(&modeWordTie).unwrapOr("") == "zebra")
+    val modeWordEmpty: Vec<str> = []
+    assert(cxModeStr(&modeWordEmpty).isNone())
+    assert(modeWords.join(",") == "/,/about,/,/api,/about,/")
+    println("PASS mode")
+    // scale: seen-set ops stay correct (and finish) on dup-heavy
+    // input far past contains()-scan comfort; first-seen order holds
+    var big: Vec<i64> = []
+    var bi: i64 = 0
+    while bi < 12000 {
+        big.push(bi % 8000)
+        bi += 1
+    }
+    var bigB: Vec<i64> = []
+    bi = 4000
+    while bi < 16000 {
+        bigB.push(bi)
+        bi += 1
+    }
+    val bigUniq: Vec<i64> = cxUniqueI64(&big)
+    assert(bigUniq.len() == 8000 && bigUniq[0] == 0 && bigUniq[7999] == 7999)
+    assert(cxIntersectI64(&big, &bigB).len() == 4000)
+    assert(cxDifferenceI64(&big, &bigB).len() == 4000)
+    val bigUnion: Vec<i64> = cxUnionI64(&big, &bigB)
+    assert(bigUnion.len() == 16000 && bigUnion[8000] == 8000 && bigUnion[15999] == 15999)
+    var bigW: Vec<str> = []
+    bi = 0
+    while bi < 6000 {
+        bigW.push("k{bi % 2000}")
+        bi += 1
+    }
+    val bigWUniq: Vec<str> = cxUniqueStr(&bigW)
+    assert(bigWUniq.len() == 2000 && bigWUniq[0] == "k0" && bigWUniq[1999] == "k1999")
+    assert(cxTopStr(&counts, 0).len() == 0)
+    assert(cxTopStr(&counts, -3).len() == 0)
+    println("PASS scale")
     println("ALL PASS")
 }

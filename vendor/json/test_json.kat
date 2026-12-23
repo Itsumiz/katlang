@@ -4,13 +4,13 @@
 import "json.kat"
 
 fn expectValid(s: str) {
-    assert(jsonIsValid(s + ""), "should be valid: {s}")
+    assert(jsonIsValid(s), "should be valid: {s}")
     assert(jsonErrorPos(s) == -1)
 }
 
 fn expectInvalid(s: str) {
-    assert(!jsonIsValid(s + ""), "should be invalid: {s}")
-    assert(jsonCanonicalize(s + "") == "", "canonicalize must fail: {s}")
+    assert(!jsonIsValid(s), "should be invalid: {s}")
+    assert(jsonCanonicalize(s) == "", "canonicalize must fail: {s}")
     assert(jsonErrorPos(s) >= 0)
 }
 
@@ -148,9 +148,9 @@ fn main() {
     assert(jsonCanonicalize("\"\"") == "\"\"")
     // canonical output is itself valid and a fixed point
     val messy: str = "{{ \"x\" : [ {{ \"y\" : \"\\u0041\\n\" } , 3.140 ] }"
-    val canon: str = jsonCanonicalize(messy + "")
-    assert(jsonIsValid(canon + ""))
-    assert(jsonCanonicalize(canon + "") == canon)
+    val canon: str = jsonCanonicalize(messy)
+    assert(jsonIsValid(canon))
+    assert(jsonCanonicalize(canon) == canon)
     // error position points at the problem
     assert(jsonErrorPos("{{\"a\": }") == 6)
     assert(jsonErrorPos("[1,]") == 3)
@@ -158,35 +158,35 @@ fn main() {
     println("PASS canonicalize")
     // ---- getters ----
     val user: str = "{{\"name\":\"Kaity\",\"age\":20,\"score\":9.5,\"admin\":true,\"nick\":null,\"addr\":{{\"city\":\"Bangkok\"},\"tags\":[\"a\",\"b\"]}"
-    assert(jsonHasKey(user + "", "name"))
-    assert(jsonHasKey(user + "", "nick"))
-    assert(!jsonHasKey(user + "", "missing"))
-    assert(jsonGetStr(user + "", "name") == "Kaity")
-    assert(jsonGetStr(user + "", "missing") == "")
-    assert(jsonGetStrOr(user + "", "missing", "anon") == "anon")
-    assert(jsonGetStr(user + "", "age") == "")  // wrong type
-    assert(jsonGetI64(user + "", "age") == 20)
-    assert(jsonGetI64(user + "", "score") == 0)  // 9.5 is not an i64
-    assert(jsonGetI64Or(user + "", "score", -1) == -1)
-    assert(jsonGetF64(user + "", "score") == 9.5)
-    assert(jsonGetF64(user + "", "age") == 20.0)  // int counts as f64
-    assert(jsonGetBool(user + "", "admin"))
-    assert(!jsonGetBool(user + "", "missing"))
-    assert(jsonGetBoolOr(user + "", "missing", true))
-    assert(!jsonGetBool(user + "", "name"))  // wrong type
+    assert(jsonHasKey(user, "name"))
+    assert(jsonHasKey(user, "nick"))
+    assert(!jsonHasKey(user, "missing"))
+    assert(jsonGetStr(user, "name") == "Kaity")
+    assert(jsonGetStr(user, "missing") == "")
+    assert(jsonGetStrOr(user, "missing", "anon") == "anon")
+    assert(jsonGetStr(user, "age") == "")  // wrong type
+    assert(jsonGetI64(user, "age") == 20)
+    assert(jsonGetI64(user, "score") == 0)  // 9.5 is not an i64
+    assert(jsonGetI64Or(user, "score", -1) == -1)
+    assert(jsonGetF64(user, "score") == 9.5)
+    assert(jsonGetF64(user, "age") == 20.0)  // int counts as f64
+    assert(jsonGetBool(user, "admin"))
+    assert(!jsonGetBool(user, "missing"))
+    assert(jsonGetBoolOr(user, "missing", true))
+    assert(!jsonGetBool(user, "name"))  // wrong type
     // escaped values and keys decode properly
     val esc: str = "{{\"greet\":\"hi\\n\\u0041 \\ud83c\\udf80\",\"a\\u0062c\":7}"
-    assert(jsonGetStr(esc + "", "greet") == "hi\nA 🎀")
+    assert(jsonGetStr(esc, "greet") == "hi\nA 🎀")
     assert(jsonGetI64(esc, "abc") == 7)
     // negative / exponent numbers
     val nums: str = "{{\"neg\":-17,\"exp\":1.5e3,\"big\":9223372036854775807}"
-    assert(jsonGetI64(nums + "", "neg") == -17)
-    assert(jsonGetF64(nums + "", "exp") == 1500.0)
+    assert(jsonGetI64(nums, "neg") == -17)
+    assert(jsonGetF64(nums, "exp") == 1500.0)
     assert(jsonGetI64(nums, "big") == 9223372036854775807)
     val huge: str = "{{\"over\":99999999999999999999999,\"under\":-99999999999999999999999,\"min\":-9223372036854775808,\"small\":1.5e-3}"
-    assert(jsonGetI64(huge + "", "over") == 9223372036854775807)  // saturates
-    assert(jsonGetI64(huge + "", "under") == -9223372036854775807 - 1)
-    assert(jsonGetI64(huge + "", "min") == -9223372036854775807 - 1)
+    assert(jsonGetI64(huge, "over") == 9223372036854775807)  // saturates
+    assert(jsonGetI64(huge, "under") == -9223372036854775807 - 1)
+    assert(jsonGetI64(huge, "min") == -9223372036854775807 - 1)
     assert(jsonGetF64(huge, "small") == 0.0015)
     // not an object / invalid JSON -> defaults, never garbage
     assert(jsonGetStr("[1,2]", "a") == "")
@@ -200,8 +200,8 @@ fn main() {
     p = jsonPutStr(p, "msg", "quote \" newline \n emoji 🎀")
     p = jsonPutI64(p, "n", -99)
     val built: str = jsonObjEnd(p)
-    assert(jsonIsValid(built + ""))
-    assert(jsonGetStr(built + "", "msg") == "quote \" newline \n emoji 🎀")
+    assert(jsonIsValid(built))
+    assert(jsonGetStr(built, "msg") == "quote \" newline \n emoji 🎀")
     assert(jsonGetI64(built, "n") == -99)
     println("PASS round trip")
     // ---- Json value type ----
@@ -230,7 +230,7 @@ fn main() {
     assert(jsonIsNull(&vnullElem))
     // encode round-trips (order preserved)
     val vwire: str = "{{\"a\":[1,2.5,\"x\",true,null],\"b\":{{\"c\":[]}},\"d\":{{}}}}"
-    val vparsed: Json = jsonParse(vwire + "")else Json.Null
+    val vparsed: Json = jsonParse(vwire)else Json.Null
     assert(jsonEncode(jsonClone(&vparsed)) == vwire)
     assert(jsonEncode(vparsed) == vwire)
     // parse errors are Err, not garbage
@@ -298,6 +298,216 @@ fn main() {
     val vrow1: Json = jsonAt(&vrowsBack, 1)
     assert(jsonAsStr(jsonAt(&vrow1, 0), "?") == "kaity")
     assert(jsonLen(&vrow1) == 2)
+    // keys / hasField: walk an unknown-shape object
+    val kdoc: Json = jsonParse("{{\"name\":\"kaity\",\"nick\":null,\"name\":\"dup\",\"age\":20}}")else Json.Null
+    val kkeys: Vec<str> = jsonKeys(&kdoc)
+    assert(kkeys.len() == 4)
+    assert(kkeys[0] == "name" && kkeys[1] == "nick" && kkeys[2] == "name" && kkeys[3] == "age")
+    assert(jsonHasField(&kdoc, "nick"))  // present-but-null is not absent
+    val knick: Json = jsonField(&kdoc, "nick")
+    assert(jsonIsNull(&knick))
+    assert(!jsonHasField(&kdoc, "missing"))
+    assert(jsonHasField(&kdoc, "name"))
+    // non-objects: empty keys, no fields
+    val karr: Json = jsonParse("[1,2]")else Json.Null
+    assert(jsonKeys(&karr).len() == 0)
+    assert(!jsonHasField(&karr, "name"))
+    val knull: Json = Json.Null
+    assert(jsonKeys(&knull).len() == 0)
+    assert(!jsonHasField(&knull, "name"))
+    val kempty: Json = jsonParse("{{}}")else Json.Null
+    assert(jsonKeys(&kempty).len() == 0)
+    assert(!jsonHasField(&kempty, "name"))
+    // keys pair with jsonField to read every value
+    var kseen: str = ""
+    for key in jsonKeys(&kdoc) {
+        kseen = kseen + key + ";"
+    }
+    assert(kseen == "name;nick;name;age;", kseen)
+    println("PASS json keys/hasField")
+    // jsonPath: dotted walk, no chained temporaries
+    val pdoc: Json = jsonParse("{{\"user\":{{\"name\":\"kaity\",\"tags\":[\"kat\",\"maid\"]}},\"0\":\"zero-key\",\"n\":null}}")else Json.Null
+    assert(jsonAsStr(jsonPath(&pdoc, "user.name"), "?") == "kaity")
+    assert(jsonAsStr(jsonPath(&pdoc, "user.tags.1"), "?") == "maid")
+    assert(jsonAsStr(jsonPath(&pdoc, "0"), "?") == "zero-key")  // numeric key stays a key
+    assert(jsonEncode(jsonPath(&pdoc, "")) == jsonEncode(jsonClone(&pdoc)))  // root
+    assert(jsonEncode(jsonPath(&pdoc, "user.missing")) == "null")
+    assert(jsonEncode(jsonPath(&pdoc, "user.tags.9")) == "null")  // out of range
+    assert(jsonEncode(jsonPath(&pdoc, "user.tags.x")) == "null")  // non-numeric index
+    assert(jsonEncode(jsonPath(&pdoc, "user.name.first")) == "null")  // through a scalar
+    assert(jsonEncode(jsonPath(&pdoc, "n.x")) == "null")  // through null
+    assert(jsonEncode(jsonPath(&pdoc, ".user")) == "null")  // empty segment
+    assert(jsonEncode(jsonPath(&pdoc, "user.")) == "null")
+    assert(jsonEncode(jsonPath(&pdoc, "user..name")) == "null")
+    assert(jsonEncode(jsonPath(&pdoc, "user.tags.99999999999")) == "null")  // huge index, no overflow
+    val parr: Json = jsonParse("[[1,2],[3]]")else Json.Null
+    assert(jsonAsI64(jsonPath(&parr, "0.1"), 0) == 2)
+    assert(jsonAsI64(jsonPath(&parr, "1.0"), 0) == 3)
+    println("PASS jsonPath")
+    // jsonEncodePretty: indented dump, empty containers inline
+    val pretty: str = jsonEncodePretty(jsonParse("{{\"name\":\"kaity\",\"tags\":[\"kat\",\"maid\"],\"empty\":[],\"obj\":{{}},\"n\":null}}")else Json.Null)
+    assert(pretty == "{{\n  \"name\": \"kaity\",\n  \"tags\": [\n    \"kat\",\n    \"maid\"\n  ],\n  \"empty\": [],\n  \"obj\": {{}},\n  \"n\": null\n}}", pretty)
+    // round trip: pretty output parses back to the same value
+    val reparsed: Json = jsonParse(pretty)else Json.Null
+    assert(jsonEncode(reparsed) == "{{\"name\":\"kaity\",\"tags\":[\"kat\",\"maid\"],\"empty\":[],\"obj\":{{}},\"n\":null}}")
+    // scalars and empty containers match compact encode
+    assert(jsonEncodePretty(Json.Null) == "null")
+    assert(jsonEncodePretty(Json.Int(-7)) == "-7")
+    assert(jsonEncodePretty(Json.Str("a\"b\nc")) == "\"a\\\"b\\nc\"")
+    assert(jsonEncodePretty(jsonParse("[]")else Json.Null) == "[]")
+    assert(jsonEncodePretty(jsonParse("{{}}")else Json.Null) == "{{}}")
+    // custom indent, and indent 0 = newlines with no padding
+    val pair: Vec<i64> = [1, 2]
+    assert(jsonEncodePretty(jsonFromVecI64(&pair), 4) == "[\n    1,\n    2\n]")
+    assert(jsonEncodePretty(jsonFromVecI64(&pair), 0) == "[\n1,\n2\n]")
+    val single: Vec<i64> = [1]
+    assert(jsonEncodePretty(jsonFromVecI64(&single), -3) == "[\n1\n]")
+    // nested arrays indent per level
+    val nestedArr: Json = jsonParse("[[1],[2,3]]")else Json.Null
+    assert(jsonEncodePretty(nestedArr) == "[\n  [\n    1\n  ],\n  [\n    2,\n    3\n  ]\n]")
+    println("PASS jsonEncodePretty")
+    // jsonMerge: defaults + overrides, b wins, order kept
+    val defaults: Json = jsonParse("{{\"host\":\"localhost\",\"port\":80,\"opts\":{{\"a\":1}}}}")else Json.Null
+    val overrides: Json = jsonParse("{{\"port\":443,\"tls\":true,\"opts\":{{\"b\":2}}}}")else Json.Null
+    val merged: Json = jsonMerge(&defaults, &overrides)
+    assert(jsonEncode(merged) == "{{\"host\":\"localhost\",\"port\":443,\"opts\":{{\"b\":2}},\"tls\":true}}")
+    // inputs untouched, result is a copy
+    assert(jsonEncode(jsonClone(&defaults)) == "{{\"host\":\"localhost\",\"port\":80,\"opts\":{{\"a\":1}}}}")
+    assert(jsonEncode(jsonClone(&overrides)) == "{{\"port\":443,\"tls\":true,\"opts\":{{\"b\":2}}}}")
+    // empty sides
+    val emptyObj: Json = jsonParse("{{}}")else Json.Null
+    assert(jsonEncode(jsonMerge(&emptyObj, &overrides)) == jsonEncode(jsonClone(&overrides)))
+    assert(jsonEncode(jsonMerge(&defaults, &emptyObj)) == jsonEncode(jsonClone(&defaults)))
+    // duplicate keys collapse to first position, b value wins
+    val dupA: Json = jsonParse("{{\"x\":1,\"y\":2,\"x\":3}}")else Json.Null
+    val dupB: Json = jsonParse("{{\"x\":9,\"z\":1,\"z\":2}}")else Json.Null
+    assert(jsonEncode(jsonMerge(&dupA, &dupB)) == "{{\"x\":9,\"y\":2,\"z\":1}}")
+    // either side non-object: override wins entirely
+    assert(jsonEncode(jsonMerge(&defaults, Json.Int(7))) == "7")
+    assert(jsonEncode(jsonMerge(Json.Str("old"), &overrides)) == jsonEncode(jsonClone(&overrides)))
+    assert(jsonEncode(jsonMerge(Json.Null, Json.Null)) == "null")
+    println("PASS jsonMerge")
+    // jsonPick/jsonOmit: public view of a record
+    val account: Json = jsonParse("{{\"name\":\"kaity\",\"age\":20,\"password\":\"secret\",\"token\":\"abc\"}}")else Json.Null
+    val publicKeys: Vec<str> = ["age", "name", "missing", "age"]
+    assert(jsonEncode(jsonPick(&account, &publicKeys)) == "{{\"age\":20,\"name\":\"kaity\"}}")
+    val secretKeys: Vec<str> = ["password", "token"]
+    assert(jsonEncode(jsonOmit(&account, &secretKeys)) == "{{\"name\":\"kaity\",\"age\":20}}")
+    // input untouched
+    assert(jsonEncode(jsonClone(&account)) == "{{\"name\":\"kaity\",\"age\":20,\"password\":\"secret\",\"token\":\"abc\"}}")
+    // empty key list: pick nothing, omit nothing
+    val noKeys: Vec<str> = []
+    assert(jsonEncode(jsonPick(&account, &noKeys)) == "{{}}")
+    assert(jsonEncode(jsonOmit(&account, &noKeys)) == jsonEncode(jsonClone(&account)))
+    // duplicate source keys: pick takes first once, omit drops every named
+    val dupUser: Json = jsonParse("{{\"x\":1,\"y\":2,\"x\":3}}")else Json.Null
+    val xOnly: Vec<str> = ["x"]
+    assert(jsonEncode(jsonPick(&dupUser, &xOnly)) == "{{\"x\":1}}")
+    assert(jsonEncode(jsonOmit(&dupUser, &xOnly)) == "{{\"y\":2}}")
+    // non-objects: pick has no fields, omit clones as-is
+    assert(jsonEncode(jsonPick(Json.Int(7), &xOnly)) == "{{}}")
+    assert(jsonEncode(jsonOmit(Json.Int(7), &xOnly)) == "7")
+    assert(jsonEncode(jsonOmit(Json.Null, &xOnly)) == "null")
+    println("PASS jsonPick/jsonOmit")
+    // jsonSetField/jsonRemoveField: update one field, no pair loop
+    val profile: Json = jsonParse("{{\"name\":\"kaity\",\"age\":20}}")else Json.Null
+    assert(jsonEncode(jsonSetField(&profile, "age", Json.Int(21))) == "{{\"name\":\"kaity\",\"age\":21}}")
+    assert(jsonEncode(jsonSetField(&profile, "role", Json.Str("maid"))) == "{{\"name\":\"kaity\",\"age\":20,\"role\":\"maid\"}}")
+    assert(jsonEncode(jsonRemoveField(&profile, "age")) == "{{\"name\":\"kaity\"}}")
+    assert(jsonEncode(jsonRemoveField(&profile, "missing")) == jsonEncode(jsonClone(&profile)))
+    // input untouched, nested value deep-copied in
+    assert(jsonEncode(jsonClone(&profile)) == "{{\"name\":\"kaity\",\"age\":20}}")
+    val tags: Json = jsonParse("[\"kat\"]")else Json.Null
+    assert(jsonEncode(jsonSetField(&profile, "tags", &tags)) == "{{\"name\":\"kaity\",\"age\":20,\"tags\":[\"kat\"]}}")
+    // duplicate source keys: set keeps first position once, remove drops all
+    assert(jsonEncode(jsonSetField(&dupUser, "x", Json.Int(9))) == "{{\"x\":9,\"y\":2}}")
+    assert(jsonEncode(jsonRemoveField(&dupUser, "x")) == "{{\"y\":2}}")
+    // non-objects: set starts a fresh object, remove clones as-is
+    assert(jsonEncode(jsonSetField(Json.Null, "a", Json.Bool(true))) == "{{\"a\":true}}")
+    assert(jsonEncode(jsonSetField(Json.Int(7), "a", Json.Null)) == "{{\"a\":null}}")
+    assert(jsonEncode(jsonRemoveField(Json.Int(7), "a")) == "7")
+    println("PASS jsonSetField/jsonRemoveField")
+    // jsonToMap/Vec: parsed doc back into plain collections
+    val mixed: Json = jsonParse("{{\"name\":\"kaity\",\"role\":\"maid\",\"age\":20,\"score\":9.9,\"neg\":-2.9,\"admin\":true,\"tags\":[\"kat\"]}}")else Json.Null
+    val names = jsonToMapStr(&mixed)
+    assert(names.len() == 2 && names["name"] == "kaity" && names["role"] == "maid")
+    val numFields = jsonToMapI64(&mixed)
+    assert(numFields.len() == 3 && numFields["age"] == 20 && numFields["score"] == 9 && numFields["neg"] == -2)
+    // round-trip: From then To gives the same collection back
+    val hits: Map<str, i64> = ["/": 3, "/about": 1]
+    val hitsBack = jsonToMapI64(jsonFromMapI64(&hits))
+    assert(hitsBack.len() == 2 && hitsBack["/"] == 3 && hitsBack["/about"] == 1)
+    val tagList: Vec<str> = ["kat", "maid"]
+    val tagsBack = jsonToVecStr(jsonFromVecStr(&tagList))
+    assert(tagsBack.len() == 2 && tagsBack[0] == "kat" && tagsBack[1] == "maid")
+    val scoreList: Vec<i64> = [10, 7]
+    val scoresBack = jsonToVecI64(jsonFromVecI64(&scoreList))
+    assert(scoresBack.len() == 2 && scoresBack[0] == 10 && scoresBack[1] == 7)
+    // wrong-typed elements skipped, order kept; no string coercion
+    val messyArr: Json = jsonParse("[\"a\",1,true,\"b\",null]")else Json.Null
+    val onlyStr = jsonToVecStr(&messyArr)
+    assert(onlyStr.len() == 2 && onlyStr[0] == "a" && onlyStr[1] == "b")
+    val onlyI64 = jsonToVecI64(&messyArr)
+    assert(onlyI64.len() == 1 && onlyI64[0] == 1)
+    // duplicate keys: last wins
+    val dupNums: Json = jsonParse("{{\"x\":1,\"x\":2}}")else Json.Null
+    val dupBack = jsonToMapI64(&dupNums)
+    assert(dupBack.len() == 1 && dupBack["x"] == 2)
+    // non-object / non-array / empty give empty collections
+    assert(jsonToMapStr(Json.Int(7)).len() == 0)
+    assert(jsonToMapI64(Json.Null).len() == 0)
+    assert(jsonToVecStr(&mixed).len() == 0)
+    assert(jsonToVecI64(jsonParse("[]")else Json.Null).len() == 0)
+    assert(jsonToMapStr(jsonParse("{{}}")else Json.Null).len() == 0)
+    // input untouched
+    assert(jsonEncode(jsonClone(&mixed)) == "{{\"name\":\"kaity\",\"role\":\"maid\",\"age\":20,\"score\":9.9,\"neg\":-2.9,\"admin\":true,\"tags\":[\"kat\"]}}")
+    // F64/Bool reverse converters: Int widens to f64, wrong types skipped
+    val floatFields = jsonToMapF64(&mixed)
+    assert(floatFields.len() == 3 && floatFields["age"] == 20.0 && floatFields["score"] == 9.9 && floatFields["neg"] == -2.9)
+    val boolFields = jsonToMapBool(&mixed)
+    assert(boolFields.len() == 1 && boolFields["admin"] == true)
+    val ratioList: Vec<f64> = [1.5, 2.0]
+    val ratiosBack = jsonToVecF64(jsonFromVecF64(&ratioList))
+    assert(ratiosBack.len() == 2 && ratiosBack[0] == 1.5 && ratiosBack[1] == 2.0)
+    val flags: Map<str, bool> = ["tls": true, "debug": false]
+    val flagsBack = jsonToMapBool(jsonFromMapBool(&flags))
+    assert(flagsBack.len() == 2 && flagsBack["tls"] == true && flagsBack["debug"] == false)
+    val messyNums: Json = jsonParse("[1,2.5,\"x\",true,null]")else Json.Null
+    val onlyF64 = jsonToVecF64(&messyNums)
+    assert(onlyF64.len() == 2 && onlyF64[0] == 1.0 && onlyF64[1] == 2.5)
+    val onlyBool = jsonToVecBool(&messyNums)
+    assert(onlyBool.len() == 1 && onlyBool[0] == true)
+    assert(jsonToMapF64(Json.Null).len() == 0)
+    assert(jsonToMapBool(Json.Int(7)).len() == 0)
+    assert(jsonToVecF64(&mixed).len() == 0)
+    assert(jsonToVecBool(jsonParse("[]")else Json.Null).len() == 0)
+    // nested To: VecVec rows keep positions, MapVec groups skip non-arrays
+    val rowDoc: Json = jsonParse("[[\"name\",\"score\"],[\"kaity\",\"10\"]]")else Json.Null
+    val rowsBack = jsonToVecVecStr(&rowDoc)
+    assert(rowsBack.len() == 2 && rowsBack[0][1] == "score" && rowsBack[1][0] == "kaity")
+    val grid: Vec<Vec<i64>> = [[1, 2], [3]]
+    val gridBack = jsonToVecVecI64(jsonFromVecVecI64(&grid))
+    assert(gridBack.len() == 2 && gridBack[0][1] == 2 && gridBack[1][0] == 3)
+    val ragged: Json = jsonParse("[[\"a\",1],\"oops\",[2.9,4]]")else Json.Null
+    val raggedStr = jsonToVecVecStr(&ragged)
+    assert(raggedStr.len() == 3 && raggedStr[0].len() == 1 && raggedStr[1].len() == 0 && raggedStr[2].len() == 0)
+    val raggedI64 = jsonToVecVecI64(&ragged)
+    assert(raggedI64.len() == 3 && raggedI64[0][0] == 1 && raggedI64[1].len() == 0 && raggedI64[2][0] == 2 && raggedI64[2][1] == 4)
+    val groupDoc: Json = jsonParse("{{\"kat\":[\"kaity\",\"ww\"],\"n\":3,\"moon\":[\"lily\"]}}")else Json.Null
+    val groupsBack = jsonToMapVecStr(&groupDoc)
+    assert(groupsBack.len() == 2 && groupsBack["kat"].len() == 2 && groupsBack["moon"][0] == "lily" && !groupsBack.has("n"))
+    val scoreGroups: Map<str, Vec<i64>> = ["kat": [10, 3], "moon": [7]]
+    val scoreGroupsBack = jsonToMapVecI64(jsonFromMapVecI64(&scoreGroups))
+    assert(scoreGroupsBack.len() == 2 && scoreGroupsBack["kat"][1] == 3 && scoreGroupsBack["moon"][0] == 7)
+    val dupGroups: Json = jsonParse("{{\"x\":[1],\"x\":[2,3]}}")else Json.Null
+    assert(jsonToMapVecI64(&dupGroups)["x"].len() == 2)
+    assert(jsonToVecVecStr(&mixed).len() == 0)
+    assert(jsonToVecVecI64(Json.Null).len() == 0)
+    assert(jsonToMapVecStr(&rowDoc).len() == 0)
+    assert(jsonToMapVecI64(jsonParse("{{}}")else Json.Null).len() == 0)
+    assert(jsonEncode(jsonClone(&rowDoc)) == "[[\"name\",\"score\"],[\"kaity\",\"10\"]]")
+    println("PASS json nested To")
+    println("PASS jsonToMap/jsonToVec")
     println("PASS Json value")
     assert(allocLive() >= vbase)
 

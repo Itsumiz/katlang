@@ -1,17 +1,24 @@
 #strict
+// The clean-syntax tour in one runnable file: every form below
+// compiles today. Run it: kat run examples/syntax.kat
+
 enum Intent {
     Guilds,
     GuildMessages,
     MessageContent
 }
+
 struct Bot {
     token: str,
     intents: Vec<Intent>
 }
+
+// mut param: configure may change the bot; the call site says &mut.
 fn configure(bot: mut Bot) {
     bot.intents.push(Guilds)
 }
-fn _find(xs: &Vec<i64>, want: i64) -> Option<i64> {
+
+fn find(xs: &Vec<i64>, want: i64) -> Option<i64> {
     for x in xs {
         if x == want {
             return Some(x)
@@ -19,22 +26,32 @@ fn _find(xs: &Vec<i64>, want: i64) -> Option<i64> {
     }
     return None
 }
-fn _run()!Error {
-    val xs: Vec<i64> = [1, 2, 3]  // annotation picks Vec over fixed [i64; 3]
-    val v = _find(&xs, 9)else fail "not found"
-    println(v)
-}
-fn main()!Error {
-    val token: Option<str> = Some("secret")
-    val tok = token else fail "DISCORD_TOKEN not set"
-    var bot = Bot(tok, [Guilds, GuildMessages, MessageContent])
-    configure(&mut bot)
-    val reason: Option<str> = None
-    val r = reason else "no reason"
-    val n: Option<i64> = None
+
+// else { ...; return } — the diverging form: no value, just leave.
+fn showCount(n: Option<i64>) {
     val m = n else {
-        println("diverging")
+        println("no count, leaving early")
         return
     }
-    println("{bot.token} {len(bot.intents)} {r} {m}")
+    println("count {m}")
+}
+
+fn main()!Error {
+    // else fail: unwrap, or stop with this message.
+    val token: Option<str> = Some("secret")
+    val tok = token else fail "DISCORD_TOKEN not set"
+    // Positional struct fields, in declaration order.
+    var bot = Bot(tok, [GuildMessages, MessageContent])
+    configure(&mut bot)
+    // else <value>: unwrap, or use the fallback.
+    val reason: Option<str> = None
+    val r = reason else "no reason"
+
+    val xs: Vec<i64> = [1, 2, 3]  // annotation picks Vec over fixed [i64; 3]
+    val v = find(&xs, 2)else fail "not found"
+    println("found {v}")
+
+    showCount(None)
+    showCount(Some(7))
+    println("{bot.token} {len(bot.intents)} {r}")
 }

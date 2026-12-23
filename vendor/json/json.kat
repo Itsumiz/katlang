@@ -9,13 +9,12 @@
 // Public names are prefixed json (flat import namespace) and marked
 // pub; parser internals are _json* and private (E_VIS cross-file).
 //
-// String parameters are by value, like Kat's own builtins
-// (contains/substring/tcpSend), because a string literal cannot be
-// passed where &str is expected. In #strict, passing a variable moves
-// it -- pass `doc + ""` when you still need your copy afterwards:
+// String parameters are borrowed (&str): a literal, a variable,
+// a field, or a fresh temporary all pass without moving, so the
+// document stays yours after every getter:
 //
-//   val name: str = jsonGetStr(doc + "", "name");
-//   val age: i64 = jsonGetI64(doc, "age");   // last use: move is fine
+//   val name: str = jsonGetStr(doc, "name");
+//   val age: i64 = jsonGetI64(doc, "age");
 //
 // Usage:
 //   katpkg add json
@@ -31,7 +30,7 @@
 // Escape a string for inclusion inside JSON quotes (the quotes
 // themselves are not added). Control characters become \n, \t, \u00XX
 // etc.; bytes >= 0x80 pass through untouched, so UTF-8 stays UTF-8.
-pub fn jsonEscape(s: str) -> str {
+pub fn jsonEscape(s: &str) -> str {
     var out: str = ""
     var run_start: i64 = 0
     var i: i64 = 0
@@ -72,11 +71,11 @@ pub fn jsonEscape(s: str) -> str {
 }
 
 // A complete JSON string literal: quotes + escaped content.
-pub fn jsonQuote(s: str) -> str {
+pub fn jsonQuote(s: &str) -> str {
     return "\"" + jsonEscape(s) + "\""
 }
 
-pub fn jsonStringifyStr(s: str) -> str {
+pub fn jsonStringifyStr(s: &str) -> str {
     return jsonQuote(s)
 }
 
@@ -116,64 +115,64 @@ pub fn jsonStringifyBool(x: bool) -> str {
 // values are inserted verbatim -- validate them first if they came
 // from somewhere untrusted.
 
-pub fn jsonPutStr(obj: str, key: str, value: str) -> str {
+pub fn jsonPutStr(obj: &str, key: &str, value: &str) -> str {
     return _jsonObjPair(obj, key, jsonQuote(value))
 }
 
-pub fn jsonPutI64(obj: str, key: str, value: i64) -> str {
+pub fn jsonPutI64(obj: &str, key: &str, value: i64) -> str {
     return _jsonObjPair(obj, key, strOf(value))
 }
 
-pub fn jsonPutF64(obj: str, key: str, value: f64) -> str {
+pub fn jsonPutF64(obj: &str, key: &str, value: f64) -> str {
     return _jsonObjPair(obj, key, jsonStringifyF64(value))
 }
 
-pub fn jsonPutBool(obj: str, key: str, value: bool) -> str {
+pub fn jsonPutBool(obj: &str, key: &str, value: bool) -> str {
     return _jsonObjPair(obj, key, jsonStringifyBool(value))
 }
 
-pub fn jsonPutNull(obj: str, key: str) -> str {
+pub fn jsonPutNull(obj: &str, key: &str) -> str {
     return _jsonObjPair(obj, key, "null")
 }
 
-pub fn jsonPutRaw(obj: str, key: str, raw_json: str) -> str {
+pub fn jsonPutRaw(obj: &str, key: &str, raw_json: &str) -> str {
     return _jsonObjPair(obj, key, raw_json)
 }
 
 // Close an object under construction. "" (nothing put) gives "{}".
-pub fn jsonObjEnd(obj: str) -> str {
+pub fn jsonObjEnd(obj: &str) -> str {
     if len(obj) == 0 {
         return "{{}"
     }
     return obj + "}"
 }
 
-pub fn jsonArrStr(arr: str, value: str) -> str {
+pub fn jsonArrStr(arr: &str, value: &str) -> str {
     return _jsonArrItem(arr, jsonQuote(value))
 }
 
-pub fn jsonArrI64(arr: str, value: i64) -> str {
+pub fn jsonArrI64(arr: &str, value: i64) -> str {
     return _jsonArrItem(arr, strOf(value))
 }
 
-pub fn jsonArrF64(arr: str, value: f64) -> str {
+pub fn jsonArrF64(arr: &str, value: f64) -> str {
     return _jsonArrItem(arr, jsonStringifyF64(value))
 }
 
-pub fn jsonArrBool(arr: str, value: bool) -> str {
+pub fn jsonArrBool(arr: &str, value: bool) -> str {
     return _jsonArrItem(arr, jsonStringifyBool(value))
 }
 
-pub fn jsonArrNull(arr: str) -> str {
+pub fn jsonArrNull(arr: &str) -> str {
     return _jsonArrItem(arr, "null")
 }
 
-pub fn jsonArrRaw(arr: str, raw_json: str) -> str {
+pub fn jsonArrRaw(arr: &str, raw_json: &str) -> str {
     return _jsonArrItem(arr, raw_json)
 }
 
 // Close an array under construction. "" (nothing added) gives "[]".
-pub fn jsonArrEnd(arr: str) -> str {
+pub fn jsonArrEnd(arr: &str) -> str {
     if len(arr) == 0 {
         return "[]"
     }
@@ -184,10 +183,10 @@ pub fn jsonArrEnd(arr: str) -> str {
 
 // True when s is exactly one well-formed JSON value (surrounding
 // whitespace allowed). Nesting deeper than 200 levels is rejected.
-pub fn jsonIsValid(s: str) -> bool {
+pub fn jsonIsValid(s: &str) -> bool {
     var pos: i64 = 0
     var out: str = ""
-    return _jsonRoot(&s, &mut pos, &mut out)
+    return _jsonRoot(s, &mut pos, &mut out)
 }
 
 // Compact canonical form: whitespace removed, strings re-escaped
@@ -197,20 +196,20 @@ pub fn jsonIsValid(s: str) -> bool {
 // Returns "" when the input is not valid JSON; use jsonErrorPos
 // to find out where it broke. "" is never a valid canonical form,
 // so it is an unambiguous error signal.
-pub fn jsonCanonicalize(s: str) -> str {
+pub fn jsonCanonicalize(s: &str) -> str {
     var pos: i64 = 0
     var out: str = ""
-    if _jsonRoot(&s, &mut pos, &mut out) {
+    if _jsonRoot(s, &mut pos, &mut out) {
         return out
     }
     return ""
 }
 
 // Byte offset of the first syntax error, or -1 when s is valid JSON.
-pub fn jsonErrorPos(s: str) -> i64 {
+pub fn jsonErrorPos(s: &str) -> i64 {
     var pos: i64 = 0
     var out: str = ""
-    if _jsonRoot(&s, &mut pos, &mut out) {
+    if _jsonRoot(s, &mut pos, &mut out) {
         return - 1
     }
     return pos
@@ -227,21 +226,21 @@ pub fn jsonErrorPos(s: str) -> i64 {
 // validated before the key is read, so a malformed tail means
 // "default", never a half-trusted value.
 
-pub fn jsonHasKey(doc: str, key: str) -> bool {
+pub fn jsonHasKey(doc: &str, key: &str) -> bool {
     var found: bool = false
     val _raw: str = _jsonGetRaw(doc, key, &mut found)
     return found
 }
 
-pub fn jsonGetStr(doc: str, key: str) -> str {
+pub fn jsonGetStr(doc: &str, key: &str) -> str {
     return jsonGetStrOr(doc, key, "")
 }
 
-pub fn jsonGetStrOr(doc: str, key: str, fallback: str) -> str {
+pub fn jsonGetStrOr(doc: &str, key: &str, fallback: &str) -> str {
     var found: bool = false
     val raw: str = _jsonGetRaw(doc, key, &mut found)
     if!found || len(raw) == 0 || byteAt(raw, 0) != 34 {
-        return fallback + ""
+        return fallback.clone()
     }
     var pos: i64 = 0
     var canon: str = ""
@@ -249,17 +248,17 @@ pub fn jsonGetStrOr(doc: str, key: str, fallback: str) -> str {
     if _jsonString(&raw, &mut pos, &mut canon, &mut decoded) {
         return decoded
     }
-    return fallback + ""
+    return fallback.clone()
 }
 
-pub fn jsonGetI64(doc: str, key: str) -> i64 {
+pub fn jsonGetI64(doc: &str, key: &str) -> i64 {
     return jsonGetI64Or(doc, key, 0)
 }
 
 // Only integer-form numbers count: 2.5 and 1e3 give the fallback,
 // not a truncated 2 / 1000. Out-of-range integers saturate to the
 // i64 limits.
-pub fn jsonGetI64Or(doc: str, key: str, fallback: i64) -> i64 {
+pub fn jsonGetI64Or(doc: &str, key: &str, fallback: i64) -> i64 {
     var found: bool = false
     val raw: str = _jsonGetRaw(doc, key, &mut found)
     if!found || !_jsonIsIntToken(&raw) {
@@ -268,12 +267,12 @@ pub fn jsonGetI64Or(doc: str, key: str, fallback: i64) -> i64 {
     return _jsonParseI64Token(&raw)
 }
 
-pub fn jsonGetF64(doc: str, key: str) -> f64 {
+pub fn jsonGetF64(doc: &str, key: &str) -> f64 {
     return jsonGetF64Or(doc, key, 0.0)
 }
 
 // Any JSON number counts, integer form included.
-pub fn jsonGetF64Or(doc: str, key: str, fallback: f64) -> f64 {
+pub fn jsonGetF64Or(doc: &str, key: &str, fallback: f64) -> f64 {
     var found: bool = false
     val raw: str = _jsonGetRaw(doc, key, &mut found)
     if!found || len(raw) == 0 {
@@ -286,11 +285,11 @@ pub fn jsonGetF64Or(doc: str, key: str, fallback: f64) -> f64 {
     return _jsonParseF64Token(&raw)
 }
 
-pub fn jsonGetBool(doc: str, key: str) -> bool {
+pub fn jsonGetBool(doc: &str, key: &str) -> bool {
     return jsonGetBoolOr(doc, key, false)
 }
 
-pub fn jsonGetBoolOr(doc: str, key: str, fallback: bool) -> bool {
+pub fn jsonGetBoolOr(doc: &str, key: &str, fallback: bool) -> bool {
     var found: bool = false
     val raw: str = _jsonGetRaw(doc, key, &mut found)
     if!found {
@@ -407,7 +406,7 @@ fn _jsonHex2(b: i64) -> str {
     return substring(digits, b / 16, 1) + substring(digits, b % 16, 1)
 }
 
-fn _jsonObjPair(obj: str, key: str, raw_value: str) -> str {
+fn _jsonObjPair(obj: &str, key: &str, raw_value: &str) -> str {
     val pair: str = jsonQuote(key) + ":" + raw_value
     if len(obj) == 0 {
         return "{{" + pair
@@ -415,7 +414,7 @@ fn _jsonObjPair(obj: str, key: str, raw_value: str) -> str {
     return obj + "," + pair
 }
 
-fn _jsonArrItem(arr: str, raw_value: str) -> str {
+fn _jsonArrItem(arr: &str, raw_value: &str) -> str {
     if len(arr) == 0 {
         return "[" + raw_value
     }
@@ -446,44 +445,44 @@ fn _jsonIsIntToken(s: &str) -> bool {
 
 // Canonical text of doc[key], or "" with found=false. Validates the
 // whole document first, then re-scans the top-level object.
-fn _jsonGetRaw(doc: str, key: str, _found: &mut bool) -> str {
+fn _jsonGetRaw(doc: &str, key: &str, _found: &mut bool) -> str {
     _found = false
     var vpos: i64 = 0
     var vout: str = ""
-    if!_jsonRoot(&doc, &mut vpos, &mut vout) {
+    if!_jsonRoot(doc, &mut vpos, &mut vout) {
         return ""
     }
     var pos: i64 = 0
-    _jsonSkipWs(&doc, &mut pos)
+    _jsonSkipWs(doc, &mut pos)
     if byteAt(doc, pos) != 123 {
         return ""  // valid JSON, but not an object
     }
     pos += 1
-    _jsonSkipWs(&doc, &mut pos)
+    _jsonSkipWs(doc, &mut pos)
     if byteAt(doc, pos) == 125 {
         return ""  // empty object
     }
     while true {
         var kcanon: str = ""
         var kdecoded: str = ""
-        if!_jsonString(&doc, &mut pos, &mut kcanon, &mut kdecoded) {
+        if!_jsonString(doc, &mut pos, &mut kcanon, &mut kdecoded) {
             return ""
         }
-        _jsonSkipWs(&doc, &mut pos)
+        _jsonSkipWs(doc, &mut pos)
         pos += 1  // ':' -- guaranteed by the validation pass
-        _jsonSkipWs(&doc, &mut pos)
+        _jsonSkipWs(doc, &mut pos)
         var vcanon: str = ""
-        if!_jsonValue(&doc, &mut pos, &mut vcanon, 1) {
+        if!_jsonValue(doc, &mut pos, &mut vcanon, 1) {
             return ""
         }
         if kdecoded == key {
             _found = true
             return vcanon
         }
-        _jsonSkipWs(&doc, &mut pos)
+        _jsonSkipWs(doc, &mut pos)
         if byteAt(doc, pos) == 44 {
             pos += 1
-            _jsonSkipWs(&doc, &mut pos)
+            _jsonSkipWs(doc, &mut pos)
         } else {
             return ""  // '}' -- key not present
         }
@@ -626,7 +625,7 @@ fn _jsonArray(s: &str, pos: &mut i64, out: &mut str, depth: i64) -> bool {
     return false
 }
 
-fn _jsonLiteral(s: &str, pos: &mut i64, out: &mut str, word: str) -> bool {
+fn _jsonLiteral(s: &str, pos: &mut i64, out: &mut str, word: &str) -> bool {
     val wlen: i64 = len(word)
     if substring(s, pos, wlen) != word {
         return false
@@ -881,14 +880,14 @@ pub enum Json {
 }
 
 // Parse a whole document. Err names the byte offset of the failure.
-pub fn jsonParse(s: str) -> Result<Json, str> {
+pub fn jsonParse(s: &str) -> Result<Json, str> {
     var pos: i64 = 0
-    _jsonSkipWs(&s, &mut pos)
+    _jsonSkipWs(s, &mut pos)
     var out: Json = Json.Null
-    if!_jsonParseValue(&s, &mut pos, &mut out, 0) {
+    if!_jsonParseValue(s, &mut pos, &mut out, 0) {
         return Err("invalid JSON at byte {pos}")
     }
-    _jsonSkipWs(&s, &mut pos)
+    _jsonSkipWs(s, &mut pos)
     if pos != len(s) {
         return Err("invalid JSON at byte {pos}")
     }
@@ -920,7 +919,7 @@ fn _jsonEncodeInto(j: &Json, out: &mut str) {
             out = out + jsonStringifyF64(n)
         }
         Json.Str(s) => {
-            out = out + jsonQuote(s + "")
+            out = out + jsonQuote(s)
         }
         Json.Arr(items) => {
             out = out + "["
@@ -942,10 +941,77 @@ fn _jsonEncodeInto(j: &Json, out: &mut str) {
                     out = out + ","
                 }
                 first = false
-                out = out + jsonQuote(pair.key + "") + ":"
+                out = out + jsonQuote(pair.key) + ":"
                 _jsonEncodeInto(&pair.value, out)
             }
             out = out + "}"
+        }
+    }
+}
+
+// Serialize a value as indented, human-readable JSON: one element
+// or pair per line, `indent` spaces per level (default 2). Empty
+// arrays/objects stay inline as [] / {{}} and scalars encode exactly
+// as in jsonEncode, so the output parses back to the same value.
+// indent <= 0 still breaks lines, just with no padding. By value,
+// like jsonEncode: jsonEncodePretty(jsonFromMapI64(&counts)).
+pub fn jsonEncodePretty(j: Json, indent: i64 = 2) -> str {
+    var out: str = ""
+    _jsonPrettyInto(&j, &mut out, 0, indent)
+    return out
+}
+
+fn _jsonPad(out: &mut str, depth: i64, indent: i64) {
+    var n: i64 = depth * indent
+    while n > 0 {
+        out = out + " "
+        n = n - 1
+    }
+}
+
+fn _jsonPrettyInto(j: &Json, out: &mut str, depth: i64, indent: i64) {
+    match j {
+        Json.Arr(items) => {
+            if items.len() == 0 {
+                out = out + "[]"
+            } else {
+                out = out + "[\n"
+                var first: bool = true
+                for it in items {
+                    if!first {
+                        out = out + ",\n"
+                    }
+                    first = false
+                    _jsonPad(out, depth + 1, indent)
+                    _jsonPrettyInto(&it, out, depth + 1, indent)
+                }
+                out = out + "\n"
+                _jsonPad(out, depth, indent)
+                out = out + "]"
+            }
+        }
+        Json.Obj(pairs) => {
+            if pairs.len() == 0 {
+                out = out + "{{}}"
+            } else {
+                out = out + "{{\n"
+                var first: bool = true
+                for pair in pairs {
+                    if!first {
+                        out = out + ",\n"
+                    }
+                    first = false
+                    _jsonPad(out, depth + 1, indent)
+                    out = out + jsonQuote(pair.key) + ": "
+                    _jsonPrettyInto(&pair.value, out, depth + 1, indent)
+                }
+                out = out + "\n"
+                _jsonPad(out, depth, indent)
+                out = out + "}"
+            }
+        }
+        _ => {
+            _jsonEncodeInto(j, out)
         }
     }
 }
@@ -967,7 +1033,7 @@ pub fn jsonClone(j: &Json) -> Json {
             out = Json.Num(n)
         }
         Json.Str(s) => {
-            out = Json.Str(s + "")
+            out = Json.Str(s.clone())
         }
         Json.Arr(items) => {
             var arr = []
@@ -979,7 +1045,7 @@ pub fn jsonClone(j: &Json) -> Json {
         Json.Obj(pairs) => {
             var obj = []
             for pair in pairs {
-                obj.push(JsonPair { key: pair.key + "", value: jsonClone(&pair.value) })
+                obj.push(JsonPair { key: pair.key.clone(), value: jsonClone(&pair.value) })
             }
             out = Json.Obj(obj)
         }
@@ -987,10 +1053,178 @@ pub fn jsonClone(j: &Json) -> Json {
     return out
 }
 
+// Shallow object merge for config layering: keys from `a` keep
+// their order, a key also in `b` takes `b`'s value in place, and
+// `b`-only keys append in `b`'s order. Duplicate keys collapse to
+// their first position. Nested objects are replaced whole, not
+// merged recursively. If either side is not an object the result
+// is a clone of `b` (the override wins entirely). Inputs are
+// borrowed and untouched; the result is a fresh deep copy.
+pub fn jsonMerge(a: &Json, b: &Json) -> Json {
+    var out: Json = jsonClone(b)
+    match a {
+        Json.Obj(apairs) => {
+            match b {
+                Json.Obj(bpairs) => {
+                    var obj = []
+                    for pair in apairs {
+                        var seen: bool = false
+                        for done in obj {
+                            if done.key == pair.key {
+                                seen = true
+                            }
+                        }
+                        if!seen {
+                            var value: Json = jsonClone(&pair.value)
+                            for over in bpairs {
+                                if over.key == pair.key {
+                                    value = jsonClone(&over.value)
+                                    break
+                                }
+                            }
+                            obj.push(JsonPair { key: pair.key.clone(), value: value })
+                        }
+                    }
+                    for pair in bpairs {
+                        var seen: bool = false
+                        for done in obj {
+                            if done.key == pair.key {
+                                seen = true
+                            }
+                        }
+                        if!seen {
+                            obj.push(JsonPair { key: pair.key.clone(), value: jsonClone(&pair.value) })
+                        }
+                    }
+                    out = Json.Obj(obj)
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+// Keep only the named fields, in the order requested -- the
+// public view of a record: jsonPick(&user, &["name", "age"])
+// drops password/token without a hand-rolled pair loop. Missing
+// keys are skipped, a key named twice (or duplicated in the
+// source) appears once with its first value. A non-object has no
+// fields to keep, so the result is {}. Input borrowed and
+// untouched; the result is a fresh deep copy.
+pub fn jsonPick(j: &Json, keys: &Vec<str>) -> Json {
+    var obj: Vec<JsonPair> = []
+    match j {
+        Json.Obj(pairs) => {
+            for key in keys {
+                var seen: bool = false
+                for done in obj {
+                    if done.key == key {
+                        seen = true
+                    }
+                }
+                if!seen {
+                    for pair in pairs {
+                        if pair.key == key {
+                            obj.push(JsonPair { key: pair.key.clone(), value: jsonClone(&pair.value) })
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return Json.Obj(obj)
+}
+
+// Drop the named fields, keeping the rest in source order --
+// jsonOmit(&user, &["password"]) before sending a record out.
+// Every occurrence of a named key goes; other pairs (duplicates
+// included) are preserved as-is. A non-object has nothing to
+// drop, so the result is a clone of it. Input borrowed and
+// untouched; the result is a fresh deep copy.
+pub fn jsonOmit(j: &Json, keys: &Vec<str>) -> Json {
+    var out: Json = jsonClone(j)
+    match j {
+        Json.Obj(pairs) => {
+            var obj: Vec<JsonPair> = []
+            for pair in pairs {
+                var drop: bool = false
+                for key in keys {
+                    if pair.key == key {
+                        drop = true
+                    }
+                }
+                if!drop {
+                    obj.push(JsonPair { key: pair.key.clone(), value: jsonClone(&pair.value) })
+                }
+            }
+            out = Json.Obj(obj)
+        }
+        _ => {}
+    }
+    return out
+}
+
+// Set one field, returning a fresh object --
+// jsonSetField(&doc, "age", Json.Int(21)) instead of a pair loop
+// or a merge with a one-field object. An existing key keeps its
+// position (later duplicates of it are dropped); a new key is
+// appended. A non-object has no fields to keep, so the result is
+// just {key: value}. Both inputs borrowed and untouched; the
+// result is a fresh deep copy.
+pub fn jsonSetField(j: &Json, key: &str, value: &Json) -> Json {
+    var obj: Vec<JsonPair> = []
+    var placed: bool = false
+    match j {
+        Json.Obj(pairs) => {
+            for pair in pairs {
+                if pair.key == key {
+                    if!placed {
+                        obj.push(JsonPair { key: pair.key.clone(), value: jsonClone(value) })
+                        placed = true
+                    }
+                } else {
+                    obj.push(JsonPair { key: pair.key.clone(), value: jsonClone(&pair.value) })
+                }
+            }
+        }
+        _ => {}
+    }
+    if!placed {
+        obj.push(JsonPair { key: key.clone(), value: jsonClone(value) })
+    }
+    return Json.Obj(obj)
+}
+
+// Remove one field, returning a fresh value --
+// jsonRemoveField(&doc, "password") without building a key list.
+// Every occurrence of the key goes; other pairs (duplicates
+// included) keep their order. A non-object has nothing to drop,
+// so the result is a clone of it. Input borrowed and untouched.
+pub fn jsonRemoveField(j: &Json, key: &str) -> Json {
+    var out: Json = jsonClone(j)
+    match j {
+        Json.Obj(pairs) => {
+            var obj: Vec<JsonPair> = []
+            for pair in pairs {
+                if pair.key != key {
+                    obj.push(JsonPair { key: pair.key.clone(), value: jsonClone(&pair.value) })
+                }
+            }
+            out = Json.Obj(obj)
+        }
+        _ => {}
+    }
+    return out
+}
+
 // Object field as an owned copy; Json.Null when absent or not an
 // object, so walking a missing path yields Null instead of an
 // error (bind each step: &temporary is not a borrowable place).
-pub fn jsonField(j: &Json, key: str) -> Json {
+pub fn jsonField(j: &Json, key: &str) -> Json {
     var out: Json = Json.Null
     match j {
         Json.Obj(pairs) => {
@@ -1058,14 +1292,105 @@ pub fn jsonLen(j: &Json) -> i64 {
     return out
 }
 
+// Object keys in document order (duplicates kept, matching
+// jsonField's first-match rule); empty Vec for non-objects. Pairs
+// with jsonField to walk a document whose shape you don't know:
+//   for key in jsonKeys(&doc) { println(jsonField(&doc, key)) }
+pub fn jsonKeys(j: &Json) -> Vec<str> {
+    var out: Vec<str> = []
+    match j {
+        Json.Obj(pairs) => {
+            for pair in pairs {
+                out.push(pair.key.clone())
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+// True when j is an object holding key — the Json-value twin of
+// jsonHasKey (which reads a raw document string). Distinguishes
+// "absent" from "present but null", which jsonField alone cannot.
+pub fn jsonHasField(j: &Json, key: &str) -> bool {
+    var out: bool = false
+    match j {
+        Json.Obj(pairs) => {
+            for pair in pairs {
+                if pair.key == key {
+                    out = true
+                    break
+                }
+            }
+        }
+        _ => {
+            out = false
+        }
+    }
+    return out
+}
+
+// Walk a dotted path in one call instead of chaining temporaries:
+//   jsonAsStr(jsonPath(&doc, "user.tags.0"), "?")
+// A segment reads an object key, or a decimal array index when the
+// current value is an array (an object key that looks numeric still
+// reads as a key). Any missing key, out-of-range index, wrong type,
+// or empty segment (leading/trailing/double dot) gives Json.Null —
+// same dead-end rule as jsonField/jsonAt. "" is the root itself.
+pub fn jsonPath(j: &Json, path: &str) -> Json {
+    var cur: Json = jsonClone(j)
+    if len(path) == 0 {
+        return cur
+    }
+    var start: i64 = 0
+    while true {
+        var end: i64 = start
+        while end < len(path) && byteAt(path, end) != 46 {
+            end += 1
+        }
+        val seg: str = substring(path, start, end - start)
+        if len(seg) == 0 {
+            return Json.Null
+        }
+        if jsonHasField(&cur, seg) {
+            cur = jsonField(&cur, seg)
+        } else {
+            var idx: i64 = 0
+            var digits: bool = true
+            var i: i64 = 0
+            while i < len(seg) {
+                val b: i64 = byteAt(seg, i)
+                if b < 48 || b > 57 {
+                    digits = false
+                    break
+                }
+                idx = idx * 10 + (b - 48)
+                if idx > 1000000000 {
+                    return Json.Null
+                }
+                i += 1
+            }
+            if!digits {
+                return Json.Null
+            }
+            cur = jsonAt(&cur, idx)
+        }
+        if end == len(path) {
+            break
+        }
+        start = end + 1
+    }
+    return cur
+}
+
 // The as* extractors take the value by value: they pair with the
 // owned copies jsonField/jsonAt return, so
 // jsonAsStr(jsonField(&doc, "name"), "?") needs no temporary borrow.
-pub fn jsonAsStr(j: Json, fallback: str) -> str {
-    var out: str = fallback + ""
+pub fn jsonAsStr(j: Json, fallback: &str) -> str {
+    var out: str = fallback.clone()
     match j {
         Json.Str(s) => {
-            out = s + ""
+            out = s.clone()
         }
         _ => {
             out = out
@@ -1128,7 +1453,7 @@ pub fn jsonAsBool(j: Json, fallback: bool) -> bool {
 pub fn jsonFromMapI64(m: &Map<str, i64>) -> Json {
     var obj = []
     for k, v in m {
-        obj.push(JsonPair { key: k + "", value: Json.Int(v) })
+        obj.push(JsonPair { key: k.clone(), value: Json.Int(v) })
     }
     return Json.Obj(obj)
 }
@@ -1136,7 +1461,7 @@ pub fn jsonFromMapI64(m: &Map<str, i64>) -> Json {
 pub fn jsonFromMapStr(m: &Map<str, str>) -> Json {
     var obj = []
     for k, v in m {
-        obj.push(JsonPair { key: k + "", value: Json.Str(v + "") })
+        obj.push(JsonPair { key: k.clone(), value: Json.Str(v.clone()) })
     }
     return Json.Obj(obj)
 }
@@ -1144,7 +1469,7 @@ pub fn jsonFromMapStr(m: &Map<str, str>) -> Json {
 pub fn jsonFromMapF64(m: &Map<str, f64>) -> Json {
     var obj = []
     for k, v in m {
-        obj.push(JsonPair { key: k + "", value: Json.Num(v) })
+        obj.push(JsonPair { key: k.clone(), value: Json.Num(v) })
     }
     return Json.Obj(obj)
 }
@@ -1160,7 +1485,7 @@ pub fn jsonFromVecI64(v: &Vec<i64>) -> Json {
 pub fn jsonFromVecStr(v: &Vec<str>) -> Json {
     var arr = []
     for x in v {
-        arr.push(Json.Str(x + ""))
+        arr.push(Json.Str(x.clone()))
     }
     return Json.Arr(arr)
 }
@@ -1176,7 +1501,7 @@ pub fn jsonFromVecF64(v: &Vec<f64>) -> Json {
 pub fn jsonFromMapBool(m: &Map<str, bool>) -> Json {
     var obj = []
     for k, v in m {
-        obj.push(JsonPair { key: k + "", value: Json.Bool(v) })
+        obj.push(JsonPair { key: k.clone(), value: Json.Bool(v) })
     }
     return Json.Obj(obj)
 }
@@ -1216,7 +1541,7 @@ pub fn jsonFromVecVecI64(rows: &Vec<Vec<i64>>) -> Json {
 pub fn jsonFromMapVecStr(m: &Map<str, Vec<str>>) -> Json {
     var obj = []
     for k, v in m {
-        obj.push(JsonPair { key: k + "", value: jsonFromVecStr(&v) })
+        obj.push(JsonPair { key: k.clone(), value: jsonFromVecStr(&v) })
     }
     return Json.Obj(obj)
 }
@@ -1224,9 +1549,255 @@ pub fn jsonFromMapVecStr(m: &Map<str, Vec<str>>) -> Json {
 pub fn jsonFromMapVecI64(m: &Map<str, Vec<i64>>) -> Json {
     var obj = []
     for k, v in m {
-        obj.push(JsonPair { key: k + "", value: jsonFromVecI64(&v) })
+        obj.push(JsonPair { key: k.clone(), value: jsonFromVecI64(&v) })
     }
     return Json.Obj(obj)
+}
+
+// ---- Json -> collections (the inverse of jsonFrom*) ----
+//
+// Reading a parsed document back into plain Kat collections, so a
+// config/API object becomes a Map you can index and an array
+// becomes a Vec you can loop, with no pair/item match loop:
+//   val scores = jsonToMapI64(&doc)
+//   val tagsJson = jsonField(&doc, "tags")
+//   val tags = jsonToVecStr(&tagsJson)
+// Only entries of the asked type are kept — a wrong-typed field or
+// element is skipped, never coerced from a string. I64 keeps Int
+// exact and truncates finite Num toward zero, same rule as
+// jsonAsI64. Duplicate object keys: last wins (Map insert).
+// A non-object gives an empty Map, a non-array an empty Vec, and
+// the input is untouched.
+pub fn jsonToMapStr(j: &Json) -> Map<str, str> {
+    var out: Map<str, str> = [:]
+    match j {
+        Json.Obj(pairs) => {
+            for pair in pairs {
+                match pair.value {
+                    Json.Str(s) => {
+                        out[pair.key.clone()] = s.clone()
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+pub fn jsonToMapI64(j: &Json) -> Map<str, i64> {
+    var out: Map<str, i64> = [:]
+    match j {
+        Json.Obj(pairs) => {
+            for pair in pairs {
+                match pair.value {
+                    Json.Int(n) => {
+                        out[pair.key.clone()] = n
+                    }
+                    Json.Num(n) => {
+                        if n == n && n < 9.223372036854776e18 && n > -9.223372036854776e18 {
+                            out[pair.key.clone()] = toI64(n)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+pub fn jsonToVecStr(j: &Json) -> Vec<str> {
+    var out: Vec<str> = []
+    match j {
+        Json.Arr(items) => {
+            for it in items {
+                match it {
+                    Json.Str(s) => {
+                        out.push(s.clone())
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+pub fn jsonToVecI64(j: &Json) -> Vec<i64> {
+    var out: Vec<i64> = []
+    match j {
+        Json.Arr(items) => {
+            for it in items {
+                match it {
+                    Json.Int(n) => {
+                        out.push(n)
+                    }
+                    Json.Num(n) => {
+                        if n == n && n < 9.223372036854776e18 && n > -9.223372036854776e18 {
+                            out.push(toI64(n))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+pub fn jsonToMapF64(j: &Json) -> Map<str, f64> {
+    var out: Map<str, f64> = [:]
+    match j {
+        Json.Obj(pairs) => {
+            for pair in pairs {
+                match pair.value {
+                    Json.Int(n) => {
+                        out[pair.key.clone()] = toF64(n)
+                    }
+                    Json.Num(n) => {
+                        out[pair.key.clone()] = n
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+pub fn jsonToMapBool(j: &Json) -> Map<str, bool> {
+    var out: Map<str, bool> = [:]
+    match j {
+        Json.Obj(pairs) => {
+            for pair in pairs {
+                match pair.value {
+                    Json.Bool(b) => {
+                        out[pair.key.clone()] = b
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+pub fn jsonToVecF64(j: &Json) -> Vec<f64> {
+    var out: Vec<f64> = []
+    match j {
+        Json.Arr(items) => {
+            for it in items {
+                match it {
+                    Json.Int(n) => {
+                        out.push(toF64(n))
+                    }
+                    Json.Num(n) => {
+                        out.push(n)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+pub fn jsonToVecBool(j: &Json) -> Vec<bool> {
+    var out: Vec<bool> = []
+    match j {
+        Json.Arr(items) => {
+            for it in items {
+                match it {
+                    Json.Bool(b) => {
+                        out.push(b)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+// Nested inverses of jsonFromVecVec*/jsonFromMapVec*: a parsed
+// array-of-arrays (CSV rows) or object-of-arrays (grouped lists)
+// back into plain collections in one call:
+//   val rows = jsonToVecVecStr(&doc)
+//   val groups = jsonToMapVecI64(&doc)
+// VecVec keeps row positions: a non-array element becomes an empty
+// row instead of shifting every later row. MapVec skips a non-array
+// field, same wrong-typed rule as jsonToMap*. Inner elements follow
+// jsonToVecStr/I64 exactly (wrong-typed skipped, Num truncated).
+// Duplicate keys: last wins. Non-array/non-object: empty.
+pub fn jsonToVecVecStr(j: &Json) -> Vec<Vec<str>> {
+    var out: Vec<Vec<str>> = []
+    match j {
+        Json.Arr(items) => {
+            for it in items {
+                out.push(jsonToVecStr(&it))
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+pub fn jsonToVecVecI64(j: &Json) -> Vec<Vec<i64>> {
+    var out: Vec<Vec<i64>> = []
+    match j {
+        Json.Arr(items) => {
+            for it in items {
+                out.push(jsonToVecI64(&it))
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+pub fn jsonToMapVecStr(j: &Json) -> Map<str, Vec<str>> {
+    var out: Map<str, Vec<str>> = [:]
+    match j {
+        Json.Obj(pairs) => {
+            for pair in pairs {
+                match pair.value {
+                    Json.Arr(_items) => {
+                        out[pair.key.clone()] = jsonToVecStr(&pair.value)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+pub fn jsonToMapVecI64(j: &Json) -> Map<str, Vec<i64>> {
+    var out: Map<str, Vec<i64>> = [:]
+    match j {
+        Json.Obj(pairs) => {
+            for pair in pairs {
+                match pair.value {
+                    Json.Arr(_items) => {
+                        out[pair.key.clone()] = jsonToVecI64(&pair.value)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return out
 }
 
 // ---- value parser internals ----

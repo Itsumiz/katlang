@@ -19,7 +19,7 @@
 //
 //   val rows: Vec<Vec<str>> = csvParse("name,score\nkaity,10\n")
 //   println(rows[1][0])                    // kaity
-//   println(csvColumnByName(&rows, "score")[0])  // 10
+//   println(csvRecords(&rows)[0]["score"])  // 10
 //   println(csvWrite(&rows))               // round-trips
 //
 // Reading is lenient: spaces are kept as-is (no trimming), a
@@ -32,14 +32,14 @@
 // Parse a whole CSV document into rows of fields.
 // "" gives [], a trailing newline adds no extra row, and an
 // interior blank line is a row with one empty field.
-pub fn csvParse(s: str) -> Vec<Vec<str>> {
+pub fn csvParse(s: &str) -> Vec<Vec<str>> {
     var errPos: i64 = -1
     return _csvParse(s, &mut errPos)
 }
 
 // Like csvParse, but an unterminated quoted field is an Err
 // naming the byte offset of its opening quote.
-pub fn csvTryParse(s: str) -> Result<Vec<Vec<str>>, str> {
+pub fn csvTryParse(s: &str) -> Result<Vec<Vec<str>>, str> {
     var errPos: i64 = -1
     val rows: Vec<Vec<str>> = _csvParse(s, &mut errPos)
     if errPos >= 0 {
@@ -48,7 +48,7 @@ pub fn csvTryParse(s: str) -> Result<Vec<Vec<str>>, str> {
     return Ok(rows)
 }
 
-fn _csvParse(s: str, _errPos: &mut i64) -> Vec<Vec<str>> {
+fn _csvParse(s: &str, _errPos: &mut i64) -> Vec<Vec<str>> {
     var rows: Vec<Vec<str>> = []
     var row: Vec<str> = []
     var parts: Vec<str> = []
@@ -64,7 +64,7 @@ fn _csvParse(s: str, _errPos: &mut i64) -> Vec<Vec<str>> {
         if inQuotes {
             if c == 34 {
                 if i > runStart {
-                    parts.push(substring(s + "", runStart, i - runStart))
+                    parts.push(substring(s, runStart, i - runStart))
                 }
                 if i + 1 < n && byteAt(s, i + 1) == 34 {
                     parts.push("\"")
@@ -86,7 +86,7 @@ fn _csvParse(s: str, _errPos: &mut i64) -> Vec<Vec<str>> {
             runStart = i
         } else if c == 44 {
             if i > runStart {
-                parts.push(substring(s + "", runStart, i - runStart))
+                parts.push(substring(s, runStart, i - runStart))
             }
             row.push(parts.join(""))
             parts.truncate(0)
@@ -96,7 +96,7 @@ fn _csvParse(s: str, _errPos: &mut i64) -> Vec<Vec<str>> {
             runStart = i
         } else if c == 10 || c == 13 {
             if i > runStart {
-                parts.push(substring(s + "", runStart, i - runStart))
+                parts.push(substring(s, runStart, i - runStart))
             }
             row.push(parts.join(""))
             parts.truncate(0)
@@ -120,7 +120,7 @@ fn _csvParse(s: str, _errPos: &mut i64) -> Vec<Vec<str>> {
     }
     if rowStarted {
         if n > runStart {
-            parts.push(substring(s + "", runStart, n - runStart))
+            parts.push(substring(s, runStart, n - runStart))
         }
         row.push(parts.join(""))
         rows.push(row.slice(0, row.len()))
@@ -131,7 +131,7 @@ fn _csvParse(s: str, _errPos: &mut i64) -> Vec<Vec<str>> {
 // ---- writing ----
 
 // One field, quoted (with "" escapes) only when it needs it.
-pub fn csvEscape(field: str) -> str {
+pub fn csvEscape(field: &str) -> str {
     val n: i64 = len(field)
     var needs: bool = false
     if n > 0 {
@@ -150,7 +150,7 @@ pub fn csvEscape(field: str) -> str {
         i += 1
     }
     if!needs {
-        return field + ""
+        return field.clone()
     }
     var parts: Vec<str> = ["\""]
     var runStart: i64 = 0
@@ -158,7 +158,7 @@ pub fn csvEscape(field: str) -> str {
     while i < n {
         if byteAt(field, i) == 34 {
             if i > runStart {
-                parts.push(substring(field + "", runStart, i - runStart))
+                parts.push(substring(field, runStart, i - runStart))
             }
             parts.push("\"\"")
             i += 1
@@ -168,7 +168,7 @@ pub fn csvEscape(field: str) -> str {
         }
     }
     if n > runStart {
-        parts.push(substring(field + "", runStart, n - runStart))
+        parts.push(substring(field, runStart, n - runStart))
     }
     parts.push("\"")
     return parts.join("")
@@ -179,7 +179,7 @@ pub fn csvRow(row: &Vec<str>) -> str {
     var out = []
     var i: i64 = 0
     while i < row.len() {
-        out.push(csvEscape(row[i] + ""))
+        out.push(csvEscape(row[i]))
         i += 1
     }
     return out.join(",")
@@ -204,14 +204,14 @@ pub fn csvWrite(rows: &Vec<Vec<str>>) -> str {
 
 // rows[r][c], or fallback when either index is out of range
 // (ragged rows are normal in real CSV).
-pub fn csvGet(rows: &Vec<Vec<str>>, r: i64, c: i64, fallback: str) -> str {
+pub fn csvGet(rows: &Vec<Vec<str>>, r: i64, c: i64, fallback: &str) -> str {
     if r < 0 || r >= rows.len() {
-        return fallback + ""
+        return fallback.clone()
     }
     if c < 0 || c >= rows[r].len() {
-        return fallback + ""
+        return fallback.clone()
     }
-    return rows[r][c] + ""
+    return rows[r][c].clone()
 }
 
 // Every row's field c as one Vec; short rows contribute "".
@@ -230,7 +230,7 @@ pub fn csvColumn(rows: &Vec<Vec<str>>, c: i64) -> Vec<str> {
 }
 
 // Index of name in a header row, or -1. Exact match, no trim.
-pub fn csvHeaderIndex(header: &Vec<str>, name: str) -> i64 {
+pub fn csvHeaderIndex(header: &Vec<str>, name: &str) -> i64 {
     var i: i64 = 0
     while i < header.len() {
         if header[i] == name {
@@ -238,19 +238,19 @@ pub fn csvHeaderIndex(header: &Vec<str>, name: str) -> i64 {
         }
         i += 1
     }
-    return - 1
+    return -1
 }
 
 // The column under header name, header row itself excluded:
 // csvColumnByName(rows, "score") on a name,score document gives
 // every score. Unknown name (or no rows) gives [].
-pub fn csvColumnByName(rows: &Vec<Vec<str>>, name: str) -> Vec<str> {
+pub fn csvColumnByName(rows: &Vec<Vec<str>>, name: &str) -> Vec<str> {
     var out = []
     if rows.len() == 0 {
         return out
     }
     val header: Vec<str> = rows[0].slice(0, rows[0].len())
-    val c: i64 = csvHeaderIndex(&header, name + "")
+    val c: i64 = csvHeaderIndex(&header, name)
     if c < 0 {
         return out
     }
@@ -260,4 +260,380 @@ pub fn csvColumnByName(rows: &Vec<Vec<str>>, name: str) -> Vec<str> {
         i += 1
     }
     return out
+}
+
+// ---- header-keyed records ----
+
+// Rows as one Map per data row, keyed by the header row, so
+// code reads rec["score"] instead of remembering
+// that score is column 1. Header row itself is not a record;
+// no rows or header-only gives []. Ragged rows: a missing
+// field reads "", fields past the header are dropped, and a
+// repeated header name keeps the later column's value.
+pub fn csvRecords(rows: &Vec<Vec<str>>) -> Vec<Map<str, str>> {
+    var out: Vec<Map<str, str>> = []
+    if rows.len() < 2 {
+        return out
+    }
+    var i: i64 = 1
+    while i < rows.len() {
+        var rec: Map<str, str> = [:]
+        var c: i64 = 0
+        while c < rows[0].len() {
+            rec[rows[0][c].clone()] = csvGet(rows, i, c, "")
+            c += 1
+        }
+        out.push(rec)
+        i += 1
+    }
+    return out
+}
+
+// The way back: header row plus one row per record, fields in
+// header order (a Map has no order to write from, so the
+// header says it). A record missing a header name writes "",
+// names not in the header are dropped. Round-trips with
+// csvRecords + csvWrite.
+pub fn csvRowsFromRecords(header: &Vec<str>, records: &Vec<Map<str, str>>) -> Vec<Vec<str>> {
+    var out: Vec<Vec<str>> = []
+    out.push(header.slice(0, header.len()))
+    var i: i64 = 0
+    while i < records.len() {
+        var row: Vec<str> = []
+        var c: i64 = 0
+        while c < header.len() {
+            row.push(records[i].getOr(header[c], &"").clone())
+            c += 1
+        }
+        out.push(row)
+        i += 1
+    }
+    return out
+}
+
+// Project a document down to the named columns, in the order
+// named: csvSelect(&rows, &["score", "name"]) flips a
+// name,score sheet to score,name without index juggling.
+// Header row is rewritten to the requested names, data rows
+// follow. An unknown name is a column of "" (same rule as a
+// missing record field in csvRowsFromRecords), a name may
+// repeat, ragged rows read "" past their end, and no rows
+// gives [] (there is no header to select from). Selecting
+// no names gives one empty row per input row.
+pub fn csvSelect(rows: &Vec<Vec<str>>, names: &Vec<str>) -> Vec<Vec<str>> {
+    var out: Vec<Vec<str>> = []
+    if rows.len() == 0 {
+        return out
+    }
+    val header: Vec<str> = rows[0].slice(0, rows[0].len())
+    var cols: Vec<i64> = []
+    var c: i64 = 0
+    while c < names.len() {
+        cols.push(csvHeaderIndex(&header, names[c]))
+        c += 1
+    }
+    out.push(names.slice(0, names.len()))
+    var i: i64 = 1
+    while i < rows.len() {
+        var row: Vec<str> = []
+        c = 0
+        while c < cols.len() {
+            row.push(csvGet(rows, i, cols[c], ""))
+            c += 1
+        }
+        out.push(row)
+        i += 1
+    }
+    return out
+}
+
+// Sort a sheet by a named column: csvSortBy(&rows, "name")
+// keeps the header first and stable-sorts the data rows, so
+// equal keys keep their original order. Comparison is plain
+// lexicographic string order ("10" sorts before "7" — pad or
+// sort numerically before writing if that matters). Ragged
+// rows read "" for the key, an unknown name therefore leaves
+// the order unchanged, no rows gives [], and the input is
+// untouched. Pass true as the third argument for descending.
+pub fn csvSortBy(rows: &Vec<Vec<str>>, name: &str, descending: bool = false) -> Vec<Vec<str>> {
+    var out: Vec<Vec<str>> = []
+    if rows.len() == 0 {
+        return out
+    }
+    var i: i64 = 0
+    while i < rows.len() {
+        out.push(rows[i].slice(0, rows[i].len()))
+        i += 1
+    }
+    val col: i64 = csvHeaderIndex(&out[0], name)
+    i = 2
+    while i < out.len() {
+        var j: i64 = i
+        while j > 1 {
+            val prev: str = csvGet(&out, j - 1, col, "")
+            val cur: str = csvGet(&out, j, col, "")
+            val before: bool = if descending {
+                cur > prev
+            } else {
+                cur < prev
+            }
+            if!before {
+                break
+            }
+            out.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+    return out
+}
+
+// Keep only the rows where a named column equals a value:
+// csvFilterBy(&rows, "score", "7") pins the header and keeps
+// matching data rows in their original order, exact match
+// only (no trimming, "07" is not "7"). A ragged row missing
+// that field reads "", so it matches value "". An unknown
+// name matches nothing (header only), no rows gives [], and
+// the input is untouched.
+pub fn csvFilterBy(rows: &Vec<Vec<str>>, name: &str, value: &str) -> Vec<Vec<str>> {
+    var out: Vec<Vec<str>> = []
+    if rows.len() == 0 {
+        return out
+    }
+    out.push(rows[0].slice(0, rows[0].len()))
+    val col: i64 = csvHeaderIndex(&out[0], name)
+    if col < 0 {
+        return out
+    }
+    var i: i64 = 1
+    while i < rows.len() {
+        if csvGet(rows, i, col, "") == value {
+            out.push(rows[i].slice(0, rows[i].len()))
+        }
+        i += 1
+    }
+    return out
+}
+
+// Count data rows per value in a named column:
+// csvCountBy(&rows, "team") is {"kat": 2, "moon": 1} for a
+// sheet where two rows say kat and one says moon — the header
+// itself is never counted. A ragged row missing that field
+// counts under "". An unknown name, no rows, or a header-only
+// sheet gives an empty map, and the input is untouched.
+// Missing keys read back with getOr(k, 0).
+pub fn csvCountBy(rows: &Vec<Vec<str>>, name: &str) -> Map<str, i64> {
+    var out: Map<str, i64> = [:]
+    if rows.len() == 0 {
+        return out
+    }
+    val col: i64 = csvHeaderIndex(&rows[0], name)
+    if col < 0 {
+        return out
+    }
+    out.reserve(rows.len() - 1)
+    var i: i64 = 1
+    while i < rows.len() {
+        out[csvGet(rows, i, col, "")] += 1
+        i += 1
+    }
+    return out
+}
+
+// Group data rows by value in a named column:
+// csvGroupBy(&rows, "team") is {"kat": [[kaity row], [ww row]],
+// "moon": [[lily row]]} — the rows themselves, in original
+// order inside each group, header excluded (pair it with
+// csvCountBy when only the sizes matter). A ragged row missing
+// that field groups under "". An unknown name, no rows, or a
+// header-only sheet gives an empty map, and the input is
+// untouched.
+pub fn csvGroupBy(rows: &Vec<Vec<str>>, name: &str) -> Map<str, Vec<Vec<str>>> {
+    var out: Map<str, Vec<Vec<str>>> = [:]
+    if rows.len() == 0 {
+        return out
+    }
+    val col: i64 = csvHeaderIndex(&rows[0], name)
+    if col < 0 {
+        return out
+    }
+    var i: i64 = 1
+    while i < rows.len() {
+        val key: str = csvGet(rows, i, col, "")
+        if!out.has(key.clone()) {
+            out[key.clone()] = []
+        }
+        out[key].push(rows[i].slice(0, rows[i].len()))
+        i += 1
+    }
+    return out
+}
+
+// Sum an i64 column per value in a group column:
+// csvSumBy(&rows, "team", "score") is {"kat": 13, "moon": 7}
+// when kat rows score 10 and 3 and the moon row scores 7 —
+// the standings total without a hand-rolled group loop. The
+// header is never summed. Values go through parseI64, so a
+// ragged or non-numeric value contributes 0 but its group
+// still appears; a ragged row missing the group field sums
+// under "". Either name unknown, no rows, or a header-only
+// sheet gives an empty map, and the input is untouched.
+// Missing keys read back with getOr(k, 0).
+pub fn csvSumBy(rows: &Vec<Vec<str>>, groupName: &str, valueName: &str) -> Map<str, i64> {
+    var out: Map<str, i64> = [:]
+    if rows.len() == 0 {
+        return out
+    }
+    val groupCol: i64 = csvHeaderIndex(&rows[0], groupName)
+    val valueCol: i64 = csvHeaderIndex(&rows[0], valueName)
+    if groupCol < 0 || valueCol < 0 {
+        return out
+    }
+    var i: i64 = 1
+    while i < rows.len() {
+        out[csvGet(rows, i, groupCol, "")] += parseI64(csvGet(rows, i, valueCol, ""))
+        i += 1
+    }
+    return out
+}
+
+// Is this field a plain decimal number csvAvgBy can average?
+// Optional sign, digits with at most one ".", optional e/E
+// exponent: "10", "-2.5", ".5", "1e3" yes; "", "oops", "1,000",
+// " 10" (no trimming, like the rest of csv) no.
+fn _csvIsNumber(s: &str) -> bool {
+    val n: i64 = len(s)
+    var i: i64 = 0
+    if i < n && (byteAt(s, i) == 43 || byteAt(s, i) == 45) {
+        i += 1
+    }
+    var digits: i64 = 0
+    var dots: i64 = 0
+    while i < n {
+        val c: i64 = byteAt(s, i)
+        if c >= 48 && c <= 57 {
+            digits += 1
+        } else if c == 46 && dots == 0 {
+            dots += 1
+        } else {
+            break
+        }
+        i += 1
+    }
+    if digits == 0 {
+        return false
+    }
+    if i < n && (byteAt(s, i) == 101 || byteAt(s, i) == 69) {
+        i += 1
+        if i < n && (byteAt(s, i) == 43 || byteAt(s, i) == 45) {
+            i += 1
+        }
+        var expDigits: i64 = 0
+        while i < n && byteAt(s, i) >= 48 && byteAt(s, i) <= 57 {
+            expDigits += 1
+            i += 1
+        }
+        if expDigits == 0 {
+            return false
+        }
+    }
+    return i == n
+}
+
+// Average a numeric column per value in a group column:
+// csvAvgBy(&rows, "team", "score") is {"kat": 6.5, "moon": 7.0}
+// when kat rows score 10 and 3 and the moon row scores 7 —
+// the per-team mean without hand-rolling sum and count maps.
+// The header is never averaged. A ragged or non-numeric value
+// is skipped entirely (it does not drag the mean toward 0 the
+// way csvSumBy counts it), but its group still appears, at
+// 0.0 when the group has no numeric values at all; a ragged
+// row missing the group field averages under "". Either name
+// unknown, no rows, or a header-only sheet gives an empty
+// map, and the input is untouched. Missing keys read back
+// with getOr(k, 0.0).
+pub fn csvAvgBy(rows: &Vec<Vec<str>>, groupName: &str, valueName: &str) -> Map<str, f64> {
+    var sums: Map<str, f64> = [:]
+    if rows.len() == 0 {
+        return sums
+    }
+    val groupCol: i64 = csvHeaderIndex(&rows[0], groupName)
+    val valueCol: i64 = csvHeaderIndex(&rows[0], valueName)
+    if groupCol < 0 || valueCol < 0 {
+        return sums
+    }
+    var counts: Map<str, i64> = [:]
+    var i: i64 = 1
+    while i < rows.len() {
+        val key: str = csvGet(rows, i, groupCol, "")
+        if!sums.has(key.clone()) {
+            sums[key.clone()] = 0.0
+            counts[key.clone()] = 0
+        }
+        val raw: str = csvGet(rows, i, valueCol, "")
+        if _csvIsNumber(&raw) {
+            sums[key.clone()] += parseF64(raw)
+            counts[key] += 1
+        }
+        i += 1
+    }
+    var out: Map<str, f64> = [:]
+    for key in sums.keys() {
+        val count: i64 = counts.getOr(key.clone(), 0)
+        if count > 0 {
+            out[key.clone()] = sums.getOr(key.clone(), 0.0) / toF64(count)
+        } else {
+            out[key.clone()] = 0.0
+        }
+    }
+    return out
+}
+
+// Smallest / largest numeric value per group:
+// csvMinBy(&rows, "team", "score") is {"kat": 3.0, "moon": 7.0}
+// and csvMaxBy is {"kat": 10.0, "moon": 7.0} when kat rows
+// score 10 and 3 and the moon row scores 7. The header is
+// never read. A ragged or non-numeric value is skipped (the
+// csvAvgBy rule); a group with no numeric values at all is
+// left out of the map, because it has no smallest or largest
+// value to report — check with has(k), not a sentinel. A
+// ragged row missing the group field lands under "". Either
+// name unknown, no rows, or a header-only sheet gives an
+// empty map, and the input is untouched.
+fn _csvExtremeBy(rows: &Vec<Vec<str>>, groupName: &str, valueName: &str, wantMax: bool) -> Map<str, f64> {
+    var out: Map<str, f64> = [:]
+    if rows.len() == 0 {
+        return out
+    }
+    val groupCol: i64 = csvHeaderIndex(&rows[0], groupName)
+    val valueCol: i64 = csvHeaderIndex(&rows[0], valueName)
+    if groupCol < 0 || valueCol < 0 {
+        return out
+    }
+    var i: i64 = 1
+    while i < rows.len() {
+        val raw: str = csvGet(rows, i, valueCol, "")
+        if _csvIsNumber(&raw) {
+            val key: str = csvGet(rows, i, groupCol, "")
+            val value: f64 = parseF64(raw)
+            if out.has(key.clone()) {
+                val current: f64 = out.getOr(key.clone(), 0.0)
+                if (wantMax && value > current) || (!wantMax && value < current) {
+                    out[key] = value
+                }
+            } else {
+                out[key] = value
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+pub fn csvMinBy(rows: &Vec<Vec<str>>, groupName: &str, valueName: &str) -> Map<str, f64> {
+    return _csvExtremeBy(rows, groupName, valueName, false)
+}
+
+pub fn csvMaxBy(rows: &Vec<Vec<str>>, groupName: &str, valueName: &str) -> Map<str, f64> {
+    return _csvExtremeBy(rows, groupName, valueName, true)
 }

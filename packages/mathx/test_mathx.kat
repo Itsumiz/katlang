@@ -32,6 +32,27 @@ fn main() {
     assert(!mxBetweenI64(11, 0, 10))
     assert(mxBetweenF64(0.5, 0.0, 1.0))
     assert(!mxBetweenF64(1.5, 0.0, 1.0))
+    // smoothstep easing: clamped ends, midpoint, known values
+    assert(mxSmoothstep(0.0, 1.0, -1.0) == 0.0)
+    assert(mxSmoothstep(0.0, 1.0, 0.0) == 0.0)
+    assert(mxSmoothstep(0.0, 1.0, 0.5) == 0.5)
+    assert(mxSmoothstep(0.0, 1.0, 1.0) == 1.0)
+    assert(mxSmoothstep(0.0, 1.0, 2.0) == 1.0)
+    assert(mxSmoothstep(0.0, 1.0, 0.25) == 0.15625)
+    assert(mxSmoothstep(10.0, 20.0, 15.0) == 0.5)
+    assert(mxSmoothstep(1.0, 0.0, 0.25) == 0.84375)  // reversed edges
+    assert(mxSmoothstep(5.0, 5.0, 4.0) == 0.0)  // equal edges: step
+    assert(mxSmoothstep(5.0, 5.0, 5.0) == 1.0)
+    assert(mxSmootherstep(0.0, 1.0, 0.0) == 0.0)
+    assert(mxSmootherstep(0.0, 1.0, 0.5) == 0.5)
+    assert(mxSmootherstep(0.0, 1.0, 1.0) == 1.0)
+    assert(mxSmootherstep(0.0, 1.0, 0.25) == 0.103515625)
+    assert(mxSmootherstep(0.0, 1.0, -3.0) == 0.0)
+    assert(mxSmootherstep(2.0, 2.0, 1.0) == 0.0)
+    assert(mxSmootherstep(2.0, 2.0, 2.0) == 1.0)
+    // smoother is flatter near the start than smooth
+    assert(mxSmootherstep(0.0, 1.0, 0.25) < mxSmoothstep(0.0, 1.0, 0.25))
+    println("PASS smoothstep")
     println("PASS clamp/lerp")
     // sign / parity
     assert(mxSignI64(42) == 1)
@@ -145,6 +166,63 @@ fn main() {
     }
     assert(mxRandomRange(5, 5) == 5)
     println("PASS random")
+
+    // statistics
+    val scores: Vec<f64> = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]
+    assert(mxSumF64(scores) == 40.0)
+    assert(mxMeanF64(scores) == Some(5.0))
+    assert(mxMedianF64(scores) == Some(4.5))
+    assert(mxVarianceF64(scores) == Some(4.0))
+    assert(mxStdDevF64(scores) == Some(2.0))
+    val odd: Vec<f64> = [9.0, 1.0, 5.0]
+    assert(mxMedianF64(odd) == Some(5.0))
+    assert(odd[0] == 9.0)  // median must not mutate its input
+    val one: Vec<f64> = [3.5]
+    assert(mxMeanF64(one) == Some(3.5))
+    assert(mxMedianF64(one) == Some(3.5))
+    assert(mxVarianceF64(one) == Some(0.0))
+    val empty: Vec<f64> = []
+    assert(mxSumF64(empty) == 0.0)
+    assert(mxMeanF64(empty).isNone())
+    assert(mxMedianF64(empty).isNone())
+    assert(mxVarianceF64(empty).isNone())
+    assert(mxStdDevF64(empty).isNone())
+    println("PASS statistics")
+
+    // percentile + range: 1..10, linear interpolation
+    val ten: Vec<f64> = [10.0, 1.0, 9.0, 2.0, 8.0, 3.0, 7.0, 4.0, 6.0, 5.0]
+    assert(mxPercentileF64(ten, 0.0) == Some(1.0))
+    assert(mxPercentileF64(ten, 50.0) == Some(5.5))
+    assert(mxApproxEq(mxPercentileF64(ten, 95.0).unwrapOr(0.0), 9.55))
+    assert(mxPercentileF64(ten, 100.0) == Some(10.0))
+    assert(mxPercentileF64(ten, -20.0) == Some(1.0))   // p clamped
+    assert(mxPercentileF64(ten, 250.0) == Some(10.0))  // p clamped
+    assert(mxPercentileF64(ten, 50.0) == mxMedianF64(ten))
+    assert(ten[0] == 10.0)  // input untouched
+    assert(mxPercentileF64(one, 95.0) == Some(3.5))
+    assert(mxPercentileF64(empty, 95.0).isNone())
+    assert(mxRangeF64(ten) == Some(9.0))
+    assert(mxRangeF64(one) == Some(0.0))
+    assert(mxRangeF64(empty).isNone())
+    println("PASS percentile/range")
+
+    // weighted mean + IQR
+    val grades: Vec<f64> = [90.0, 80.0]
+    val credits: Vec<f64> = [3.0, 1.0]
+    assert(mxWeightedMeanF64(grades, credits) == Some(87.5))
+    val equal: Vec<f64> = [1.0, 1.0]
+    assert(mxWeightedMeanF64(grades, equal) == mxMeanF64(grades))
+    val zeroW: Vec<f64> = [1.0, -1.0]
+    assert(mxWeightedMeanF64(grades, zeroW).isNone())  // weights sum to 0
+    val short: Vec<f64> = [1.0]
+    assert(mxWeightedMeanF64(grades, short).isNone())  // length mismatch
+    assert(mxWeightedMeanF64(empty, empty).isNone())
+    assert(grades[0] == 90.0 && credits[0] == 3.0)  // inputs untouched
+    assert(mxIqrF64(ten) == Some(4.5))  // p75 7.75 - p25 3.25
+    assert(mxIqrF64(one) == Some(0.0))
+    assert(mxIqrF64(empty).isNone())
+    assert(ten[0] == 10.0)
+    println("PASS weighted mean/IQR")
 
     println("ALL PASS mathx")
 }

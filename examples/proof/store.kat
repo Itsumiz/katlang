@@ -42,22 +42,22 @@ impl Registry {
     }
 
     fn has(self, name: &str) -> bool {
-        return self.index.has(name + "")
+        return self.index.has(name)
     }
 
     fn findIndex(self, name: &str) -> Option<i64> {
-        if self.index.has(name + "") {
-            return Some(self.index.get(name + ""))
+        if self.index.has(name) {
+            return Some(self.index.get(name))
         }
         return None
     }
 
     fn addPlayer(&mut self, player: Player) -> Result<i64, RegistryError> {
-        if self.index.has(player.name + "") {
-            return Err(RegistryError.Duplicate(player.name + ""))
+        if self.index.has(player.name) {
+            return Err(RegistryError.Duplicate(player.name.clone()))
         }
         val at = self.players.len()
-        self.index.set(player.name + "", at)
+        self.index.set(player.name.clone(), at)
         self.players.push(player)
         return Ok(at)
     }
@@ -133,15 +133,15 @@ pub fn settledTier(current: Tier, rating: i64) -> Tier {
 impl Registry {
     fn applyResult(&mut self, winnerName: &str, loserName: &str, rounds: i64) -> Result<MatchRecord, RegistryError> {
         if winnerName == loserName {
-            return Err(RegistryError.SamePlayer(winnerName + ""))
+            return Err(RegistryError.SamePlayer(winnerName.clone()))
         }
         val winnerAt = self.findIndex(winnerName)
         if winnerAt.isNone() {
-            return Err(RegistryError.Unknown(winnerName + ""))
+            return Err(RegistryError.Unknown(winnerName.clone()))
         }
         val loserAt = self.findIndex(loserName)
         if loserAt.isNone() {
-            return Err(RegistryError.Unknown(loserName + ""))
+            return Err(RegistryError.Unknown(loserName.clone()))
         }
         val wi = winnerAt.unwrapOr(0)
         val li = loserAt.unwrapOr(0)
@@ -172,7 +172,7 @@ impl Registry {
         val loserTier = settledTier(self.players[li].tier, self.players[li].rating)
         self.players[li].tier = loserTier
 
-        val record = MatchRecord { winner: winnerName + "", loser: loserName + "", winnerTier: winnerBefore.tier, loserTier: loserBefore.tier, rounds: rounds, upset: upset }
+        val record = MatchRecord { winner: winnerName.clone(), loser: loserName.clone(), winnerTier: winnerBefore.tier, loserTier: loserBefore.tier, rounds: rounds, upset: upset }
         self.matches.push(record.cloneRecord())
         self.totalRounds += rounds
         if upset {
@@ -195,6 +195,6 @@ impl Registry {
 
 impl MatchRecord {
     fn cloneRecord(self) -> MatchRecord {
-        return MatchRecord { winner: self.winner + "", loser: self.loser + "", winnerTier: self.winnerTier, loserTier: self.loserTier, rounds: self.rounds, upset: self.upset }
+        return MatchRecord { winner: self.winner.clone(), loser: self.loser.clone(), winnerTier: self.winnerTier, loserTier: self.loserTier, rounds: self.rounds, upset: self.upset }
     }
 }

@@ -44,7 +44,7 @@ pub fn divider(width: i64) -> str {
 
 pub fn playerRow(rank: i64, player: &Player) -> str {
     val rankText = padStart(strOf(rank), 3, " ")
-    val nameText = padEnd(player.name + "", 16, " ")
+    val nameText = padEnd(player.name, 16, " ")
     val tierText = padEnd(player.tier.label(), 4, " ")
     val ratingText = padStart(strOf(player.rating), 5, " ")
     val recordText = padEnd("W{player.wins}/L{player.losses}", 9, " ")
@@ -94,7 +94,7 @@ pub fn bucketsText(registry: &Registry) -> str {
     var out = "winrate buckets:\n"
     val buckets = winRateBuckets(registry)
     for bucket in buckets {
-        val label = padEnd(bucket.label + "", 8, " ")
+        val label = padEnd(bucket.label, 8, " ")
         out = out + "  {label} {bucket.count}\n"
     }
     return out
@@ -112,7 +112,7 @@ pub fn recentText(registry: &Registry, n: i64) -> str {
 pub fn namesText(players: &Vec<Player>) -> str {
     var names = []
     for player in players {
-        names.push(player.name + "")
+        names.push(player.name.clone())
     }
     return join(names, ",")
 }

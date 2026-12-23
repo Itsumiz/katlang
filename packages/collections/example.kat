@@ -11,6 +11,7 @@ fn main() {
     for top in cxTopStr(&counts, 3) {
         println("  {top.name}: {top.count}")
     }
+    println("busiest page: {cxModeStr(&hits).unwrapOr(\"none\")}")
     val pages: Vec<str> = cxUniqueStr(&hits)
     val pageList: str = pages.join(", ")
     println("pages: {pageList}")
@@ -18,4 +19,29 @@ fn main() {
         val line: str = batch.join(" + ")
         println("batch: {line}")
     }
+    val yesterday: Vec<str> = ["/about", "/old"]
+    val both: Vec<str> = cxIntersectStr(&pages, &yesterday)
+    val newPages: Vec<str> = cxDifferenceStr(&pages, &yesterday)
+    val bothList: str = both.join(", ")
+    val newList: str = newPages.join(", ")
+    println("seen both days: {bothList}")
+    println("new today: {newList}")
+    val feed: Vec<str> = cxInterleaveStr(&pages, &yesterday)
+    val feedList: str = feed.join(" > ")
+    println("merged feed: {feedList}")
+    val duty: Vec<str> = ["ana", "bo", "cy"]
+    val tomorrow: Vec<str> = cxRotateStr(&duty, 1)
+    val dutyList: str = tomorrow.join(" > ")
+    println("duty tomorrow: {dutyList}")
+    val daily: Vec<i64> = [10, 20, 30]
+    val running: Vec<i64> = cxPrefixSumsI64(&daily)
+    println("running total: {running}")
+    val temps: Vec<i64> = [10, 12, 14, 13]
+    for win in cxWindowsI64(&temps, 3) {
+        println("avg of {win}: {win.sum() / 3}")
+    }
+    val board: Vec<CxPair> = cxZipStrI64(&duty, &daily)
+    val split: CxUnzipped = cxUnzipStrI64(&board)
+    val splitNames: str = split.names.join(", ")
+    println("unzipped names: {splitNames} scores: {split.values}")
 }

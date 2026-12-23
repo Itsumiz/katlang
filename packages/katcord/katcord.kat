@@ -129,7 +129,7 @@ struct Message {
 
 impl Message {
     fn reply(self, text: str) -> bool {
-        val ctx = Ctx { token: self.token + "", channelId: self.channelId + "", author: self.author + "", content: self.content + "", args: "", pingMs: 0 }
+        val ctx = Ctx { token: self.token.clone(), channelId: self.channelId.clone(), author: self.author.clone(), content: self.content.clone(), args: "", pingMs: 0 }
         return ctx.reply(text)
     }
 }
@@ -171,7 +171,7 @@ impl Bot {
         }
         val rest = substring(ctx.content, len(self.prefix), len(ctx.content) - len(self.prefix))
         val sp = indexOf(rest, " ")
-        var name = rest + ""
+        var name = rest.clone()
         var args = ""
         if sp >= 0 {
             name = substring(rest, 0, sp)
@@ -180,7 +180,7 @@ impl Bot {
         var i = 0
         while i < self.names.len() {
             if self.names.get(i) == name {
-                val c = Ctx { token: ctx.token + "", channelId: ctx.channelId + "", author: ctx.author + "", content: ctx.content + "", args: args + "", pingMs: ctx.pingMs }
+                val c = Ctx { token: ctx.token.clone(), channelId: ctx.channelId.clone(), author: ctx.author.clone(), content: ctx.content.clone(), args: args.clone(), pingMs: ctx.pingMs }
                 val h = self.handlers.get(i)
                 h(c)
                 return true
@@ -190,7 +190,7 @@ impl Bot {
         return false
     }
     fn send(self, channelId: str, text: str) -> bool {
-        val ctx = Ctx { token: self.token + "", channelId: channelId, author: "", content: "", args: "", pingMs: 0 }
+        val ctx = Ctx { token: self.token.clone(), channelId: channelId, author: "", content: "", args: "", pingMs: 0 }
         return ctx.reply(text)
     }
     fn run(self) {
@@ -200,7 +200,7 @@ impl Bot {
         while true {
             var ci = 0
             while ci < self.channels.len() {
-                val ch = self.channels.get(ci) + ""
+                val ch = self.channels.get(ci).clone()
                 var path = "/api/v10/channels/{ch}/messages?limit=5"
                 if len(self.lastId) > 0 {
                     path += "&after={self.lastId}"
@@ -216,7 +216,7 @@ impl Bot {
                         val end = indexOf(substring(resp, start, len(resp) - start), "\"")
                         if end > 0 {
                             val content = substring(resp, start, end)
-                            val ctx = Ctx { token: self.token + "", channelId: ch, author: "", content: content, args: "", pingMs: ping }
+                            val ctx = Ctx { token: self.token.clone(), channelId: ch, author: "", content: content, args: "", pingMs: ping }
                             self.dispatch(ctx)
                         }
                     }

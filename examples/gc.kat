@@ -2,7 +2,7 @@
 // #nonstrict = garbage-collected. Strings can alias freely; the
 // generational GC frees the ones nobody can reach anymore.
 // (In #strict this file would use ownership instead, and the
-// gc_* builtins are a compile error there.)
+// gcCollect/gcLive builtins are a compile error there.)
 struct Box {
     s: str,
 }

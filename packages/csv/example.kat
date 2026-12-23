@@ -7,12 +7,20 @@ import "csv.kat"
 fn main() {
     val sheet: str = "name,score,note\nkaity,10,\"hello, kat\"\nlily,7,gg\n\"ww,5ts\",3,\"say \"\"hi\"\"\"\n"
     val rows: Vec<Vec<str>> = csvParse(sheet)
-    val names: Vec<str> = csvColumnByName(&rows, "name")
-    val scores: Vec<str> = csvColumnByName(&rows, "score")
-    var i: i64 = 0
-    while i < names.len() {
-        println("{names[i]}: {scores[i]}")
-        i += 1
+    for rec in csvRecords(&rows) {
+        println("{rec[\"name\"]}: {rec[\"score\"]}")
     }
-    print(csvWrite(&rows))
+    val scoreFirst: Vec<str> = ["score", "name"]
+    print(csvWrite(csvSelect(&rows, &scoreFirst)))
+    print(csvWrite(csvSortBy(&rows, "name")))
+    print(csvWrite(csvFilterBy(&rows, "name", "kaity")))
+    val teams: Vec<Vec<str>> = csvParse("name,team\nkaity,kat\nlily,moon\nww,kat\n")
+    println("team kat: {csvCountBy(&teams, \"team\").getOr(\"kat\", 0)}")
+    val scores: Vec<Vec<str>> = csvParse("name,team,score\nkaity,kat,10\nlily,moon,7\nww,kat,3\n")
+    println("team kat score: {csvSumBy(&scores, \"team\", \"score\").getOr(\"kat\", 0)}")
+    println("team kat avg: {csvAvgBy(&scores, \"team\", \"score\").getOr(\"kat\", 0.0)}")
+    println("team kat best: {csvMaxBy(&scores, \"team\", \"score\").getOr(\"kat\", 0.0)}")
+    for row in csvGroupBy(&teams, "team")["kat"] {
+        println("kat member: {row[0]}")
+    }
 }

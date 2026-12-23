@@ -35,10 +35,7 @@ fn main() {
         v = slow.recv() => println(v), _ = timeout(50) => println("timed out"),
     }
 
-    var xs: Vec<i64> = []
-    xs.push(1)
-    xs.push(2)
-    xs.push(3)
+    val xs: Vec<i64> = [1, 2, 3]
     val squares = chan<i64>(8)
     parallel for x in xs {
         squares.send(x * x)

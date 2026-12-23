@@ -1,6 +1,9 @@
 // collections -- Vec/Map jobs Kat's builtins do not cover yet:
 // order-preserving unique, frequency counts, top-N of a counter,
-// chunk/flatten, zip pairs, range/repeat, sorted copies.
+// chunk/flatten, sliding windows, set ops, zip pairs,
+// interleave, prefix sums/deltas,
+// range/repeat,
+// sorted copies.
 //
 // Vec already has map/filter/find/count/any/all/sort/sum/min/max
 // and friends as builtins, so none of that is re-wrapped here.
@@ -30,12 +33,45 @@
 //   }
 
 // ---- unique, first occurrence wins, order kept ----
+//
+// Seen-set is a Map, not out.contains(): contains is a linear
+// scan, so unique/set-ops were O(n^2) -- 12k elements took
+// ~1.6s for five rounds of the four i64 ops. Map lookup keeps
+// them O(n) with the same first-seen order.
 
-pub fn cxUniqueI64(xs: &Vec<i64>) -> Vec<i64> {
-    var out = []
+fn _cxSeenI64(xs: &Vec<i64>) -> Map<i64, bool> {
+    var seen: Map<i64, bool> = [:]
+    seen.reserve(xs.len())
     var i: i64 = 0
     while i < xs.len() {
-        if!out.contains(xs[i]) {
+        seen.set(xs[i], true)
+        i += 1
+    }
+    return seen
+}
+
+fn _cxSeenStr(xs: &Vec<str>) -> Map<str, bool> {
+    var seen: Map<str, bool> = [:]
+    seen.reserve(xs.len())
+    var i: i64 = 0
+    while i < xs.len() {
+        if!seen.has(xs[i]) {
+            seen.set(xs[i].clone(), true)
+        }
+        i += 1
+    }
+    return seen
+}
+
+pub fn cxUniqueI64(xs: &Vec<i64>) -> Vec<i64> {
+    var out: Vec<i64> = []
+    out.reserve(xs.len())
+    var seen: Map<i64, bool> = [:]
+    seen.reserve(xs.len())
+    var i: i64 = 0
+    while i < xs.len() {
+        if!seen.has(xs[i]) {
+            seen.set(xs[i], true)
             out.push(xs[i])
         }
         i += 1
@@ -44,11 +80,15 @@ pub fn cxUniqueI64(xs: &Vec<i64>) -> Vec<i64> {
 }
 
 pub fn cxUniqueStr(xs: &Vec<str>) -> Vec<str> {
-    var out = []
+    var out: Vec<str> = []
+    out.reserve(xs.len())
+    var seen: Map<str, bool> = [:]
+    seen.reserve(xs.len())
     var i: i64 = 0
     while i < xs.len() {
-        if!out.contains(xs[i] + "") {
-            out.push(xs[i] + "")
+        if!seen.has(xs[i]) {
+            seen.set(xs[i].clone(), true)
+            out.push(xs[i].clone())
         }
         i += 1
     }
@@ -60,17 +100,19 @@ pub fn cxUniqueStr(xs: &Vec<str>) -> Vec<str> {
 // How many times each value appears: cxCountsStr(["a","b","a"])
 // is {"a": 2, "b": 1}. Missing keys read back with getOr(k, 0).
 pub fn cxCountsStr(xs: &Vec<str>) -> Map<str, i64> {
-    var out = [:]
+    var out: Map<str, i64> = [:]
+    out.reserve(xs.len())
     var i: i64 = 0
     while i < xs.len() {
-        out[xs[i] + ""] += 1
+        out[xs[i].clone()] += 1
         i += 1
     }
     return out
 }
 
 pub fn cxCountsI64(xs: &Vec<i64>) -> Map<i64, i64> {
-    var out = [:]
+    var out: Map<i64, i64> = [:]
+    out.reserve(xs.len())
     var i: i64 = 0
     while i < xs.len() {
         out[xs[i]] += 1
@@ -83,7 +125,7 @@ pub fn cxCountsI64(xs: &Vec<i64>) -> Map<i64, i64> {
 // servers' hit counts become one). Keys only in extra appear.
 pub fn cxMergeCounts(into: &mut Map<str, i64>, extra: &Map<str, i64>) {
     for k, v in extra {
-        into[k + ""] += v
+        into[k.clone()] += v
     }
 }
 
@@ -96,9 +138,13 @@ pub struct CxCount {
 // the output is stable run to run. n <= 0 gives [], n past the
 // end gives everything.
 pub fn cxTopStr(counts: &Map<str, i64>, n: i64) -> Vec<CxCount> {
-    var rows = []
+    if n <= 0 {
+        return []
+    }
+    var rows: Vec<CxCount> = []
+    rows.reserve(counts.len())
     for k, v in counts {
-        rows.push(CxCount { name: k + "", count: v })
+        rows.push(CxCount { name: k.clone(), count: v })
     }
     // Insertion sort: count desc, then name asc. Counters are
     // small; a plain loop beats cleverness here.
@@ -110,9 +156,6 @@ pub fn cxTopStr(counts: &Map<str, i64>, n: i64) -> Vec<CxCount> {
             j -= 1
         }
         i += 1
-    }
-    if n <= 0 {
-        return []
     }
     rows.truncate(n)
     return rows
@@ -174,7 +217,7 @@ pub fn cxFlattenStr(xss: &Vec<Vec<str>>) -> Vec<str> {
     while i < xss.len() {
         var j: i64 = 0
         while j < xss[i].len() {
-            out.push(xss[i][j] + "")
+            out.push(xss[i][j].clone())
             j += 1
         }
         i += 1
@@ -199,7 +242,7 @@ pub fn cxZipStrI64(names: &Vec<str>, values: &Vec<i64>) -> Vec<CxPair> {
     var out = []
     var i: i64 = 0
     while i < n {
-        out.push(CxPair { name: names[i] + "", value: values[i] })
+        out.push(CxPair { name: names[i].clone(), value: values[i] })
         i += 1
     }
     return out
@@ -211,8 +254,8 @@ pub fn cxIndexStr(xs: &Vec<str>) -> Map<str, i64> {
     var out = [:]
     var i: i64 = 0
     while i < xs.len() {
-        if!out.has(xs[i] + "") {
-            out.set(xs[i] + "", i)
+        if!out.has(xs[i]) {
+            out.set(xs[i].clone(), i)
         }
         i += 1
     }
@@ -223,7 +266,11 @@ pub fn cxIndexStr(xs: &Vec<str>) -> Map<str, i64> {
 
 // [lo, lo+1, ..., hi-1]; empty when hi <= lo.
 pub fn cxRange(lo: i64, hi: i64) -> Vec<i64> {
-    var out = []
+    var out: Vec<i64> = []
+    val span: i64 = hi - lo
+    if span > 0 {
+        out.reserve(span)
+    }
     var i: i64 = lo
     while i < hi {
         out.push(i)
@@ -234,7 +281,10 @@ pub fn cxRange(lo: i64, hi: i64) -> Vec<i64> {
 
 // n copies of value; n <= 0 gives [].
 pub fn cxRepeatI64(value: i64, n: i64) -> Vec<i64> {
-    var out = []
+    var out: Vec<i64> = []
+    if n > 0 {
+        out.reserve(n)
+    }
     var i: i64 = 0
     while i < n {
         out.push(value)
@@ -243,11 +293,14 @@ pub fn cxRepeatI64(value: i64, n: i64) -> Vec<i64> {
     return out
 }
 
-pub fn cxRepeatStr(value: str, n: i64) -> Vec<str> {
-    var out = []
+pub fn cxRepeatStr(value: &str, n: i64) -> Vec<str> {
+    var out: Vec<str> = []
+    if n > 0 {
+        out.reserve(n)
+    }
     var i: i64 = 0
     while i < n {
-        out.push(value + "")
+        out.push(value.clone())
         i += 1
     }
     return out
@@ -277,4 +330,332 @@ pub fn cxSortedDescI64(xs: &Vec<i64>) -> Vec<i64> {
         i -= 1
     }
     return out
+}
+
+// Z-A, as a fresh Vec: cxSortedDescStr(["b", "a"]) is ["b", "a"].
+pub fn cxSortedDescStr(xs: &Vec<str>) -> Vec<str> {
+    val sorted: Vec<str> = cxSortedStr(xs)
+    var out = []
+    var i: i64 = sorted.len() - 1
+    while i >= 0 {
+        out.push(sorted[i].clone())
+        i -= 1
+    }
+    return out
+}
+
+// ---- sliding windows (overlapping, step 1) ----
+
+// Every full run of `size` neighbours, one step at a time:
+// cxWindowsI64([1,2,3,4], 3) is [[1,2,3],[2,3,4]] — the shape
+// pairwise diffs and moving averages want, without index loops.
+// size > len gives [] (no short tail window; that is cxChunk's
+// job). Asserts size >= 1.
+pub fn cxWindowsI64(xs: &Vec<i64>, size: i64) -> Vec<Vec<i64>> {
+    assert(size >= 1, "cxWindowsI64: size must be >= 1, got {size}")
+    var out = []
+    var i: i64 = 0
+    while i + size <= xs.len() {
+        out.push(xs.slice(i, i + size))
+        i += 1
+    }
+    return out
+}
+
+pub fn cxWindowsStr(xs: &Vec<str>, size: i64) -> Vec<Vec<str>> {
+    assert(size >= 1, "cxWindowsStr: size must be >= 1, got {size}")
+    var out = []
+    var i: i64 = 0
+    while i + size <= xs.len() {
+        out.push(xs.slice(i, i + size))
+        i += 1
+    }
+    return out
+}
+
+// ---- set ops (order-preserving, deduped) ----
+
+// Everything in either side, first-seen order kept:
+// cxUnionStr(["a","b"], ["b","c"]) is ["a","b","c"].
+pub fn cxUnionI64(a: &Vec<i64>, b: &Vec<i64>) -> Vec<i64> {
+    var out: Vec<i64> = cxUniqueI64(a)
+    var seen: Map<i64, bool> = _cxSeenI64(&out)
+    var i: i64 = 0
+    while i < b.len() {
+        if!seen.has(b[i]) {
+            seen.set(b[i], true)
+            out.push(b[i])
+        }
+        i += 1
+    }
+    return out
+}
+
+pub fn cxUnionStr(a: &Vec<str>, b: &Vec<str>) -> Vec<str> {
+    var out: Vec<str> = cxUniqueStr(a)
+    var seen: Map<str, bool> = _cxSeenStr(&out)
+    var i: i64 = 0
+    while i < b.len() {
+        if!seen.has(b[i]) {
+            seen.set(b[i].clone(), true)
+            out.push(b[i].clone())
+        }
+        i += 1
+    }
+    return out
+}
+
+// What both sides share, in a's first-seen order:
+// cxIntersectStr(["a","b","c"], ["c","a"]) is ["a","c"].
+pub fn cxIntersectI64(a: &Vec<i64>, b: &Vec<i64>) -> Vec<i64> {
+    val inB: Map<i64, bool> = _cxSeenI64(b)
+    var seen: Map<i64, bool> = [:]
+    var out: Vec<i64> = []
+    var i: i64 = 0
+    while i < a.len() {
+        if inB.has(a[i]) && !seen.has(a[i]) {
+            seen.set(a[i], true)
+            out.push(a[i])
+        }
+        i += 1
+    }
+    return out
+}
+
+pub fn cxIntersectStr(a: &Vec<str>, b: &Vec<str>) -> Vec<str> {
+    val inB: Map<str, bool> = _cxSeenStr(b)
+    var seen: Map<str, bool> = [:]
+    var out: Vec<str> = []
+    var i: i64 = 0
+    while i < a.len() {
+        if inB.has(a[i]) && !seen.has(a[i]) {
+            seen.set(a[i].clone(), true)
+            out.push(a[i].clone())
+        }
+        i += 1
+    }
+    return out
+}
+
+// What a has that b does not, in a's first-seen order:
+// cxDifferenceStr(["a","b","c"], ["b"]) is ["a","c"].
+pub fn cxDifferenceI64(a: &Vec<i64>, b: &Vec<i64>) -> Vec<i64> {
+    val inB: Map<i64, bool> = _cxSeenI64(b)
+    var seen: Map<i64, bool> = [:]
+    var out: Vec<i64> = []
+    var i: i64 = 0
+    while i < a.len() {
+        if!inB.has(a[i]) && !seen.has(a[i]) {
+            seen.set(a[i], true)
+            out.push(a[i])
+        }
+        i += 1
+    }
+    return out
+}
+
+pub fn cxDifferenceStr(a: &Vec<str>, b: &Vec<str>) -> Vec<str> {
+    val inB: Map<str, bool> = _cxSeenStr(b)
+    var seen: Map<str, bool> = [:]
+    var out: Vec<str> = []
+    var i: i64 = 0
+    while i < a.len() {
+        if!inB.has(a[i]) && !seen.has(a[i]) {
+            seen.set(a[i].clone(), true)
+            out.push(a[i].clone())
+        }
+        i += 1
+    }
+    return out
+}
+
+// ---- interleave ----
+
+// Alternate a, b, a, b...; the longer side's tail follows in
+// order. Duplicates are kept (this is a merge, not a set op):
+// cxInterleaveStr(["a","c"], ["b","d","e"]) is ["a","b","c","d","e"].
+pub fn cxInterleaveI64(a: &Vec<i64>, b: &Vec<i64>) -> Vec<i64> {
+    var out: Vec<i64> = []
+    out.reserve(a.len() + b.len())
+    var i: i64 = 0
+    while i < a.len() || i < b.len() {
+        if i < a.len() {
+            out.push(a[i])
+        }
+        if i < b.len() {
+            out.push(b[i])
+        }
+        i += 1
+    }
+    return out
+}
+
+pub fn cxInterleaveStr(a: &Vec<str>, b: &Vec<str>) -> Vec<str> {
+    var out: Vec<str> = []
+    out.reserve(a.len() + b.len())
+    var i: i64 = 0
+    while i < a.len() || i < b.len() {
+        if i < a.len() {
+            out.push(a[i].clone())
+        }
+        if i < b.len() {
+            out.push(b[i].clone())
+        }
+        i += 1
+    }
+    return out
+}
+
+// ---- rotate ----
+
+// Left-rotate by k: cxRotateStr(["a","b","c"], 1) is
+// ["b","c","a"]. Negative k rotates right, and k wraps modulo
+// the length, so k == len is the identity. Empty and singleton
+// inputs come back as fresh copies; the input is never mutated.
+fn _cxRotateShift(k: i64, n: i64) -> i64 {
+    var s: i64 = k % n
+    if s < 0 {
+        s += n
+    }
+    return s
+}
+
+pub fn cxRotateI64(xs: &Vec<i64>, k: i64) -> Vec<i64> {
+    var out: Vec<i64> = []
+    if xs.len() == 0 {
+        return out
+    }
+    out.reserve(xs.len())
+    val s: i64 = _cxRotateShift(k, xs.len())
+    var i: i64 = 0
+    while i < xs.len() {
+        out.push(xs[(i + s) % xs.len()])
+        i += 1
+    }
+    return out
+}
+
+pub fn cxRotateStr(xs: &Vec<str>, k: i64) -> Vec<str> {
+    var out: Vec<str> = []
+    if xs.len() == 0 {
+        return out
+    }
+    out.reserve(xs.len())
+    val s: i64 = _cxRotateShift(k, xs.len())
+    var i: i64 = 0
+    while i < xs.len() {
+        out.push(xs[(i + s) % xs.len()].clone())
+        i += 1
+    }
+    return out
+}
+
+// ---- prefix sums / deltas ----
+
+// Running totals: cxPrefixSumsI64([10, 20, 30]) is [10, 30, 60],
+// so out[i] is the sum of xs[0..=i] and the last element is the
+// total. Empty in, empty out; the input is never mutated.
+pub fn cxPrefixSumsI64(xs: &Vec<i64>) -> Vec<i64> {
+    var out: Vec<i64> = []
+    out.reserve(xs.len())
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < xs.len() {
+        total += xs[i]
+        out.push(total)
+        i += 1
+    }
+    return out
+}
+
+// Step changes: cxDeltasI64([10, 30, 60]) is [20, 30] -- each
+// element minus the one before it, so the result is one shorter
+// than the input (empty and singleton inputs give []). It is the
+// inverse of cxPrefixSumsI64 up to the starting value:
+// prefix-summing the deltas and adding xs[0] rebuilds xs.
+pub fn cxDeltasI64(xs: &Vec<i64>) -> Vec<i64> {
+    var out: Vec<i64> = []
+    if xs.len() < 2 {
+        return out
+    }
+    out.reserve(xs.len() - 1)
+    var i: i64 = 1
+    while i < xs.len() {
+        out.push(xs[i] - xs[i - 1])
+        i += 1
+    }
+    return out
+}
+
+// ---- unzip ----
+
+// The two parallel lists cxZipStrI64 pairs up, as one value so
+// a caller gets both back from a single call.
+pub struct CxUnzipped {
+    pub names: Vec<str>,
+    pub values: Vec<i64>
+}
+
+// Split pairs back into parallel lists: the inverse of
+// cxZipStrI64, so unzipping a zip rebuilds the shorter side
+// exactly. Order and duplicates are kept, [] gives two empty
+// lists, and the input is never mutated.
+pub fn cxUnzipStrI64(pairs: &Vec<CxPair>) -> CxUnzipped {
+    var names: Vec<str> = []
+    var values: Vec<i64> = []
+    names.reserve(pairs.len())
+    values.reserve(pairs.len())
+    var i: i64 = 0
+    while i < pairs.len() {
+        names.push(pairs[i].name.clone())
+        values.push(pairs[i].value)
+        i += 1
+    }
+    return CxUnzipped { names: names, values: values }
+}
+
+// ---- mode ----
+
+// The most frequent value: cxModeI64([3, 1, 3]) is Some(3).
+// Ties go to whichever tied value appears first in the input,
+// so the answer never depends on Map iteration order. Empty
+// input is None; the input is never mutated.
+pub fn cxModeI64(xs: &Vec<i64>) -> Option<i64> {
+    if xs.len() == 0 {
+        return None
+    }
+    val counts: Map<i64, i64> = cxCountsI64(xs)
+    var best: i64 = xs[0]
+    var bestCount: i64 = 0
+    var i: i64 = 0
+    while i < xs.len() {
+        val c: i64 = counts.getOr(xs[i], 0)
+        if c > bestCount {
+            best = xs[i]
+            bestCount = c
+        }
+        i += 1
+    }
+    return Some(best)
+}
+
+// The most frequent string, same rules as cxModeI64:
+// cxModeStr(["/", "/about", "/"]) is Some("/").
+pub fn cxModeStr(xs: &Vec<str>) -> Option<str> {
+    if xs.len() == 0 {
+        return None
+    }
+    val counts: Map<str, i64> = cxCountsStr(xs)
+    var best: str = xs[0].clone()
+    var bestCount: i64 = 0
+    var i: i64 = 0
+    while i < xs.len() {
+        val c: i64 = counts.getOr(xs[i], 0)
+        if c > bestCount {
+            best = xs[i].clone()
+            bestCount = c
+        }
+        i += 1
+    }
+    return Some(best)
 }

@@ -16,7 +16,7 @@ struct Widget {
 
 
 fn katguiClone(w: &Widget) -> Widget {
-    return Widget { kind: w.kind, text: w.text + "", x: w.x, y: w.y,
+    return Widget { kind: w.kind, text: w.text.clone(), x: w.x, y: w.y,
                     w: w.w, h: w.h, value: w.value, handler: w.handler }
 }
 
@@ -63,7 +63,7 @@ fn setText(&mut self, idx: i64, text: str) {
         self.widgets[idx].text = text
     }
     fn text(self, idx: i64) -> str {
-    return self.widgets.get(idx).text + ""
+    return self.widgets.get(idx).text.clone()
 }
 fn value(self, idx: i64) -> i64 {
     return self.widgets.get(idx).value

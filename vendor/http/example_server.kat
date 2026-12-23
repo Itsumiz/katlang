@@ -4,6 +4,10 @@
 //   kat run packages/http/example_server.kat -- 8080
 //   curl -i http://127.0.0.1:8080/
 //   curl -i http://127.0.0.1:8080/api/hits
+//   curl -i http://127.0.0.1:8080/hello/kaity
+//   curl -i 'http://127.0.0.1:8080/search?q=kat+lang&page=2'
+//   curl -i --cookie 'session=abc123' http://127.0.0.1:8080/whoami
+//   curl -i http://127.0.0.1:8080/old   (302 redirect to /)
 //   curl -i -X POST -d 'hello' http://127.0.0.1:8080/echo
 //   curl -i http://127.0.0.1:8080/nope
 //
@@ -39,7 +43,11 @@ fn main() {
     app.get("/api/hits", |_req| HttpResponse.json(hits.lock {
         h => jsonEncode(jsonFromMapI64(h))
     }))
-    app.post("/echo", |req| HttpResponse.text(req.body.clone()))
+    app.post("/echo", |req| HttpResponse.text(req.body))
+    app.get("/hello/:name", |req| HttpResponse.text("hello, " + httpParam(&req, "name")))
+    app.get("/search", |req| HttpResponse.json(jsonEncode(jsonFromMapStr(httpQueryMap(&req)))))
+    app.get("/whoami", |req| HttpResponse.text("session=" + httpCookie(&req, "session")).cookie("seen", "yes"))
+    app.get("/old", |_req| HttpResponse.redirect("/"))
     println("serving on http://127.0.0.1:{port}/ (Ctrl-C to stop)")
     app.serve(listener)
 }

@@ -179,7 +179,7 @@ impl Player {
     }
 
     fn clonePlayer(self) -> Player {
-        return Player { name: self.name + "", tier: self.tier, wins: self.wins, losses: self.losses, rating: self.rating, streak: self.streak, bestStreak: self.bestStreak, peak: self.peak }
+        return Player { name: self.name.clone(), tier: self.tier, wins: self.wins, losses: self.losses, rating: self.rating, streak: self.streak, bestStreak: self.bestStreak, peak: self.peak }
     }
 }
 
@@ -190,8 +190,8 @@ impl Show for Player {
     }
 }
 
-pub fn newPlayer(name: str, tier: Tier, rating: i64) -> Player {
-    return Player { name: name, tier: tier, wins: 0, losses: 0, rating: rating, streak: 0, bestStreak: 0, peak: tier }
+pub fn newPlayer(name: &str, tier: Tier, rating: i64) -> Player {
+    return Player { name: name.clone(), tier: tier, wins: 0, losses: 0, rating: rating, streak: 0, bestStreak: 0, peak: tier }
 }
 
 pub struct MatchRecord {

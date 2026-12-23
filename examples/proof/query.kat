@@ -31,7 +31,7 @@ pub fn sortedByName(registry: &Registry) -> Vec<Player> {
     for player in registry.players {
         players.push(player.clonePlayer())
     }
-    players.sortBy(|player| player.name + "")
+    players.sortBy(|player| player.name.clone())
     return players
 }
 
@@ -88,7 +88,7 @@ pub fn searchPrefix(registry: &Registry, prefix: &str) -> Vec<Player> {
             out.push(player.clonePlayer())
         }
     }
-    out.sortBy(|player| player.name + "")
+    out.sortBy(|player| player.name.clone())
     return out
 }
 
@@ -99,7 +99,7 @@ pub fn searchContains(registry: &Registry, needle: &str) -> Vec<Player> {
             out.push(player.clonePlayer())
         }
     }
-    out.sortBy(|player| player.name + "")
+    out.sortBy(|player| player.name.clone())
     return out
 }
 

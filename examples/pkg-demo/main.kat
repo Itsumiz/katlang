@@ -10,8 +10,8 @@ fn main() {
     o = jsonPutI64(o, "score", mxClampI64(150, 0, 100))
     val doc: str = jsonObjEnd(o)
     println(doc)
-    val name: str = jsonGetStr(doc + "", "name")
-    val score: i64 = jsonGetI64(doc + "", "score")
+    val name: str = jsonGetStr(doc, "name")
+    val score: i64 = jsonGetI64(doc, "score")
     println("name = {name}, clamped score = {score}")
     println("gcd(48, 36) = {mxGcd(48, 36)}")
 }

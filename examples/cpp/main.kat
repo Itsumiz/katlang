@@ -24,7 +24,7 @@ fn main() {
     defer cppStrFree(s)
     val tail: str = ", via Kat"
     cppStrAppend(s, &tail)
-    val text: str = cppStrCstr(s) + ""
+    val text: str = cppStrCstr(s).clone()
     println("{text} (len {cppStrLen(s)})")
 
     val m: i64 = strMapNew()

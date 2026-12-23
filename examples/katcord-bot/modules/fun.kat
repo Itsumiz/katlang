@@ -3,7 +3,7 @@ import "../../../packages/katcord/katcord.kat"
 fn registerFun(bot: &mut Bot) {
     bot.command("8ball", |ctx| {
         val answers = ["yes 🐱", "no", "ask Kaity", "absolutely", "never"]
-        ctx.reply(answers[randomI64(0, 4)] + "")
+        ctx.reply(answers[randomI64(0, 4)].clone())
     })
     bot.command("cat", |ctx| {
         ctx.replyEmbed(Embed.new().title("cat fact 🐱").description("cats sleep 70% of their lives"))

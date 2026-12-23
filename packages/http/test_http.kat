@@ -41,9 +41,9 @@ fn main() {
     assert(startsWith(resp, "HTTP/1.1 200 OK\r\n"))
     assert(contains(resp, "Content-Type: text/plain\r\n"))
     assert(contains(resp, "Content-Length: 5\r\n"))
-    assert(httpStatusCode(resp + "") == 200)
-    assert(httpBody(resp + "") == "hello")
-    assert(httpResponseHeader(resp + "", "content-length") == "5")
+    assert(httpStatusCode(resp) == 200)
+    assert(httpBody(resp) == "hello")
+    assert(httpResponseHeader(resp, "content-length") == "5")
     assert(httpResponseHeader(resp, "Connection") == "close")
     assert(httpStatusCode("HTTP/1.1 404 Not Found\r\n\r\nnope") == 404)
     assert(httpBody("HTTP/1.1 404 Not Found\r\n\r\nnope") == "nope")
@@ -70,7 +70,7 @@ fn main() {
             if r.path == "/" {
                 httpRespond(r.conn, 200, "text/plain", "hello from kat")
             } else if r.path == "/echo" {
-                val echoed: str = r.body + ""
+                val echoed: str = r.body.clone()
                 httpRespond(r.conn, 200, "text/plain", echoed)
             } else {
                 httpRespond(r.conn, 404, "text/plain", "not found")
@@ -87,11 +87,11 @@ fn main() {
     val child_status: i64 = waitPid(pid)
     tcpClose(listener)
     assert(child_status == 0, "server child exited with {child_status}")
-    assert(httpStatusCode(home + "") == 200)
+    assert(httpStatusCode(home) == 200)
     assert(httpBody(home) == "hello from kat")
-    assert(httpStatusCode(missing + "") == 404)
+    assert(httpStatusCode(missing) == 404)
     assert(httpBody(missing) == "not found")
-    assert(httpStatusCode(echoed + "") == 200)
+    assert(httpStatusCode(echoed) == 200)
     assert(httpBody(echoed) == "ping body")
     println("PASS end-to-end routing server")
     // ---- httpServeOnce + httpRequest ----
@@ -111,8 +111,8 @@ fn main() {
     val child2_status: i64 = waitPid(pid2)
     tcpClose(listener2)
     assert(child2_status == 0)
-    assert(httpStatusCode(created + "") == 201)
-    assert(httpResponseHeader(created + "", "Content-Type") == "application/json")
+    assert(httpStatusCode(created) == 201)
+    assert(httpResponseHeader(created, "Content-Type") == "application/json")
     assert(httpBody(created) == "{{\"ok\":true}")
     println("PASS serve_once")
     // ---- connection refused gives "", not a crash ----
@@ -132,8 +132,8 @@ fn main() {
     })
     app.get("/", |_req| HttpResponse.html("<h1>hi</h1>"))
     app.get("/api/hits", |_req| HttpResponse.json("{{\"hits\":3}"))
-    app.post("/echo", |req| HttpResponse.text(req.body.clone()).status(201))
-    app.get("/static/*", |req| HttpResponse.text(httpPathOnly(req.path.clone())))
+    app.post("/echo", |req| HttpResponse.text(req.body).status(201))
+    app.get("/static/*", |req| HttpResponse.text(httpPathOnly(req.path)))
     app.put("/thing", |_req| HttpResponse.text("put"))
     app.patch("/thing", |_req| HttpResponse.text("patch"))
     app.delete("/thing", |_req| HttpResponse.text("gone").status(204))
@@ -168,6 +168,43 @@ fn main() {
     }
     assert(seen_n == 9, "before hook ran {seen_n} times, want 9")
     println("PASS router dispatch")
+    // ---- path params: /users/:id, exact-beats-param, /* ----
+    var app2: HttpRouter = HttpRouter.new()
+    app2.get("/users/:id", |req| HttpResponse.text("user " + httpParam(&req, "id") + ":" + httpParam(&req, "nope")))
+    app2.get("/users/new", |_req| HttpResponse.text("new user"))
+    app2.post("/users/:id", |req| HttpResponse.text("posted " + httpParam(&req, "id")).status(201))
+    app2.get("/users/:id/posts/:pid", |req| HttpResponse.text(httpParam(&req, "id") + "/" + httpParam(&req, "pid")))
+    app2.get("/files/*", |req| HttpResponse.text("file:" + httpParam(&req, "*")))
+    val u42: HttpResponse = app2.handle(httpParseRequest("GET /users/42 HTTP/1.1\r\n\r\n"))
+    assert(u42.body == "user 42:", u42.body)
+    val unew: HttpResponse = app2.handle(httpParseRequest("GET /users/new HTTP/1.1\r\n\r\n"))
+    assert(unew.body == "new user", unew.body)  // exact wins though registered second
+    val upost: HttpResponse = app2.handle(httpParseRequest("POST /users/42 HTTP/1.1\r\nContent-Length: 0\r\n\r\n"))
+    assert(upost.status == 201 && upost.body == "posted 42", upost.body)
+    val uposts: HttpResponse = app2.handle(httpParseRequest("GET /users/42/posts/7 HTTP/1.1\r\n\r\n"))
+    assert(uposts.body == "42/7", uposts.body)
+    val uempty: HttpResponse = app2.handle(httpParseRequest("GET /users/ HTTP/1.1\r\n\r\n"))
+    assert(uempty.status == 404)  // :id needs a non-empty segment
+    val uextra: HttpResponse = app2.handle(httpParseRequest("GET /users/42/extra HTTP/1.1\r\n\r\n"))
+    assert(uextra.status == 404)
+    val uenc: HttpResponse = app2.handle(httpParseRequest("GET /users/a%20b HTTP/1.1\r\n\r\n"))
+    assert(uenc.body == "user a b:", uenc.body)  // percent-decoded
+    val uplus: HttpResponse = app2.handle(httpParseRequest("GET /users/a+b HTTP/1.1\r\n\r\n"))
+    assert(uplus.body == "user a+b:", uplus.body)  // + is literal in a path
+    val uquery: HttpResponse = app2.handle(httpParseRequest("GET /users/42?tab=x HTTP/1.1\r\n\r\n"))
+    assert(uquery.body == "user 42:", uquery.body)
+    val udel: HttpResponse = app2.handle(httpParseRequest("DELETE /users/42 HTTP/1.1\r\n\r\n"))
+    assert(udel.status == 405)
+    assert(udel.headers[0] == "Allow: GET, POST", udel.headers[0])
+    val uhead: HttpResponse = app2.handle(httpParseRequest("HEAD /users/42 HTTP/1.1\r\n\r\n"))
+    assert(uhead.status == 200 && uhead.body == "")
+    val fdeep: HttpResponse = app2.handle(httpParseRequest("GET /files/a/b.txt HTTP/1.1\r\n\r\n"))
+    assert(fdeep.body == "file:a/b.txt", fdeep.body)
+    val fbare: HttpResponse = app2.handle(httpParseRequest("GET /files/ HTTP/1.1\r\n\r\n"))
+    assert(fbare.body == "file:", fbare.body)
+    val fmiss: HttpResponse = app2.handle(httpParseRequest("GET /files HTTP/1.1\r\n\r\n"))
+    assert(fmiss.status == 404)
+    println("PASS path params")
     // ---- query strings + header cleaning ----
     val qreq: HttpRequest = httpParseRequest("GET /search?q=kat+lang&page=2&empty=&enc=%3Ctag%3E HTTP/1.1\r\n\r\n")
     assert(httpQuery(&qreq, "q") == "kat lang")
@@ -197,6 +234,62 @@ fn main() {
     val empty_fields: Map<str, str> = [:]
     assert(httpFormEncode(&empty_fields) == "")
     println("PASS form + url coding")
+    // ---- whole query/form sets as maps ----
+    val qmap: Map<str, str> = httpQueryMap(&qreq)
+    assert(qmap.len() == 4 && qmap["q"] == "kat lang" && qmap["page"] == "2")
+    assert(qmap["empty"] == "" && qmap["enc"] == "<tag>" && !qmap.has("missing"))
+    val dupreq: HttpRequest = httpParseRequest("GET /x?a=1&a=2&&flag&b=%41+ HTTP/1.1\r\n\r\n")
+    val dmap: Map<str, str> = httpQueryMap(&dupreq)
+    assert(dmap.len() == 3 && dmap["a"] == "1" && dmap["flag"] == "" && dmap["b"] == "A ")
+    val noq: HttpRequest = httpParseRequest("GET /plain HTTP/1.1\r\n\r\n")
+    assert(httpQueryMap(&noq).len() == 0)
+    val fmap: Map<str, str> = httpFormMap(&freq)
+    assert(fmap.len() == 4 && fmap["name"] == "kat lang" && fmap["note"] == "a&b=c")
+    assert(fmap["empty"] == "" && fmap["flag"] == "")
+    val round: HttpRequest = httpParseRequest("POST /x HTTP/1.1\r\n\r\n" + httpFormEncode(&fmap))
+    assert(httpForm(&round, "note") == "a&b=c" && httpFormMap(&round).len() == 4)
+    println("PASS query/form maps")
+    // ---- cookies: read the header, set one back ----
+    val creq: HttpRequest = httpParseRequest("GET / HTTP/1.1\r\nCookie: session=abc123; theme=dark+mode; quoted=\"a b\"; session=second; flag; enc=a%20b;; =orphan\r\n\r\n")
+    assert(httpCookie(&creq, "session") == "abc123")  // first wins
+    assert(httpCookie(&creq, "theme") == "dark+mode")  // + stays literal
+    assert(httpCookie(&creq, "quoted") == "a b")  // quotes stripped
+    assert(httpCookie(&creq, "flag") == "")
+    assert(httpCookie(&creq, "enc") == "a b")  // percent-decoded
+    assert(httpCookie(&creq, "missing") == "")
+    val cmap: Map<str, str> = httpCookieMap(&creq)
+    assert(cmap.len() == 5 && cmap["session"] == "abc123" && !cmap.has(""))
+    assert(httpCookieMap(&noq).len() == 0)
+    val setres: HttpResponse = HttpResponse.text("hi").cookie("session", "a b;c")
+    assert(setres.headers.len() == 1)
+    assert(setres.headers[0] == "Set-Cookie: session=a%20b%3Bc; Path=/")
+    val roundtrip: HttpRequest = httpParseRequest("GET / HTTP/1.1\r\nCookie: session=a%20b%3Bc\r\n\r\n")
+    assert(httpCookie(&roundtrip, "session") == "a b;c")
+    val evilname: HttpResponse = HttpResponse.text("hi").cookie("a;b\r\nSet-Cookie: x", "v")
+    assert(evilname.headers[0] == "Set-Cookie: abSet-Cookie:x=v; Path=/")
+    val noname: HttpResponse = HttpResponse.text("hi").cookie(" ;=\r\n", "v")
+    assert(noname.headers.len() == 0)
+    println("PASS cookies")
+    // ---- redirects: 302 default, .status overrides, no splitting ----
+    val redir: HttpResponse = HttpResponse.redirect("/login?next=/home")
+    assert(redir.status == 302)
+    assert(redir.body == "")
+    assert(redir.headers.len() == 1 && redir.headers[0] == "Location: /login?next=/home")
+    val perm: HttpResponse = HttpResponse.redirect("https://example.test/new").status(301)
+    assert(perm.status == 301 && perm.headers[0] == "Location: https://example.test/new")
+    val see_other: HttpResponse = HttpResponse.redirect("/done").status(303)
+    assert(see_other.status == 303 && httpStatusText(303) == "See Other")
+    assert(httpStatusText(307) == "Temporary Redirect")
+    assert(httpStatusText(308) == "Permanent Redirect")
+    val evil_loc: HttpResponse = HttpResponse.redirect("/x\r\nSet-Cookie: pwned")
+    assert(evil_loc.headers.len() == 1 && evil_loc.headers[0] == "Location: /xSet-Cookie: pwned")
+    val empty_loc: HttpResponse = HttpResponse.redirect("  \r\n ")
+    assert(empty_loc.headers[0] == "Location: /")
+    var redir_app: HttpRouter = HttpRouter.new()
+    redir_app.get("/old", |_req| HttpResponse.redirect("/"))
+    val redir_res: HttpResponse = redir_app.handle(httpParseRequest("GET /old HTTP/1.1\r\n\r\n"))
+    assert(redir_res.status == 302 && redir_res.headers[0] == "Location: /")
+    println("PASS redirect")
     // ---- router over real sockets (serveN owns close) ----
     val listener3: i64 = tcpListen(0)
     assert(listener3 >= 0)
@@ -206,7 +299,7 @@ fn main() {
     if pid3 == 0 {
         var srv: HttpRouter = HttpRouter.new()
         srv.get("/", |_req| HttpResponse.html("<h1>routed</h1>"))
-        srv.post("/echo", |req| HttpResponse.text(req.body.clone()).status(201).header("X-Echo", "yes"))
+        srv.post("/echo", |req| HttpResponse.text(req.body).status(201).header("X-Echo", "yes"))
         if srv.serveN(listener3, 3) {
             exit(0)
         }
@@ -218,12 +311,12 @@ fn main() {
     val child3_status: i64 = waitPid(pid3)
     tcpClose(listener3)
     assert(child3_status == 0, "router child exited with {child3_status}")
-    assert(httpStatusCode(r_home + "") == 200)
+    assert(httpStatusCode(r_home) == 200)
     assert(httpBody(r_home) == "<h1>routed</h1>")
-    assert(httpStatusCode(r_echo + "") == 201)
-    assert(httpResponseHeader(r_echo + "", "X-Echo") == "yes")
+    assert(httpStatusCode(r_echo) == 201)
+    assert(httpResponseHeader(r_echo, "X-Echo") == "yes")
     assert(httpBody(r_echo) == "routed ping")
-    assert(httpStatusCode(r_405 + "") == 405)
+    assert(httpStatusCode(r_405) == 405)
     assert(httpResponseHeader(r_405, "Allow") == "POST")
     println("PASS router end-to-end")
     // ---- keep-alive decision (pure) ----
@@ -249,7 +342,7 @@ fn main() {
     if pid4 == 0 {
         var srv4: HttpRouter = HttpRouter.new()
         srv4.get("/one", |_req| HttpResponse.text("one"))
-        srv4.post("/echo", |req| HttpResponse.text(req.body.clone()))
+        srv4.post("/echo", |req| HttpResponse.text(req.body))
         if srv4.serveN(listener4, 3) {
             exit(0)
         }
@@ -267,11 +360,11 @@ fn main() {
     val child4_status: i64 = waitPid(pid4)
     tcpClose(listener4)
     assert(child4_status == 0, "keep-alive child exited with {child4_status}")
-    assert(httpBody(ka_r1 + "") == "one")
+    assert(httpBody(ka_r1) == "one")
     assert(httpResponseHeader(ka_r1, "Connection") == "keep-alive")
-    assert(httpBody(ka_r2 + "") == "ping")
+    assert(httpBody(ka_r2) == "ping")
     assert(httpResponseHeader(ka_r2, "Connection") == "keep-alive")
-    assert(httpBody(ka_r3 + "") == "one")
+    assert(httpBody(ka_r3) == "one")
     assert(httpResponseHeader(ka_r3, "Connection") == "close")
     println("PASS keep-alive reuse")
     // ---- pipelined: two requests in one send, neither lost ----
@@ -334,7 +427,7 @@ fn main() {
     assert(pid6 >= 0)
     if pid6 == 0 {
         var srv6: HttpRouter = HttpRouter.new()
-        srv6.post("/echo", |req| HttpResponse.text(req.body.clone()))
+        srv6.post("/echo", |req| HttpResponse.text(req.body))
         srv6.get("/one", |_req| HttpResponse.text("one"))
         if srv6.serveN(listener6, 2) {
             exit(0)
@@ -370,7 +463,7 @@ fn main() {
     assert(pid7 >= 0)
     if pid7 == 0 {
         var srv7: HttpRouter = HttpRouter.new()
-        srv7.post("/echo", |req| HttpResponse.text(req.body.clone()))
+        srv7.post("/echo", |req| HttpResponse.text(req.body))
         srv7.serveOnce(listener7)
         exit(0)
     }
@@ -404,7 +497,7 @@ fn main() {
     val child8_status: i64 = waitPid(pid8)
     tcpClose(listener8)
     assert(child8_status == 0, "chunked-response child exited with {child8_status}")
-    assert(httpStatusCode(chunked_home + "") == 200)
+    assert(httpStatusCode(chunked_home) == 200)
     assert(httpBody(chunked_home) == "hello chunk")
     println("PASS chunked client response")
     // ---- idle client times out, server serves the next one ----
@@ -468,7 +561,7 @@ fn main() {
     val child10_status: i64 = waitPid(pid10)
     tcpClose(listener10)
     assert(child10_status == 0, "drip child exited with {child10_status}")
-    assert(httpStatusCode(drip_reply + "") == 408, "drip reply: {drip_reply}")
+    assert(httpStatusCode(drip_reply) == 408, "drip reply: {drip_reply}")
     assert(drip_ms >= 350 && drip_ms < 650, "drip 408 took {drip_ms}ms (deadline must not extend per byte)")
     println("PASS slow-drip 408")
     // ---- client timeout: slow server gives "", fast ----

@@ -82,6 +82,34 @@ pub fn mxMapRange(x: f64, in_lo: f64, in_hi: f64, out_lo: f64, out_hi: f64) -> f
     return mxLerp(out_lo, out_hi, mxInverseLerp(in_lo, in_hi, x))
 }
 
+// Smooth 0 -> 1 easing as x crosses [edge0, edge1]: clamped at both
+// ends, flat slope at the edges (Hermite 3t^2 - 2t^3), so animation
+// and health bars ease in/out instead of moving linearly. Reversed
+// edges ease 1 -> 0. Equal edges are a plain step: 0 below, 1 at/above.
+pub fn mxSmoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    if edge0 == edge1 {
+        if x < edge0 {
+            return 0.0
+        }
+        return 1.0
+    }
+    val t: f64 = mxClamp01(mxInverseLerp(edge0, edge1, x))
+    return t * t * (3.0 - 2.0 * t)
+}
+
+// Like mxSmoothstep but flatter still at the edges (6t^5 - 15t^4 +
+// 10t^3, zero second derivative too) -- the gentler ease.
+pub fn mxSmootherstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    if edge0 == edge1 {
+        if x < edge0 {
+            return 0.0
+        }
+        return 1.0
+    }
+    val t: f64 = mxClamp01(mxInverseLerp(edge0, edge1, x))
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
 // True when lo <= x <= hi (bounds swapped if given backwards).
 pub fn mxBetweenI64(x: i64, lo: i64, hi: i64) -> bool {
     return mxClampI64(x, lo, hi) == x
@@ -332,4 +360,114 @@ pub fn mxRandomRange(lo: i64, hi: i64) -> i64 {
 // stubbed randomI64 makes this always 0.0.
 pub fn mxRandomF64() -> f64 {
     return toF64(randomI64(0, 2147483647)) / 2147483648.0
+}
+
+// ---- statistics over Vec<f64> ----
+//
+// Aggregates borrow the Vec and never mutate it (median sorts a
+// copy). Empty input: sum is 0.0, the rest are None -- a mean of
+// nothing is not 0.0, and pretending otherwise hides bugs.
+
+pub fn mxSumF64(xs: &Vec<f64>) -> f64 {
+    var total: f64 = 0.0
+    for x in xs {
+        total += x
+    }
+    return total
+}
+
+pub fn mxMeanF64(xs: &Vec<f64>) -> Option<f64> {
+    if xs.len() == 0 {
+        return None
+    }
+    return Some(mxSumF64(xs) / toF64(xs.len()))
+}
+
+// Middle value; even count averages the two middle values.
+pub fn mxMedianF64(xs: &Vec<f64>) -> Option<f64> {
+    if xs.len() == 0 {
+        return None
+    }
+    var sorted: Vec<f64> = xs.slice(0, xs.len())
+    sorted.sort()
+    val mid: i64 = xs.len() / 2
+    if xs.len() % 2 == 1 {
+        return Some(sorted[mid])
+    }
+    return Some((sorted[mid - 1] + sorted[mid]) / 2.0)
+}
+
+// Population variance (divides by n, not n - 1): the spread of
+// exactly these values, not an estimate of a bigger population.
+pub fn mxVarianceF64(xs: &Vec<f64>) -> Option<f64> {
+    val mean: f64 = mxMeanF64(xs)?
+    var total: f64 = 0.0
+    for x in xs {
+        val d: f64 = x - mean
+        total += d * d
+    }
+    return Some(total / toF64(xs.len()))
+}
+
+pub fn mxStdDevF64(xs: &Vec<f64>) -> Option<f64> {
+    val variance: f64 = mxVarianceF64(xs)?
+    return Some(sqrt(variance))
+}
+
+// Percentile with linear interpolation between closest ranks (the
+// numpy default): p95 of latencies without hand-rolled sort+index
+// math. p is clamped to 0..100, so p0 = min, p50 = median,
+// p100 = max. Empty input is None; the input is never mutated.
+pub fn mxPercentileF64(xs: &Vec<f64>, p: f64) -> Option<f64> {
+    if xs.len() == 0 {
+        return None
+    }
+    var sorted: Vec<f64> = xs.slice(0, xs.len())
+    sorted.sort()
+    val clamped: f64 = mxClampF64(p, 0.0, 100.0)
+    val rank: f64 = clamped / 100.0 * toF64(xs.len() - 1)
+    val lo: i64 = toI64(floor(rank))
+    val hi: i64 = toI64(ceil(rank))
+    if lo == hi {
+        return Some(sorted[lo])
+    }
+    val frac: f64 = rank - toF64(lo)
+    return Some(sorted[lo] + (sorted[hi] - sorted[lo]) * frac)
+}
+
+// Spread of the values: max - min. None for empty.
+pub fn mxRangeF64(xs: &Vec<f64>) -> Option<f64> {
+    val lo: f64 = xs.min()?
+    val hi: f64 = xs.max()?
+    return Some(hi - lo)
+}
+
+// Weighted mean: sum(x * w) / sum(w) -- grades by credit hours,
+// latency by request count. None when empty, when the lengths
+// differ (a silent zip-truncate would hide a bug), or when the
+// weights sum to zero. Negative weights are allowed and simply
+// follow the algebra; equal weights give mxMeanF64.
+pub fn mxWeightedMeanF64(xs: &Vec<f64>, weights: &Vec<f64>) -> Option<f64> {
+    if xs.len() == 0 || xs.len() != weights.len() {
+        return None
+    }
+    var weighted: f64 = 0.0
+    var total: f64 = 0.0
+    for i in 0..xs.len() {
+        weighted += xs[i] * weights[i]
+        total += weights[i]
+    }
+    if total == 0.0 {
+        return None
+    }
+    return Some(weighted / total)
+}
+
+// Interquartile range: p75 - p25, the spread of the middle half.
+// Robust to outliers where mxRangeF64 is not. None for empty;
+// the input is never mutated (percentile sorts a copy).
+pub fn mxIqrF64(xs: &Vec<f64>) -> Option<f64> {
+    val q1: f64 = mxPercentileF64(xs, 25.0)?
+    val q3: f64 = mxPercentileF64(xs, 75.0)?
+    return Some(q3 - q1)
 }

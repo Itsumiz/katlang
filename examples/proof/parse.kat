@@ -125,7 +125,7 @@ pub fn parsePlayerLine(line: &str, lineNo: i64) -> Result<Player, ParseError> {
     if rating.unwrapOr(0) < 0 {
         return Err(ParseError.NegativeValue(lineNo))
     }
-    var player = newPlayer(name + "", tier.unwrapOr(Tier.LT5), rating.unwrapOr(0))
+    var player = newPlayer(name, tier.unwrapOr(Tier.LT5), rating.unwrapOr(0))
     player.wins = wins.unwrapOr(0)
     player.losses = losses.unwrapOr(0)
     return Ok(player)

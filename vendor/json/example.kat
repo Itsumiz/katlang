@@ -13,7 +13,39 @@ fn main() {
     val doc: Json = jsonParse(wire)else Json.Null
     println(jsonAsStr(jsonField(&doc, "name"), "?"))
     println(jsonAsI64(jsonField(&doc, "age"), 0))
-    val tags: Json = jsonField(&doc, "tags")
-    println(jsonAsStr(jsonAt(&tags, 1), "?"))
-    println(jsonEncode(doc))
+    println(jsonAsStr(jsonPath(&doc, "tags.1"), "?"))
+    println(jsonKeys(&doc).join(","))
+    println(jsonHasField(&doc, "age"))
+    println(jsonEncode(jsonClone(&doc)))
+    // Same value, readable dump (config files, debug prints).
+    println(jsonEncodePretty(doc))
+    // Config layering: defaults + overrides, overrides win.
+    val defaults: Json = jsonParse("{{\"host\":\"localhost\",\"port\":80}}")else Json.Null
+    val overrides: Json = jsonParse("{{\"port\":443,\"tls\":true}}")else Json.Null
+    println(jsonEncode(jsonMerge(&defaults, &overrides)))
+    // Public view of a record: keep name/age, drop the secrets.
+    val user: Json = jsonParse("{{\"name\":\"kaity\",\"age\":20,\"password\":\"secret\"}}")else Json.Null
+    val publicKeys: Vec<str> = ["name", "age"]
+    println(jsonEncode(jsonPick(&user, &publicKeys)))
+    val secretKeys: Vec<str> = ["password"]
+    println(jsonEncode(jsonOmit(&user, &secretKeys)))
+    // Update one field / drop one field, original untouched.
+    println(jsonEncode(jsonSetField(&user, "age", Json.Int(21))))
+    println(jsonEncode(jsonRemoveField(&user, "password")))
+    // Parsed doc back into plain collections, no pair loop.
+    val scores: Json = jsonParse("{{\"kaity\":13,\"moon\":7}}")else Json.Null
+    val byName = jsonToMapI64(&scores)
+    println("kaity score: {byName[\"kaity\"]}")
+    val tagsJson: Json = jsonParse("[\"kat\",\"maid\"]")else Json.Null
+    println(jsonToVecStr(&tagsJson).join("+"))
+    val temps: Json = jsonParse("{{\"bangkok\":33.5,\"chiangmai\":28}}")else Json.Null
+    val byCity = jsonToMapF64(&temps)
+    println("bangkok: {byCity[\"bangkok\"]}c")
+    val switches: Json = jsonParse("[true,false,true]")else Json.Null
+    println("switches on: {jsonToVecBool(&switches).count(true)}")
+    // Nested docs back to rows / grouped lists, no match loops.
+    val rowDoc: Json = jsonParse("[[\"name\",\"score\"],[\"kaity\",\"10\"]]")else Json.Null
+    println("row 2: {jsonToVecVecStr(&rowDoc)[1].join(\":\")}")
+    val groupDoc: Json = jsonParse("{{\"kat\":[10,3],\"moon\":[7]}}")else Json.Null
+    println("kat scores: {jsonToMapVecI64(&groupDoc)[\"kat\"].len()}")
 }

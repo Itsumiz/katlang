@@ -23,7 +23,7 @@ fn main() {
     })
     app.get("/", |_req| HttpResponse.html("<h1>hello 🎀</h1>"))
     app.get("/api/hits", |_req| HttpResponse.json(hits.lock { h => jsonEncode(jsonFromMapI64(h)) }))
-    app.post("/echo", |req| HttpResponse.text(req.body.clone()))
+    app.post("/echo", |req| HttpResponse.text(req.body))
     app.serve(tcpListen(8080))
 }
 ```
@@ -44,7 +44,7 @@ Client:
 
 ```kat
 val resp: str = httpGet("127.0.0.1", 8080, "/");
-val status: i64 = httpStatusCode(resp + "");  // + "" keeps your copy in #strict
+val status: i64 = httpStatusCode(resp);  // borrowed: resp stays yours
 val body: str = httpBody(resp);
 println("{status} {body}");
 ```
@@ -55,9 +55,9 @@ Free functions are prefixed `http` and marked `pub`; internals are
 `HttpRouter`'s fields are internal — build one with
 `HttpRouter.new()` and don't touch fields). The
 package has no `#strict`/`#nonstrict` directive, so it inherits your
-root file's mode and works in both. String parameters are by value,
-like Kat's own builtins, because a string literal cannot be passed
-where `&str` is expected.
+root file's mode and works in both. String parameters are
+borrowed (`&str`): a literal, a variable, a field (`req.body`), or
+a fresh temporary all pass without moving.
 
 ## API
 
@@ -66,7 +66,7 @@ Server (router):
 | function | notes |
 |---|---|
 | `HttpRouter.new()` | empty router |
-| `app.get/post/put/patch/delete(path, handler)` | `handler: fn(HttpRequest) -> HttpResponse`; path is exact, a trailing `/*` prefix, or `*` |
+| `app.get/post/put/patch/delete(path, handler)` | `handler: fn(HttpRequest) -> HttpResponse`; path is exact, `/users/:id` (:name captures one segment), a trailing `/*` prefix, or `*`; exact beats `:param` beats `/*` regardless of order |
 | `app.route(method, path, handler)` | any method |
 | `app.before(hook)` | `fn(&HttpRequest) -> void`, runs before routing (logging/counting); cannot reply |
 | `app.timeout(ms)` | read deadline per request (default 30000); idle client dropped silently, partial request gets `408`, slow-drip does not extend it; `0` disables |
@@ -75,8 +75,13 @@ Server (router):
 | `app.serveOnce(listener)` | accept one connection, serve it until close |
 | `app.handle(req)` | pure dispatch → `HttpResponse` (unit-test routing without sockets) |
 | `HttpResponse.text/html/json(body)` | 200 + content type; chain `.status(code)`, `.header(name, value)` |
+| `HttpResponse.redirect(location)` | `302` + `Location` header, empty body; chain `.status(301)` permanent, `.status(303)` after a POST, `.status(307/308)` keep the method; CR/LF stripped, empty location → `/` |
+| `httpParam(&req, name)` | `:name` route capture, percent-decoded (`+` literal); `""` if absent; trailing `/*` remainder is `httpParam(&req, "*")` |
 | `httpQuery(&req, name)` | query parameter, percent-decoded, `""` if absent |
 | `httpForm(&req, name)` | field of a urlencoded form POST body, percent-decoded, `""` if absent |
+| `httpQueryMap(&req)` / `httpFormMap(&req)` | every query parameter / form field as `Map<str, str>`, percent-decoded, first occurrence wins, bare key = `""` |
+| `httpCookie(&req, name)` / `httpCookieMap(&req)` | one cookie / every cookie from the `Cookie` header as `Map<str, str>`, percent-decoded (`+` literal), quoted values unquoted, first occurrence wins, `""` if absent |
+| `HttpResponse.text(body).cookie(name, value)` | chain a `Set-Cookie` header (value percent-encoded, `Path=/`; name separators/CR/LF stripped) — for `Max-Age`/`HttpOnly`/`SameSite` use `.header("Set-Cookie", ...)` |
 | `httpUrlEncode(s)` / `httpUrlDecode(s)` | percent-coding for query/form values (space encodes as `%20`; decode also accepts `+`) |
 | `httpFormEncode(&fields)` | whole form body from a `Map<str, str>`, ready for `httpPost` |
 | `httpPathOnly(path)` | path without query string |
@@ -85,9 +90,9 @@ Matching ignores the query string. Unmatched path → `404 not
 found`; known path, wrong method → `405` with an `Allow` header;
 `HEAD` falls back to the `GET` handler with the body stripped.
 Extra response headers have CR/LF stripped (no response
-splitting). In `#strict`, consuming a request field needs
-`.clone()` (`req.body.clone()` — no partial moves); reading
-fields (`req.path`, interpolation) is free.
+splitting). In `#strict`, reading a request field is free
+(`HttpResponse.text(req.body)` borrows it); `.clone()` is only
+for keeping an owned copy of a field past the request.
 
 Server (low level, when you want the socket yourself):
 
@@ -107,10 +112,11 @@ Server (low level, when you want the socket yourself):
 
 `HttpRequest` fields: `conn`, `method`, `path` (query string
 included), `version`, `headers` (raw block — use `httpHeader`),
-`body`.
+`body`, `params`
+(route captures — use `httpParam`).
 
 Fixed-response loop: `while httpServeOnce(listener, 200, "text/plain", "hi") { }`
-(pass `body + ""` copies when body is a variable you reuse).
+(body/content_type are borrowed, so reused variables pass as-is).
 
 Client:
 

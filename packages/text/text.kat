@@ -11,9 +11,11 @@
 // Public surface is explicit `pub` (TextBuilder + the tx*
 // functions); _tx internals are private and enforced (E_VIS)
 // across files. Names are prefixed tx / Text for the flat
-// import namespace. String parameters are by value,
-// like Kat's own builtins: in #strict, pass `s + ""` when you
-// still need your copy afterwards.
+// import namespace. String parameters are borrowed
+// (&str): pass a literal, a variable, or a field and it stays
+// yours afterwards -- no copy needed at the call site. The
+// txPadLeft/txPadRight fill is borrowed too, with a literal
+// default: fill: &str = " ".
 //
 // Usage:
 //   katpkg add text
@@ -40,12 +42,12 @@ impl TextBuilder {
     }
     // Append text as-is. Parts are joined once in build(), so
     // many small adds stay cheap.
-    fn add(&mut self, s: str) {
+    fn add(&mut self, s: &str) {
         self.total += len(s)
-        self.parts.push(s)
+        self.parts.push(s.clone())
     }
     // Append text plus a newline.
-    fn line(&mut self, s: str) {
+    fn line(&mut self, s: &str) {
         self.add(s)
         self.add("\n")
     }
@@ -80,7 +82,7 @@ fn _txIsSpace(b: i64) -> bool {
 
 // Split on runs of whitespace (space/tab/newline/CR): no empty
 // words, "" and all-whitespace give [].
-pub fn txWords(s: str) -> Vec<str> {
+pub fn txWords(s: &str) -> Vec<str> {
     var out: Vec<str> = []
     val n: i64 = len(s)
     var i: i64 = 0
@@ -102,24 +104,24 @@ pub fn txWords(s: str) -> Vec<str> {
 
 // First character upper, the rest untouched: "kat" -> "Kat",
 // "" -> "". (Use txTitle for every word.)
-pub fn txCapitalize(s: str) -> str {
+pub fn txCapitalize(s: &str) -> str {
     if len(s) == 0 {
-        return s + ""
+        return s.clone()
     }
     val n: i64 = len(s)
-    val head: str = toUpper(substring(s + "", 0, 1))
+    val head: str = toUpper(substring(s, 0, 1))
     return head + substring(s, 1, n - 1)
 }
 
 // Every word capitalized, joined with single spaces (whitespace
 // runs collapse): "  hello   kat " -> "Hello Kat". The rest of
 // each word is lowercased, so "hELLO" -> "Hello".
-pub fn txTitle(s: str) -> str {
+pub fn txTitle(s: &str) -> str {
     val words: Vec<str> = txWords(s)
     var out = []
     var i: i64 = 0
     while i < words.len() {
-        out.push(txCapitalize(toLower(words[i] + "")))
+        out.push(txCapitalize(toLower(words[i])))
         i += 1
     }
     return out.join(" ")
@@ -129,7 +131,7 @@ pub fn txTitle(s: str) -> str {
 // other run of characters becomes one "-", no leading/trailing
 // "-": "Hello, Kat World!" -> "hello-kat-world". Non-ASCII
 // characters are dropped into the separator runs.
-pub fn txSlug(s: str) -> str {
+pub fn txSlug(s: &str) -> str {
     var b: TextBuilder = TextBuilder.new()
     val n: i64 = len(s)
     var pendingDash: bool = false
@@ -163,12 +165,12 @@ pub fn txSlug(s: str) -> str {
 // txTruncate("hello world", 8) -> "hello w…". Text that fits is
 // returned as-is; max <= 0 gives "", max == 1 gives "…" when
 // the text is non-empty.
-pub fn txTruncate(s: str, max: i64) -> str {
+pub fn txTruncate(s: &str, max: i64) -> str {
     if max <= 0 {
         return ""
     }
     if len(s) <= max {
-        return s + ""
+        return s.clone()
     }
     if max == 1 {
         return "…"
@@ -178,56 +180,90 @@ pub fn txTruncate(s: str, max: i64) -> str {
 
 // Center text in width bytes with spaces (extra space goes
 // right). Text already at/over width is returned as-is.
-pub fn txCenter(s: str, width: i64) -> str {
+pub fn txCenter(s: &str, width: i64) -> str {
     val n: i64 = len(s)
     if n >= width {
-        return s + ""
+        return s.clone()
     }
     val left: i64 = (width - n) / 2
     val right: i64 = width - n - left
     return repeat(" ", left) + s + repeat(" ", right)
 }
 
+// The fill for txPadLeft/txPadRight: fill repeated and cut to
+// exactly need bytes; "" fill means spaces.
+fn _txPadFill(need: i64, fill: &str) -> str {
+    if len(fill) == 0 {
+        return repeat(" ", need)
+    }
+    val reps: i64 = (need + len(fill) - 1) / len(fill)
+    return substring(repeat(fill, reps), 0, need)
+}
+
+// Pad on the left to width bytes (right-align a column):
+// txPadLeft("42", 5) -> "   42", txPadLeft("42", 5, "0") ->
+// "00042". Multi-char fill repeats and truncates to fit
+// (txPadLeft("x", 5, "ab") -> "ababx"); "" fill pads spaces.
+// Text already at/over width is returned as-is.
+pub fn txPadLeft(s: &str, width: i64, fill: &str = " ") -> str {
+    val need: i64 = width - len(s)
+    if need <= 0 {
+        return s.clone()
+    }
+    return _txPadFill(need, fill) + s
+}
+
+// Pad on the right to width bytes (left-align a column):
+// txPadRight("kat", 6) -> "kat   ", txPadRight("kat", 6, ".")
+// -> "kat...". Same fill rules as txPadLeft.
+pub fn txPadRight(s: &str, width: i64, fill: &str = " ") -> str {
+    val need: i64 = width - len(s)
+    if need <= 0 {
+        return s.clone()
+    }
+    return s + _txPadFill(need, fill)
+}
+
 // Greedy word wrap to lines of at most width bytes. A word
 // longer than width gets its own line, unbroken. Whitespace
 // collapses like txWords; "" gives []. width < 1 gives the
 // text back as one line (or [] when empty).
-pub fn txWrap(s: str, width: i64) -> Vec<str> {
+pub fn txWrap(s: &str, width: i64) -> Vec<str> {
     if width < 1 {
         if len(s) == 0 {
             return []
         }
-        return [s + ""]
+        return [s.clone()]
     }
     val words: Vec<str> = txWords(s)
     var lines = []
     var cur: str = ""
     var i: i64 = 0
     while i < words.len() {
-        val word: str = words[i] + ""
+        val word: str = words[i].clone()
         if len(cur) == 0 {
             cur = word
         } else if len(cur) + 1 + len(word) <= width {
             cur = cur + " " + word
         } else {
-            lines.push(cur + "")
+            lines.push(cur.clone())
             cur = word
         }
         i += 1
     }
     if len(cur) > 0 {
-        lines.push(cur + "")
+        lines.push(cur.clone())
     }
     return lines
 }
 
 // Prefix every line with prefix (for nesting reports/logs).
 // A trailing newline stays a trailing newline; "" stays "".
-pub fn txIndent(s: str, prefix: str) -> str {
+pub fn txIndent(s: &str, prefix: &str) -> str {
     if len(s) == 0 {
-        return s + ""
+        return s.clone()
     }
-    val trailing: bool = endsWith(s + "", "\n")
+    val trailing: bool = endsWith(s, "\n")
     var lines: Vec<str> = split(s, "\n")
     if trailing && lines.len() > 0 {
         lines.truncate(lines.len() - 1)
@@ -238,8 +274,69 @@ pub fn txIndent(s: str, prefix: str) -> str {
         if i > 0 {
             b.add("\n")
         }
-        b.add(prefix + "")
-        b.add(lines[i] + "")
+        b.add(prefix)
+        b.add(lines[i])
+        i += 1
+    }
+    if trailing {
+        b.add("\n")
+    }
+    return b.build()
+}
+
+// Remove the leading whitespace every non-blank line shares
+// (the inverse of txIndent, for embedded help/template blocks
+// written at source indentation). The shared prefix is exact:
+// mixed tabs/spaces only lose the bytes they truly share.
+// Whitespace-only lines become "" and do not constrain the
+// prefix; a trailing newline stays a trailing newline and ""
+// stays "". A block whose lines share nothing is unchanged
+// apart from that blank-line cleanup.
+pub fn txDedent(s: &str) -> str {
+    if len(s) == 0 {
+        return s.clone()
+    }
+    val trailing: bool = endsWith(s, "\n")
+    var lines: Vec<str> = split(s, "\n")
+    if trailing && lines.len() > 0 {
+        lines.truncate(lines.len() - 1)
+    }
+    var common: str = ""
+    var have: bool = false
+    var i: i64 = 0
+    while i < lines.len() {
+        val line: str = lines[i].clone()
+        var k: i64 = 0
+        while k < len(line) && (byteAt(line, k) == 32 || byteAt(line, k) == 9) {
+            k += 1
+        }
+        if k < len(line) {
+            val indent: str = substring(line, 0, k)
+            if!have {
+                common = indent.clone()
+                have = true
+            } else {
+                while len(common) > 0 && !startsWith(indent, common) {
+                    common = substring(common, 0, len(common) - 1)
+                }
+            }
+        }
+        i += 1
+    }
+    var b: TextBuilder = TextBuilder.new()
+    i = 0
+    while i < lines.len() {
+        if i > 0 {
+            b.add("\n")
+        }
+        val line: str = lines[i].clone()
+        var k: i64 = 0
+        while k < len(line) && (byteAt(line, k) == 32 || byteAt(line, k) == 9) {
+            k += 1
+        }
+        if k < len(line) {
+            b.add(substring(line, len(common), len(line) - len(common)))
+        }
         i += 1
     }
     if trailing {
@@ -251,20 +348,265 @@ pub fn txIndent(s: str, prefix: str) -> str {
 // ---- affixes ----
 
 // Remove prefix when present, else return s unchanged.
-pub fn txStripPrefix(s: str, prefix: str) -> str {
-    if startsWith(s + "", prefix + "") {
+pub fn txStripPrefix(s: &str, prefix: &str) -> str {
+    if startsWith(s, prefix) {
         val pn: i64 = len(prefix)
         val sn: i64 = len(s)
         return substring(s, pn, sn - pn)
     }
-    return s
+    return s.clone()
 }
 
 // Remove suffix when present, else return s unchanged.
-pub fn txStripSuffix(s: str, suffix: str) -> str {
-    if endsWith(s + "", suffix + "") {
+pub fn txStripSuffix(s: &str, suffix: &str) -> str {
+    if endsWith(s, suffix) {
         val keep: i64 = len(s) - len(suffix)
         return substring(s, 0, keep)
     }
-    return s
+    return s.clone()
+}
+
+// Add prefix when missing, else return s unchanged. Idempotent:
+// txEnsurePrefix(txEnsurePrefix(s, p), p) == txEnsurePrefix(s, p).
+pub fn txEnsurePrefix(s: &str, prefix: &str) -> str {
+    if startsWith(s, prefix) {
+        return s.clone()
+    }
+    return prefix + s
+}
+
+// Add suffix when missing, else return s unchanged. Idempotent.
+pub fn txEnsureSuffix(s: &str, suffix: &str) -> str {
+    if endsWith(s, suffix) {
+        return s.clone()
+    }
+    return s + suffix
+}
+
+// ---- did-you-mean ----
+
+// Levenshtein edit distance: how many single-byte inserts,
+// deletes or substitutions turn a into b. Equal strings are 0,
+// "" vs "kat" is 3, "kitten" vs "sitting" is 3. Byte-wise like
+// the rest of this package, so a multi-byte character counts
+// per byte.
+pub fn txEditDistance(a: &str, b: &str) -> i64 {
+    val an: i64 = len(a)
+    val bn: i64 = len(b)
+    if an == 0 {
+        return bn
+    }
+    if bn == 0 {
+        return an
+    }
+    // prev[j] = distance from a[..i] to b[..j]; one row at a time.
+    var prev: Vec<i64> = []
+    var j: i64 = 0
+    while j <= bn {
+        prev.push(j)
+        j += 1
+    }
+    var i: i64 = 1
+    while i <= an {
+        var cur: Vec<i64> = [i]
+        j = 1
+        while j <= bn {
+            val cost: i64 = if byteAt(a, i - 1) == byteAt(b, j - 1) {
+                0
+            } else {
+                1
+            }
+            var best: i64 = prev[j] + 1
+            if cur[j - 1] + 1 < best {
+                best = cur[j - 1] + 1
+            }
+            if prev[j - 1] + cost < best {
+                best = prev[j - 1] + cost
+            }
+            cur.push(best)
+            j += 1
+        }
+        prev = cur
+        i += 1
+    }
+    return prev[bn]
+}
+
+// The option closest to input by txEditDistance — the
+// did-you-mean pick: txClosest(&["build", "run"], "biuld")
+// is Some("build"). First option wins a tie, an exact match
+// returns itself, and no options gives None. There is no
+// distance cutoff: filter with txEditDistance when a far-off
+// suggestion would be worse than none.
+pub fn txClosest(options: &Vec<str>, input: &str) -> Option<str> {
+    if options.len() == 0 {
+        return None
+    }
+    var bestAt: i64 = 0
+    var bestDist: i64 = txEditDistance(options[0], input)
+    var i: i64 = 1
+    while i < options.len() {
+        val d: i64 = txEditDistance(options[i], input)
+        if d < bestDist {
+            bestDist = d
+            bestAt = i
+        }
+        i += 1
+    }
+    return Some(options[bestAt].clone())
+}
+
+// ---- case-insensitive search ----
+
+fn _txFold(b: i64) -> i64 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+// Byte index of the first ASCII case-insensitive match of
+// needle in s, or -1: txIndexIgnoreCase("Hello Kat", "kat")
+// is 6. An empty needle matches at 0. Only A-Z/a-z fold;
+// every other byte (including non-ASCII) must match exactly,
+// so this is for commands, headers and search boxes, not
+// full Unicode caseless matching.
+pub fn txIndexIgnoreCase(s: &str, needle: &str) -> i64 {
+    val sn: i64 = len(s)
+    val nn: i64 = len(needle)
+    if nn == 0 {
+        return 0
+    }
+    if nn > sn {
+        return -1
+    }
+    var i: i64 = 0
+    while i + nn <= sn {
+        var j: i64 = 0
+        var same: bool = true
+        while j < nn {
+            if _txFold(byteAt(s, i + j)) != _txFold(byteAt(needle, j)) {
+                same = false
+                break
+            }
+            j += 1
+        }
+        if same {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// ASCII case-insensitive contains:
+// txContainsIgnoreCase("Content-Type: text", "content-type")
+// is true. Empty needle is true, like contains.
+pub fn txContainsIgnoreCase(s: &str, needle: &str) -> bool {
+    return txIndexIgnoreCase(s, needle) >= 0
+}
+
+// ---- identifier case conversion ----
+
+fn _txIsUpper(b: i64) -> bool {
+    return b >= 65 && b <= 90
+}
+fn _txIsLower(b: i64) -> bool {
+    return b >= 97 && b <= 122
+}
+fn _txIsDigit(b: i64) -> bool {
+    return b >= 48 && b <= 57
+}
+fn _txIsAlnum(b: i64) -> bool {
+    return _txIsUpper(b) || _txIsLower(b) || _txIsDigit(b)
+}
+
+// Words for case conversion, lowercased: splits on runs of
+// non-alphanumeric bytes, on camel humps ("katWorld" ->
+// kat, world), and on the acronym boundary ("HTTPServer" ->
+// http, server). Digits stay attached to their word
+// ("sha256Hash" -> sha256, hash). Non-ASCII bytes are
+// separators, like txSlug.
+fn _txCaseWords(s: &str) -> Vec<str> {
+    var out: Vec<str> = []
+    val n: i64 = len(s)
+    var start: i64 = -1
+    var i: i64 = 0
+    while i < n {
+        val c: i64 = byteAt(s, i)
+        if!_txIsAlnum(c) {
+            if start >= 0 {
+                out.push(toLower(substring(s, start, i - start)))
+                start = -1
+            }
+            i += 1
+            continue
+        }
+        if start < 0 {
+            start = i
+            i += 1
+            continue
+        }
+        val prev: i64 = byteAt(s, i - 1)
+        var boundary: bool = false
+        if _txIsUpper(c) && (_txIsLower(prev) || _txIsDigit(prev)) {
+            boundary = true
+        }
+        if _txIsUpper(c) && _txIsUpper(prev) && i + 1 < n && _txIsLower(byteAt(s, i + 1)) {
+            boundary = true
+        }
+        if boundary {
+            out.push(toLower(substring(s, start, i - start)))
+            start = i
+        }
+        i += 1
+    }
+    if start >= 0 {
+        out.push(toLower(substring(s, start, n - start)))
+    }
+    return out
+}
+
+// camelCase: txCamel("kat world") is "katWorld", and
+// txCamel("HTTPServer") is "httpServer". "" and
+// separator-only input give "".
+pub fn txCamel(s: &str) -> str {
+    val words: Vec<str> = _txCaseWords(s)
+    var out: Vec<str> = []
+    var i: i64 = 0
+    while i < words.len() {
+        if i == 0 {
+            out.push(words[i].clone())
+        } else {
+            out.push(txCapitalize(words[i]))
+        }
+        i += 1
+    }
+    return out.join("")
+}
+
+// PascalCase: txPascal("kat world") is "KatWorld".
+pub fn txPascal(s: &str) -> str {
+    val words: Vec<str> = _txCaseWords(s)
+    var out: Vec<str> = []
+    var i: i64 = 0
+    while i < words.len() {
+        out.push(txCapitalize(words[i]))
+        i += 1
+    }
+    return out.join("")
+}
+
+// snake_case: txSnake("katWorld") is "kat_world",
+// txSnake("HTTPServer") is "http_server".
+pub fn txSnake(s: &str) -> str {
+    return _txCaseWords(s).join("_")
+}
+
+// kebab-case: txKebab("katWorld") is "kat-world". Unlike
+// txSlug it understands camel humps and acronyms, so
+// txKebab("HTTPServer") is "http-server" where txSlug
+// gives "httpserver".
+pub fn txKebab(s: &str) -> str {
+    return _txCaseWords(s).join("-")
 }

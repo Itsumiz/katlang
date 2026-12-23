@@ -45,7 +45,7 @@ fn mylib_version() -> str = mylib::version_cstr
 - Exceptions never cross the boundary: shim functions are
   try/catch-wrapped; a throw prints to stderr and returns zero/null.
 - Handles are opaque `i64` pointers; freeing is manual (`defer`).
-- Returned `str` lives in a thread-local buffer — concat (`+ ""`)
+- Returned `str` lives in a thread-local buffer — `.clone()` it
   to keep your own copy past the next call.
 - No callbacks into Kat, no struct-by-value, no iterators/references.
   Wrap the slice of the API you actually need; that's the C++ way too.
