@@ -1,0 +1,12 @@
+#strict
+fn f(a: &mut Vec<str>, b: &mut Vec<str>) {
+  val e = a.get(0)
+  b.set(0, repeat("zz", 4))
+  println(e)
+}
+fn main() {
+  var xs: Vec<str> = Vec.new()
+  xs.push(repeat("xy", 4))
+  val r = &mut xs
+  f(r, r)
+}

@@ -1,0 +1,9 @@
+#strict
+struct Box { r: &str }
+fn make() -> Box {
+  var s = repeat("xy", 4)
+  var bs: Vec<Box> = Vec.new()
+  bs.push(Box { r: &s })
+  return bs.pop()
+}
+fn main() { val b = make(); println(b.r) }

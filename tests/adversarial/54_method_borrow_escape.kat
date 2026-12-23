@@ -1,0 +1,12 @@
+#strict
+struct P { s: str }
+impl P { fn name(self) -> &str { return &self.s } }
+fn main() {
+  var dummy = "init"
+  var r: &str = &dummy
+  {
+    var p = P { s: repeat("xy", 4) }
+    r = p.name()
+  }
+  println(r)
+}

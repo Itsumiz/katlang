@@ -1,0 +1,8 @@
+#strict
+struct P { x: i64 }
+fn f(a: &mut i64, b: &mut i64) { a += 1; b += 10; println(a); println(b) }
+fn main() {
+  var p = P { x: 1 }
+  f(&mut p.x, &mut p.x)
+  println(p.x)
+}

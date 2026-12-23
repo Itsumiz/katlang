@@ -1,0 +1,11 @@
+#strict
+fn idm(x: &mut Vec<str>) -> &mut Vec<str> { return x }
+fn main() {
+  var xs: Vec<str> = Vec.new()
+  xs.push(repeat("xy", 4))
+  val r = idm(&mut xs)
+  val q = r
+  val e = r.get(0)
+  q.set(0, repeat("zz", 4))
+  println(e)
+}

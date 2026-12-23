@@ -1,0 +1,10 @@
+#strict
+fn main() {
+  var xs: Vec<str> = Vec.new()
+  xs.push("orig" + "inal")
+  val r = &mut xs
+  val q = r
+  val e = r.get(0)
+  for i in 0..20 { q.push("fill" + "er") }
+  println(e)
+}

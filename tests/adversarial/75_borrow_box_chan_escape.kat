@@ -1,0 +1,10 @@
+#strict
+struct Box { r: &str }
+fn main() {
+  val ch = chan<Box>(1)
+  {
+    var s = repeat("xy", 4)
+    ch.send(Box { r: &s })
+  }
+  println(ch.recv().r)
+}

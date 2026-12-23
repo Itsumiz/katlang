@@ -1,0 +1,10 @@
+#strict
+struct Box { r: &str }
+fn main() {
+  var bs: Vec<Box> = Vec.new()
+  {
+    var s = repeat("xy", 4)
+    bs.push(Box { r: &s })
+  }
+  println(bs.get(0).r)
+}

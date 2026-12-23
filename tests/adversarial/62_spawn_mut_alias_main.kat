@@ -1,0 +1,9 @@
+#strict
+fn main() {
+  var xs: Vec<i64> = Vec.new()
+  val r = &mut xs
+  spawn { for i in 0..2000 { r.push(i) } }
+  for i in 0..2000 { r.push(i) }
+  sleepMs(200)
+  println(r.len())
+}

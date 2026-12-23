@@ -1,0 +1,10 @@
+#strict
+fn main() {
+  {
+    var s = repeat("xy", 4)
+    val r = &s
+    spawn { sleepMs(50); println(r) }
+  }
+  sleepMs(150)
+  println("done")
+}

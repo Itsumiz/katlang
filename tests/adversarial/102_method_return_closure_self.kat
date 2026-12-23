@@ -1,0 +1,11 @@
+#strict
+struct P { s: str }
+impl P { fn make(self) -> fn(i64) -> str { return |x: i64| self.s + "!" } }
+fn main() {
+  var f = |x: i64| "hi"
+  {
+    var p = P { s: repeat("xy", 4) }
+    f = p.make()
+  }
+  println(f(1))
+}

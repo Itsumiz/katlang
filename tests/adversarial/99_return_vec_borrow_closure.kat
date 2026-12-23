@@ -1,0 +1,8 @@
+#strict
+fn make() -> Vec<fn(i64) -> str> {
+  var s = repeat("xy", 4)
+  var fs: Vec<fn(i64) -> str> = Vec.new()
+  fs.push(|x: i64| s + "!")
+  return fs
+}
+fn main() { val fs = make(); println(fs.get(0)(1)) }

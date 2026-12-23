@@ -1,0 +1,14 @@
+#strict
+fn evil(xs: &mut Vec<i64>) {
+  val q = xs
+  val ys = xs.filter(|x| {
+    for i in 0..20 { q.push(i) }
+    return true
+  })
+  println(ys.len())
+}
+fn main() {
+  var xs: Vec<i64> = Vec.new()
+  for i in 0..8 { xs.push(i) }
+  evil(&mut xs)
+}

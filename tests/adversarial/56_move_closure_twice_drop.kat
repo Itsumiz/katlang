@@ -1,0 +1,8 @@
+#strict
+fn main() {
+  var s = repeat("xy", 4)
+  val f = move |x: i64| s
+  { val a = f(1); println(a) }
+  val b = f(2)
+  println(b)
+}

@@ -1,0 +1,8 @@
+#strict
+struct P { s: str, n: i64 }
+fn take(s: str) { println(s) }
+fn main() {
+  val p = P { s: "x" + "y", n: 1 }
+  take(p.s)
+  println(p.s)
+}

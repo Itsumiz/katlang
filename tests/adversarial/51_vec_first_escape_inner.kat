@@ -1,0 +1,11 @@
+#strict
+fn main() {
+  var dummy = "init"
+  var r: &str = &dummy
+  {
+    var xs: Vec<str> = Vec.new()
+    xs.push(repeat("xy", 4))
+    r = xs.first()
+  }
+  println(r)
+}

@@ -1,0 +1,9 @@
+#strict
+fn main() {
+  var xs: Vec<str> = Vec.new()
+  xs.push(repeat("xy", 4))
+  val r = xs.first()
+  defer println(r)
+  xs.set(0, repeat("zz", 4))
+  println("body")
+}

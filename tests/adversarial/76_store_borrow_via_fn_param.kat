@@ -1,0 +1,11 @@
+#strict
+struct Box { r: &str }
+fn store(bs: &mut Vec<Box>, r: &str) { bs.push(Box { r: r }) }
+fn main() {
+  var bs: Vec<Box> = Vec.new()
+  {
+    var s = repeat("xy", 4)
+    store(&mut bs, &s)
+  }
+  println(bs.get(0).r)
+}

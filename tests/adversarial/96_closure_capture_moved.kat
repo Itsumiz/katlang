@@ -1,0 +1,8 @@
+#strict
+fn take(s: str) { println(s) }
+fn main() {
+  var s = repeat("xy", 4)
+  take(s)
+  val f = |x: i64| s + "!"
+  println(f(1))
+}

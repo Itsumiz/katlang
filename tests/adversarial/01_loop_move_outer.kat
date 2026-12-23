@@ -1,0 +1,6 @@
+#strict
+fn take(s: str) { println(s) }
+fn main() {
+  var s = "x" + "y"
+  for i in 0..2 { take(s) }
+}

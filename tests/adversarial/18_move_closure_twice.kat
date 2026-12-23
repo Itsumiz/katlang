@@ -1,0 +1,9 @@
+#strict
+fn main() {
+  var s = "x" + "y"
+  val f = move |x: i64| s
+  val a = f(1)
+  val b = f(2)
+  println(a)
+  println(b)
+}

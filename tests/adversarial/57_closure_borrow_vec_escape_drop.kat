@@ -1,0 +1,9 @@
+#strict
+fn main() {
+  var fs: Vec<fn(i64) -> str> = Vec.new()
+  {
+    var s = repeat("xy", 4)
+    fs.push(|x: i64| s + "!")
+  }
+  println(fs.get(0)(1))
+}
