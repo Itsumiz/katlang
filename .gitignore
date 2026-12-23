@@ -1,0 +1,5 @@
+fib_kat
+fib_c
+__pycache__/
+*.wasm
+bench/out/

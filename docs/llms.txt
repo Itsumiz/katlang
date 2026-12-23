@@ -1,0 +1,105 @@
+# Kat programming language
+
+> Kat is a small, fast programming language. First line of every file
+> declares the memory model: `#strict` (ownership + borrow checker +
+> RAII drops, no GC) or `#nonstrict` (garbage collected). Gradual
+> strictness: start #nonstrict, tighten file by file; interop is
+> one-way (#nonstrict may import #strict, never the reverse).
+> Compiles to native binaries and WebAssembly. Status: working
+> prototype, not production-ready. Spec: ../SPEC.md, invariants:
+> ../INVARIANTS.md, boundary: INTEROP.md.
+> Docs version: katc 0.2.0, 2026-12-23.
+
+## For AI tools
+
+- Complete language reference (one file): llms-full.txt
+- How to write Kat as an AI (workflow, common mistakes): AI-GUIDE.md
+- Small complete recipes: cookbook.md
+- Compiler loop: `katc check file.kat --json` -> fix by error
+  code/hint at line/column -> `katc fmt file.kat --write` ->
+  `katc run file.kat`
+
+## The 30-second version
+
+```kat
+#strict
+fn greet(name: &str) {
+    println("hello {name}")
+}
+
+fn main() {
+    val who = "Kaity"
+    greet(who)
+    var total = 0
+    for i in 1..=10 { total += i }
+    println("sum = {total}")
+}
+```
+
+Rules that differ from other languages:
+- Line 1 is `#strict` or `#nonstrict`. Always. No default.
+- No semicolons (accepted, formatter removes them). No `:=`.
+- `val` immutable, `var` mutable. Every declaration has an initializer.
+- Builtins are camelCase: `readFile`, `httpGet`, `sleepMs`.
+  Snake_case gets a pointed "did you mean" error.
+- Call sites auto-borrow `&T` parameters; `&mut` stays explicit.
+  `&T` copies; `&mut T` MOVES (aliasing a mutable borrow is rejected).
+- #strict RAII: owned values drop deterministically at scope exit
+  (every path incl. `?`); `allocLive()` = live allocations (leak check).
+  Mixed program (any #nonstrict file): GC owns boundary allocations,
+  drop glue off. All-#strict binary: zero GC symbols.
+- Option<T>/Result<T,E> + `?`, both modes. Safe access `e?.a.b(c)`
+  (Option only): chain+args run only on Some, yields Option, flattens
+  a nullable chain end; `e?.x else dflt` for the fallback.
+  Combinators: isSome/isNone/
+  isOk/isErr/unwrap/expect("msg")/unwrapOr(default)/map(|v| ...)/
+  unwrapOrElse (lazy; Result closure gets error)/mapErr/andThen
+  (same family)/okOr/okOrElse (Option->Result)/withContext (str err).
+- Default parameters: `fn greet(name: str, punct: str = "!")`,
+  call `greet("kaity")`. Trailing only; evaluated fresh per call in
+  the defining file (earlier params/private helpers usable). Methods
+  and generic fns too; borrow/extern/trait/self take no default.
+- Named arguments: `f(b: 2, a: 1)`, `Point(y: 2, x: 1)`. User
+  fns/methods/assoc/trait/struct ctors only; positional first;
+  trailing defaults omittable, not skippable; argument
+  evaluation order unspecified. Builtins/closures positional.
+- Mutex<T>: `val m = mutex<i64>(0)`; scoped `m.lock { data => ... }`
+  lends &mut T, unlocks every exit, returns closure value. No guards.
+- Closures: plain fn(T)->U copies (refcounted env, storable);
+  borrow-capture closure (fnborrow) is local-only, cannot escape;
+  move |x| ... (fnmove) captures by move, call-once, never copies.
+  spawn requires fnmove; works in #strict and #nonstrict.
+- Conditions must be `bool`. No truthy values. Only implicit
+  conversion is `i64 -> f64`.
+- Keywords: fn val var if else for while match enum struct impl
+  spawn chan select defer return break continue import extern
+  true false (plus in, move, parallel in statement position).
+
+## Implemented today
+
+Generics (monomorphized, trait bounds), Vec<T>/Map<K,V>, methods
+(impl), traits (Eq/Ord/Hash/Display/From/Error, Send/Sync markers;
+fn values are not Send/Sync yet), pub visibility, T? = Option<T>,
+closures, enums with payloads, match (statement + expression),
+Option/Result/? + combinators, RAII drop + allocLive(), scoped
+Mutex<T>/RwLock<T>, one-way gradual-strictness interop, pipe |>, trailing
+lambdas, REPL, threads (spawn/chan/select/parallel for/AtomicI64,
+both modes; thread-safe GC in #nonstrict), multi-file import, defer,
+C FFI (extern fn), C++ interop (katbind), katpkg package manager,
+native + WASM targets, LLVM backend beside the default C99 backend,
+LSP (kat_lsp.py), pointed diagnostics with stable error codes (incl.
+E_TRY, E_THREAD, E_IMPORT, E_GENERIC, E_FFI, E_GC, E_ICE_CODEGEN)
++ --json, formatter.
+
+Starter packages (katpkg add <name>, import
+"kat_modules/<name>/<name>.kat"; recipes in cookbook.md): http
+(router, res.json, keep-alive/chunked/timeouts, single-threaded),
+json (value type, parse/encode), fs, text (TextBuilder), collections,
+csv, mathx. katcord/katgui exist but are feature-frozen.
+
+## Roadmap (NOT implemented — do not write code using these)
+
+comptime, namespaces as the only import form (flat + selective
+imports work today), fn values Send/Sync (gates spawn-per-connection
+HTTP), concurrent GC marking (today: generational + incremental
+mark-sweep, bounded slices), WASI stdlib, self-hosting.

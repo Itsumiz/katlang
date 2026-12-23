@@ -1,0 +1,1058 @@
+# Kat — complete language reference for AI tools
+# katc 0.2.0, 2026-12-24. Working prototype, not production-ready.
+# Everything below is IMPLEMENTED unless marked ROADMAP.
+# Compiler: katc.py transpiles Kat to C99, invokes clang/gcc -O3.
+# Native binaries: libc/libm only, no interpreter at runtime.
+# WASM: clang --target=wasm32 -nostdlib, exports main + memory,
+# imports env.kat_write(ptr,len) for output, 1 MiB heap.
+
+## 1. File structure
+
+Line 1 declares the memory model. This is Kat's signature.
+
+    #strict      // ownership + borrow checker, NO garbage collector
+    #nonstrict   // garbage collected, aliasing allowed
+
+- #strict: owned values move; use-after-move is a compile error;
+  deterministic RAII drops at scope exit (every path incl. ?);
+  zero GC code in an all-#strict binary. allocLive() reports live
+  registered allocations (leak check: owned locals return it to
+  baseline; live Mutex/Chan handles stay counted).
+- #nonstrict: generational + incremental mark-sweep GC (the
+  Purr Collector): per-thread TLAB bump allocation, minor
+  collections over a 256 KiB nursery (KAT_GC_THRESHOLD env)
+  marking only young objects from precise shadow roots + bounded
+  conservative stack scan + dirty cards (write barrier in
+  #nonstrict codegen only), tenure-in-place promotion, major
+  marking in bounded stop-the-world slices + incremental sweep.
+  Objects never move. Concurrent marking is ROADMAP.
+  Type checks still fully on. GC is thread-safe:
+  spawn/parallel for/chan work in #nonstrict, Go-style.
+- Gradual strictness, one-way interop: #nonstrict may import
+  #strict files (start loose, tighten file by file); #strict
+  importing #nonstrict is E_IMPORT. No directive = inherit
+  importer's mode. Each fn checked under its own file's directive.
+  Mixed program: GC linked, owns boundary allocations, strict RAII
+  drop glue disabled (never free under #nonstrict aliasing).
+  Spec: ../SPEC.md, invariants: ../INVARIANTS.md, INTEROP.md.
+
+Entry point: fn main() — required, no parameters, void/i64 return,
+or fallible fn main() ! E / -> i64/bool/f64 ! E (Ok is the exit
+code; str/aggregate Ok is E_MAIN, slice 49).
+Read CLI args with argCount() / arg(i) / args().
+
+## 2. Syntax essentials
+
+- Statements end at newline. Semicolons accepted, formatter removes.
+- `:=` is a pointed error. Use val/var.
+- val x = 5            // immutable, type inferred
+- var y: i64 = 10      // mutable, annotated
+- Every declaration needs an initializer. No uninitialized values.
+- Comments: // line, /* block */
+- String interpolation: "hello {name}, sum {a + b}"
+  (i64/f64/bool/str expressions)
+- String concat with +, s += t. Equality == by content.
+  Ordering < <= > >= byte-wise lexicographic.
+- Conditions must be bool. No truthiness.
+- Only implicit conversion: i64 -> f64. Compound assignment never
+  narrows (x += 1.5 on i64 is a type error).
+- Keywords: fn val var if else for while match enum struct impl
+  spawn chan select defer return break continue import extern
+  true false. Plus in/move/parallel in statement position.
+  Keywords cannot be names. Builtins are camelCase, always.
+
+## 3. Types
+
+i64, f64, bool, str, void (return type only), structs, enums
+(unit + one-payload variants), fixed arrays [T; N], references
+&T / &mut T, generic types Pair<A, B>, Vec<T>, Map<K, V>,
+Chan<T>, Option<T>, Result<T, E>, Mutex<T>, function types
+fn(T) -> U, AtomicI64.
+Traits + generic bounds exist; pub visibility: see §10. No null — use Option<T>.
+Type aliases: `type Scores = Map<str, i64>`, `type PairOf<T> = Pair<T, T>`
+-- exactly the target type, usable everywhere it is (annotations,
+fields, payloads, generic args, borrows, bounds, Scores.new(),
+PairOf { a: 1, b: 2 }); pub type crosses modules; cycles/unknown
+targets/wrong arity are errors; impl the target, not the alias.
+Consts: `const LIMIT: i64 = 10`, `pub const GREETING: str = "hi"`
+-- compile-time i64/f64/bool/str values (annotation required, alias
+types ok). Initializer: literals, other consts (forward refs ok),
+unary -/!/~, binary arithmetic/comparison/logical/bitwise ops,
+str + str, interpolation of consts. Calls/locals/Vec/struct
+literals are E_CONST. Folds to a literal at every use: expressions,
+array sizes [i64; LIMIT] / [i64; lib.LIMIT], match patterns
+(LIMIT =>, -LIMIT =>; f64 consts are not patterns). Overflow,
+div-by-zero, shift outside 0..=63, non-finite f64, cycles:
+E_CONST compile errors (runtime i64 wraps; consts may not).
+pub const crosses modules (lib.LIMIT); private = E_VIS. Locals
+shadow consts; assigning to a const is E_IMMUTABLE; `const` is
+contextual, still usable as a name.
+Copy: scalars, &T, Chan/Mutex/AtomicI64/AtomicBool handles, all-copy enums,
+Option/Result of copy payloads, plain fn values. Move: str,
+structs, arrays, owned-payload enums, Vec/Map, &mut T (aliasing a
+mutable borrow is rejected), fnmove closures.
+
+Literals: 42, 0xFF, 0b1010, 0o17, 1_000_000, 1.5, 1e3, 1.5e-2,
+true, false, "text", escapes \n \t \r \0 \\ \" \' \xHH \uXXXX
+\u{1F380}. Unknown escape is a compile error.
+
+Arithmetic: i64 + - * unary- wrap modulo 2^64. / and % by zero
+panic (exit 101, trap on WASM). Bitwise & | ^ << >> ~ i64 only;
+shift count outside 0..=63 panics. f64 is IEEE (1.0/0.0 = inf).
+Precedence Go-style: & << >> bind with *, | ^ bind with +.
+x++ / x-- postfix statements only, no value. a--b lexes as a-- b;
+write a - -b.
+Array/Vec indexing bounds-checked. Located panics (slice 64,
+both backends, byte-identical, exit 101): div/mod by zero,
+INT64_MIN/-1, bad shift, array/Vec index OOB, Map index on a
+missing key, unwrap/expect of None/Err, and panic(msg) print
+"kat: panic: <file>:<line>: <msg>" naming the exact Kat site
+(imported files included). Located method panics (slice 65,
+both backends): Vec.get/set/pop/first/last/insert/remove/
+swapRemove/swap and Map.get carry the call site the same way.
+Located channel/lock panics (slice 66, both backends):
+send/recv on a closed channel, negative/huge chan capacity,
+select all-closed, and held-lock misuse carry the call site
+too; runtime-internal done channels stay bare. Located
+string-size panics (slice 67, both backends): the 256MiB
+replace/repeat/padStart/padEnd ceilings carry the call site
+the same way. Located assert (slice 68, both backends):
+failed assert = `kat: panic: <file>:<line>: assertion
+failed[: msg]`, exit 101.
+
+## 4. Functions, structs, enums, methods, closures
+
+    fn add(a: i64, b: i64) -> i64 => a + b   // expression body (slice 86)
+    fn greet(name: &str) { println("hello {name}") }
+    // => works on plain/impl/trait/generic/fallible fns; void fn
+    // takes a void expr or assignment (fn bump(&mut self) =>
+    // self.x += 1). Desugars to a block returning the expression.
+
+    struct Point { x: i64, y: i64 }
+    val p = Point { x: 3, y: 4 }
+    struct Cfg { port: i64 = 8080, host: str = "localhost" }
+    val cfg = Cfg { port: 80 }  // field defaults (slice 87):
+    // Cfg {}, Cfg(), Cfg(80), Cfg(port: 80) all work; default
+    // evaluated fresh per construction in the defining file's
+    // scope (owned defaults never shared); borrow fields take
+    // no default (E_BORROW); omitting a bare field is E_STRUCT.
+
+    impl Point {
+        fn dist2(self) -> i64 { return self.x * self.x + self.y * self.y }
+        fn moveBy(&mut self, dx: i64) { self.x += dx }
+        fn origin() -> Point { return Point { x: 0, y: 0 } }
+    }
+    // p.dist2()  auto-borrows self; Point.origin() associated fn
+    // move self consumes the value.
+
+    enum Color { Red, Green, Blue }
+    enum Shape { Circle(f64), Rect(f64), None }
+    val c = Color.Red
+    val s = Shape.Circle(1.5)
+    // One payload per variant; several values -> struct payload.
+    // Payloads are owned values, never references.
+
+    val add = |x: i64| x + 1
+    fn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x) }
+    println(apply(|x| x * 2, 21))
+    // Closures capture copy values by copy, owned values by
+    // immutable borrow in #strict (loan tracked; returning a
+    // closure borrowing a local is an error).
+    // move |x| expr captures owned values by move.
+    // Three kinds: plain fn(T)->U copies (refcounted env, storable,
+    // returnable); borrow-capture closure = fnborrow(T)->U in
+    // diagnostics, LOCAL-ONLY (cannot store/return/pass as fn,
+    // E_BORROW); move closure = fnmove(T)->U, CALL-ONCE, never
+    // copies (reuse E_MOVE). spawn requires fnmove() -> void.
+
+Structs may hold later-declared structs, arrays of structs, &Self.
+Containing itself by value = infinite-size compile error.
+Struct/array deep value equality with == (fieldwise; a type
+containing a reference anywhere has no value equality).
+Enum equality: tag then payload. Ordering: declaration order,
+then payload. println/strOf: Green, Circle(1.5).
+
+## 5. Generics, Vec, Map
+
+    fn maxOf<T>(a: T, b: T) -> T { if a > b { return a } return b }
+    struct Pair<A, B> { first: A, second: B }
+    impl Pair<A, B> { fn describe(self) -> str { return "pair" } }
+
+Monomorphized: each concrete instantiation checked/emitted once.
+Type args inferred or explicit: id<i64>(7), Pair<i64, str> { ... }.
+Inference sees through constructors (slice 61): has(Some("x")) infers
+T=str; None/Err/[] args defer until a sibling pins T
+(unwrapOr(Err("e"), 9), pick(None, 42)); expected return type pins
+(val o: Option<i64> = first([])); generic struct fields likewise.
+Unpinnable (has(None)) is pointed E_GENERIC.
+Operations on T record requirements (ordered/equatable/printable/
+addable/copy) verified per instantiation, E_GENERIC diagnostic.
+
+    var xs = []            // Vec<i64> inferred from push (slice 85)
+    xs.push(1)
+    xs.push(2)
+    println(xs.len())       // also: pop get set isEmpty clear sort
+                            // shuffle reverse map filter contains
+                            // indexOf insert remove first last
+    println(xs[0])          // indexing read/write, bounds-checked
+    for x in xs { println(x) }
+    val doubled = xs.map(|x| x * 2)
+    val big = xs.filter(|x| x > 1)
+    val hasBig = xs.any(|x| x > 100)  // all/count too; any/all short-circuit,
+                                      // owned elements lent as &T
+    val firstBig = xs.find(|x| x > 100)  // Option<T> (copy/str; str deep-copied)
+    val lastBig = xs.rfind(|x| x > 100)  // Option<T> last match, scans from the end
+    val bigAt = xs.position(|x| x > 100) // Option<i64> first match, any element type
+    val lastBigAt = xs.rposition(|x| x > 100) // Option<i64> last match, scans from the end
+    val insAt = xs.partitionPoint(|x| x < 100) // i64 first index predicate turns false, binary search; predicate true...true false...false
+    val lo = xs.min()        // Option<T> i64/f64/str, None empty; also max()
+    val total = xs.sum()     // i64/f64, 0 when empty; product() 1 when empty
+    val csv = words.join(",") // Vec<str> -> str, one allocation
+    val folded = xs.fold(0, |acc, x| acc + x) // acc type = init type;
+                                      // init moves in, owned elems lent &T
+    xs.dedup()                // consecutive dups removed in place;
+                              // sort() first for all; scalar/str
+    xs.retain(|x| x > 0)      // in-place filter, any element type;
+    xs.forEach(|x| { println(x) })  // void block per element, owned lent &T
+                              // removed dropped in #strict
+    val sorted = xs.isSorted() // non-decreasing, sort() order;
+                              // f64 order total: NaN greatest
+                              // (sorts last; direct < is IEEE)
+    val at = xs.binarySearch(2) // Option<i64> leftmost, None absent;
+                              // Vec must be sorted; scalar/str
+    xs.swap(0, 2)             // exchange two elements in place, any
+                              // element type; OOB panics, needs var
+    xs.extend(ys)             // append all of ys; ys moves in, any
+                              // element type; needs var
+    xs.truncate(2)            // keep first n in place, tail dropped;
+                              // n clamped 0..len; any element type
+    val isPre = xs.startsWith([1, 2]) // prefix vs Vec<T>, borrowed;
+                              // empty true, longer false; endsWith mirrors
+    val copy = xs.clone()     // fresh owned Vec<T>, independent;
+                              // copy/str elems, str deep-copied
+    val lastAt = xs.lastIndexOf(2) // last match, -1 absent;
+                              // scalar/str (indexOf = first)
+    val twos = xs.countOf(2)  // how many elements equal 2,
+                              // 0 absent; scalar/str
+    xs.sortBy(|p| p.score)    // stable sort by key (computed once
+                              // per elem); i64/f64/bool/str key,
+                              // any elem type; needs var
+    val best = xs.maxBy(|x| x) // Option<T> extremum by key, one
+                              // pass; minBy mirrors, first wins
+    val keySum = xs.sumBy(|x| x * x) // i64/f64 key summed, 0 empty;
+                              // any element type
+    val keyProd = xs.productBy(|x| x + 1) // i64/f64 key multiplied,
+                              // 1 empty; any element type
+    val mean = xs.avg()       // Option<f64> mean, None empty;
+                              // incremental, no sum overflow
+    val keyMean = xs.avgBy(|x| x * x) // Option<f64> mean of key,
+                              // None empty; any element type
+    val spread = xs.variance() // Option<f64> population variance
+                              // (divide-by-n), None empty,
+                              // 0.0 singleton; Welford one-pass
+    val sd = xs.stddev()      // Option<f64> population stddev
+    val keySd = xs.stddevBy(|x| x * x) // stddev of key, any elems
+                              // (varianceBy mirrors)
+    val sSpread = xs.sampleVariance() // Option<f64> sample variance
+                              // (divide by n-1), None if <2 elems
+    val sSd = xs.sampleStddev() // Option<f64> sample stddev, None <2
+    val keySSd = xs.sampleStddevBy(|x| x * x) // sample stddev of key,
+                              // any elems (sampleVarianceBy mirrors)
+    val skew = xs.skewness()  // Option<f64> population skewness
+                              // m3/m2^1.5, None empty, 0.0 const
+    val keySkew = xs.skewnessBy(|x| x * x) // skewness of key
+    val kurt = xs.kurtosis()  // Option<f64> excess kurtosis
+                              // m4/m2^2-3, None empty, 0.0 const
+    val keyKurt = xs.kurtosisBy(|x| x * x) // kurtosis of key
+    val geo = xs.geometricMean() // Option<f64> geometric mean
+                              // exp(mean(log x)), None empty,
+                              // zero 0.0, negative/NaN NaN
+    val keyGeo = xs.geometricMeanBy(|x| x * x) // of key
+    val harm = xs.harmonicMean() // Option<f64> harmonic mean
+                              // n/sum(1/x), None empty, zero 0.0
+    val keyHarm = xs.harmonicMeanBy(|x| x * x) // of key
+    val rms = xs.rms()       // Option<f64> root mean square
+                              // sqrt(mean(x^2)), None empty,
+                              // scaled: no square overflow
+    val keyRms = xs.rmsBy(|x| x * x) // of key
+    val med = xs.median()     // Option<f64> median, None empty;
+                              // receiver order untouched
+    val keyMed = xs.medianBy(|x| x * x) // median of key, any elems
+    val p90 = xs.quantile(0.9) // Option<f64> interpolated
+                              // quantile, None empty/bad q
+    val keyP90 = xs.quantileBy(0.9, |x| x * x) // of key
+    val iqr = xs.iqr()        // Option<f64> q3-q1, None empty
+    val keyIqr = xs.iqrBy(|x| x * x) // IQR of key, any elems
+    val mode = xs.mode()        // Option<f64> most frequent, ties smallest, None empty
+    val keyMode = xs.modeBy(|x| x * x) // mode of key, any elems
+    val mad = xs.mad()        // Option<f64> median abs deviation, None empty
+    val keyMad = xs.madBy(|x| x * x) // MAD of key, any elems
+    val range = xs.range()      // Option<f64> max - min, None empty
+    val keyRange = xs.rangeBy(|x| x * x) // range of key, any elems
+    val tm = xs.trimmedMean(0.1) // trimmed mean, drop floor(p*len)
+                              // each tail, None empty/bad p
+    val keyTm = xs.trimmedMeanBy(0.1, |x| x * x) // of key
+    val wm = xs.winsorizedMean(0.1) // winsorized mean, clamp
+                              // floor(p*len) each tail to nearest
+                              // kept value, None empty/bad p
+    val keyWm = xs.winsorizedMeanBy(0.1, |x| x * x) // of key
+    val cv = xs.coefficientOfVariation() // pop stddev/|mean|
+                              // ratio not percent, None empty,
+                              // 0.0 constant, inf zero-mean spread
+    val keyCv = xs.coefficientOfVariationBy(|x| x * x) // of key
+    val se = xs.standardError() // sample stddev/sqrt(len)
+                              // None below 2, 0.0 constant
+    val keySe = xs.standardErrorBy(|x| x * x) // of key
+    val mh = xs.midhinge() // (Q1+Q3)/2, None empty
+    val keyMh = xs.midhingeBy(|x| x * x) // of key
+    val tm = xs.trimean() // (Q1+2*median+Q3)/4, None empty
+    val keyTm = xs.trimeanBy(|x| x * x) // of key
+    val bs = xs.bowleySkewness() // ((Q3-med)-(med-Q1))/(Q3-Q1), None empty/Q3==Q1
+    val keyBs = xs.bowleySkewnessBy(|x| x * x) // of key
+    val ks = xs.kellySkewness() // ((P90-med)-(med-P10))/(P90-P10), None empty/P90==P10
+    val keyKs = xs.kellySkewnessBy(|x| x * x) // of key
+    val mr = xs.midrange() // min/2 + max/2, None empty
+    val keyMr = xs.midrangeBy(|x| x * x) // of key
+    val mad2 = xs.meanAbsoluteDeviation() // mean |x - mean|, None empty
+    val keyMad2 = xs.meanAbsoluteDeviationBy(|x| x * x) // of key
+    val gini = xs.giniCoefficient() // Gini in [0,(n-1)/n], None empty
+    val keyGini = xs.giniCoefficientBy(|x| x * x) // of key
+    val hhi = xs.herfindahlIndex() // Herfindahl in [1/n,1], None empty
+    val keyHhi = xs.herfindahlIndexBy(|x| x * x) // of key
+    val ent = xs.shannonEntropy() // Shannon entropy in nats, None empty
+    val keyEnt = xs.shannonEntropyBy(|x| x * x) // of key
+    val theil = xs.theilIndex() // Theil T in [0,ln n], None empty
+    val keyTheil = xs.theilIndexBy(|x| x * x) // of key
+    val hoover = xs.hooverIndex() // Hoover in [0,(n-1)/n], None empty
+    val keyHoover = xs.hooverIndexBy(|x| x * x) // of key
+    val palma = xs.palmaRatio() // Palma top10/bottom40, None empty
+    val keyPalma = xs.palmaRatioBy(|x| x * x) // of key
+    val atkinson = xs.atkinsonIndex() // Atkinson (eps=0.5) in [0,1], None empty
+    val keyAtkinson = xs.atkinsonIndexBy(|x| x * x) // of key
+    val quintile = xs.quintileRatio() // S80/S20 top20/bottom20, None empty
+    val decile = xs.decileRatio() // S90/S10 top10/bottom10, None empty
+    val keyQuintile = xs.quintileRatioBy(|x| x * x) // of key
+    val keyDecile = xs.decileRatioBy(|x| x * x) // of key
+    val p90p10 = xs.p90p10Ratio() // P90/P10 value ratio, None empty
+    val keyP90p10 = xs.p90p10RatioBy(|x| x * x) // of key
+    val quartile = xs.quartileRatio() // Q3/Q1 value ratio, None empty
+    val keyQuartile = xs.quartileRatioBy(|x| x * x) // of key
+    val idr = xs.interdecileRange() // P90-P10, None empty
+    val keyIdr = xs.interdecileRangeBy(|x| x * x) // of key
+    val qdisp = xs.quartileDispersion() // (Q3-Q1)/(Q3+Q1), None empty or Q3+Q1==0
+    val keyQdisp = xs.quartileDispersionBy(|x| x * x) // of key
+    val qdev = xs.quartileDeviation() // (Q3-Q1)/2, None empty
+    val keyQdev = xs.quartileDeviationBy(|x| x * x) // of key
+    val ddisp = xs.decileDispersion() // (P90-P10)/(P90+P10), None empty or P90+P10==0
+    val keyDdisp = xs.decileDispersionBy(|x| x * x) // of key
+    val ddev = xs.decileDeviation() // (P90-P10)/2, None empty
+    val keyDdev = xs.decileDeviationBy(|x| x * x) // of key
+    val mdec = xs.middecile() // (P10+P90)/2, None empty
+    val keyMdec = xs.middecileBy(|x| x * x) // of key
+    val mqui = xs.midquintile() // (P20+P80)/2, None empty
+    val keyMqui = xs.midquintileBy(|x| x * x) // of key
+    val qdev = xs.quintileDeviation() // (P80-P20)/2, None empty
+    val keyQdev = xs.quintileDeviationBy(|x| x * x) // of key
+    val qndisp = xs.quintileDispersion() // (P80-P20)/(P80+P20), None empty or P80+P20==0
+    val keyQndisp = xs.quintileDispersionBy(|x| x * x) // of key
+    val iqrange = xs.interquintileRange() // P80-P20, None empty
+    val keyIqrange = xs.interquintileRangeBy(|x| x * x) // of key
+    val iprange = xs.interpercentileRange() // P95-P5, None empty
+    val keyIprange = xs.interpercentileRangeBy(|x| x * x) // of key
+    val pdev = xs.percentileDeviation() // (P95-P5)/2, None empty
+    val keyPdev = xs.percentileDeviationBy(|x| x * x) // of key
+    val pdisp = xs.percentileDispersion() // (P95-P5)/(P95+P5), None empty or P95+P5==0
+    val keyPdisp = xs.percentileDispersionBy(|x| x * x) // of key
+    val mperc = xs.midpercentile() // (P5+P95)/2, None empty
+    val keyMperc = xs.midpercentileBy(|x| x * x) // of key
+    val pratio = xs.percentileRatio() // P95/P5, None empty
+    val keyPratio = xs.percentileRatioBy(|x| x * x) // of key
+    val oratio = xs.octileRatio() // P87.5/P12.5, None empty
+    val keyOratio = xs.octileRatioBy(|x| x * x) // of key
+    val sratio = xs.sextileRatio() // P83.333/P16.667, None empty
+    val keySratio = xs.sextileRatioBy(|x| x * x) // of key
+    val sepratio = xs.septileRatio() // P85.714/P14.286, None empty
+    val keySepratio = xs.septileRatioBy(|x| x * x) // of key
+    val nratio = xs.nonileRatio() // P88.889/P11.111, None empty
+    val keyNratio = xs.nonileRatioBy(|x| x * x) // of key
+                              // ties, None empty, copy/str elems
+    println(xs.capacity())    // allocated slots (>= len)
+    xs.reserve(64)            // room for 64 more, no realloc;
+                              // n<=0 no-op; any elems; needs var
+    xs.shrinkToFit()          // cap becomes len (empty frees
+                              // buffer); any elems; needs var
+    val gone = xs.swapRemove(0) // O(1) remove, last fills hole,
+                              // order not kept; needs var
+    xs.rotateLeft(1)          // rotate in place, n wraps modulo len
+                              // (negative = other way);
+                              // rotateRight(n) mirrors; needs var
+    val run = xs.takeWhile(|x| x < 5) // fresh Vec, leading run
+                              // predicate accepts; dropWhile
+                              // keeps from first reject on;
+                              // predicate stops at first false;
+                              // copy/str elems, str deep-copied
+    xs.resize(5, 0)           // grow/shrink to exactly n;
+                              // new slots = copies of v
+                              // (str deep-copied, v borrowed);
+                              // n<0 empties; copy/str elems;
+                              // needs var
+    xs.fill(0)                // replace every element with
+                              // copies of v (str deep-copied,
+                              // old dropped); len unchanged;
+                              // copy/str elems; needs var
+    val head = xs.take(2)     // fresh Vec, first n clamped 0..len;
+                              // drop(n) skips n; slice(lo,hi) lo..hi
+                              // bounds clamped, hi<=lo empty;
+                              // copy/str elems only
+
+    var m = ["hp": 100]    // Map<str, i64>; bare var m = [:] + m.set(..) also infers
+                           // K: i64/str/bool or Hash+Eq struct/enum
+    println(m.get("hp"))    // also: getOr has remove len isEmpty clear keys values clone extend
+    var ks = m.keys()       // fresh owned Vec<K> (str deep-copied,
+                            // copy/plain keys copied, owned K = E_TYPE),
+    ks.sort()               // unspecified order: sort() if it matters
+    for k, v in m { println("{k}={v}") }  // Map foreach (slice 56):
+                            // hash-slot order, k/v read-only views
+                            // in #strict, break/continue/return ok
+    // values() -> Vec<V> only for copy/str V, else E_TYPE
+    var m2 = m.clone()      // fresh owned Map, independent; str
+                            // keys/values deep-copied, copy/plain K,
+                            // copy/str V only
+    m.extend(m2)            // merge m2 in (moved, duplicates overwrite
+                            // like set); self-extend E_BORROW, var recv
+    m.retain(|k, v| v > 0)  // in-place filter, k/v lent, any value
+                            // type; removed dropped in #strict
+    m.any(|k, v| v > 0)     // short-circuit, false when empty
+    m.all(|k, v| v > 0)     // short-circuit, true when empty
+    m.count(|k, v| v > 0)   // -> i64; k/v lent, any value type
+    m.forEach(|k, v| { println(v) })  // void block per entry
+    println(m.getOr("mp", 0))
+    m["mp"] = 50            // indexing assign inserts/updates
+    m["hp"] += 10           // compound (slice 55): key borrowed,
+                            // missing inserts clone(key) from zero;
+                            // counts[w] += 1 counter idiom, m[k]++ too
+
+Elements/values owned, never references (Vec<&str> is an error).
+#strict: collections move like str; mutating methods need a
+mutable place (var, or &mut Vec<T> receiver). get/first/last of an
+owned element return a &elem view tied to the Vec's loan.
+#nonstrict: buffers are GC objects. Native + WASM both work.
+
+## 6. Control flow
+
+    if cond { } else if cond { } else { }
+    val label = if n < 0 { "neg" } else { "pos" }   // if-expression,
+                                    // else required, branches are
+                                    // single expressions, one type
+    while cond { }
+    for i in 0..10 { }              // exclusive
+    for i in 1..=10 { }             // inclusive
+    for x in xs { }                 // array/Vec iteration
+    for i, x in xs { }              // index + element
+    break / continue / return
+
+    match c {
+        Color.Red => println("red"),
+        Color.Green | Color.Blue => println("cool"),
+    }
+    match cmd { "go" => start(), _ => println("?") }
+    val label = match c {
+        Color.Red => "red",
+        Color.Green | Color.Blue => "cool",
+    }
+
+Match: enum/Option/Result/i64/bool/str scrutinee, read never moved, evaluated
+once. Patterns: literals, Enum.Variant, Enum.Variant(name) binds
+payload as a view, or-patterns with |, _ catch-all.
+Exhaustiveness proven: every variant / both bools / _ required
+for i64/str. Missing/duplicate/unreachable arm = E_MATCH.
+Guard (slice 57): Shape.Circle(r) if r > 1.0 => ... -- bool
+expr seeing the binding, runs only when the pattern matches;
+Option/Result match with bare Some(x)/None/Ok(v)/Err(e) patterns;
+if let Pat = expr [if guard] {} else {} / while let Pat = expr {}
+/ val n = if let Some(v) = o { v } else { 0 } (slice 60, one-case
+match, same view/guard rules; let is contextual, not a keyword);
+guarded arms never count toward exhaustiveness (pattern may
+repeat after one); guard cannot move owned values (E_MOVE).
+f64/struct/array scrutinee is an error. Expression arms are
+expressions separated by commas, one result type.
+
+    defer cleanup()   // runs at scope exit, LIFO, also on
+                      // return/break/continue; not on exit/panic.
+                      // Reads see values at exit time. #strict:
+                      // owned var read by defer is pinned (cannot
+                      // move before scope exit).
+
+## 7. Ownership and borrowing (#strict only)
+
+Copy types: i64 f64 bool, unit/all-copy-payload enums, references.
+Owned types: str, structs, arrays, owned-payload enums, Vec, Map.
+Owned values MOVE on assignment, pass-by-value, return.
+Use after move = E_MOVE. Reassigning a var reinitializes it.
+
+    fn greet(name: &str) { }   // borrows
+    fn eat(name: str) { }      // consumes (moves)
+    greet(who)                 // auto-borrow at call site
+    greet(&who)                // explicit also accepted
+    bump(&mut n)               // &mut ALWAYS explicit; bump(n) errors
+
+Rules:
+- While a &mut borrow lives, owner cannot be used/moved.
+- While any borrow lives, owner cannot be moved, &mut-borrowed,
+  or assigned (including fields/elements).
+- Write through borrow needs &mut. Assigning to a &mut T place
+  writes through to owner; assigning a &mut T rebinds (needs var).
+- &T copies; &mut T MOVES. Binding/passing/returning a &mut
+  consumes the source binding (also across the interop boundary).
+  Downgrading &mut T to &T where &T expected is allowed.
+- Borrow lives to end of scope of the variable holding it
+  (lexical, conservative; no lifetimes, no NLL, no reborrowing
+  chains, no partial moves).
+- Moving an outer owned value inside a loop is an error.
+- val cannot be reassigned, including fields/elements.
+- Moved in either branch = moved after the branch.
+- No partial moves: eat(p.name) / eat(xs[0]) are errors. Move the
+  whole value, read without consuming, or use #nonstrict.
+- Borrow of a temporary is an error: get(&make()) fails with
+  E_BORROW "bind the value to a var first". Bind temps:
+      val tmp = make()
+      get(tmp)
+  This matters for math code: add(a, scale(b, 2.0)) fails;
+  bind scale(...) to a val first. (See examples/raytrace.kat.)
+- A borrow inside a struct/array carries its lender: returning
+  Box { r: &local } or outliving the lender is an error.
+- swap(a, b) exchanges two mutable places of the same type.
+
+RAII drop (#strict, all-strict binary): owned locals free at scope
+exit, LIFO, single cleanup path for fallthrough/return/break/
+continue/defer/?; drop flags track conditional moves (moved-from
+local not dropped); overwrite drops old value, self-assign safe;
+enum glue tag-switched. Allocation registry frees each block
+exactly once (literals/argv/FFI pointers never freed). Mixed
+program: drop glue off, GC owns allocations. allocLive() -> i64
+live count. User Drop trait is ROADMAP (glue is compiler-generated).
+
+#nonstrict skips ALL of the above; aliasing is fine, GC reclaims.
+
+## 8. Threads and channels
+
+    fn worker(ch: Chan<i64>, n: i64) { ch.send(n * n) }
+    fn main() {
+        val ch = chan<i64>()            // unbuffered rendezvous
+        spawn worker(ch, 7)             // new OS thread
+        println(ch.recv())              // 49
+        val results = chan<i64>(16)     // buffered
+        val msgs = chan<str>(4)
+        spawn {
+            msgs.send("hello")
+            msgs.close()
+        }
+        for m in msgs { println(m) }    // until closed
+        select {
+            v = results.recv() => println(v),
+            _ = timeout(50) => println("timed out"),
+        }
+        var xs = []
+        xs.push(1)
+        xs.push(2)
+        val out = chan<i64>(8)
+        parallel for x in xs { out.send(x * x) }
+        out.close()
+        var total = 0
+        for v in out { total += v }
+        println(total)
+        val counter = atomicI64(0)      // AtomicI64 get/set/add/sub/swap
+        val flag = atomicBool(false)    // AtomicBool get/set/swap
+        println(counter.add(42))
+        println(flag.swap(true))
+    }
+
+Chan<T> is a copyable handle: send recv close len isEmpty,
+iterate until closed. Spawn captures by move in #strict;
+capturing a borrow into a thread is E_THREAD, as is spawn /
+parallel for works in #nonstrict (thread-safe GC).
+parallel for: one thread per element, joins before the
+statement ends; captures may be shared read-only borrows of
+owned Sync values (Vec/Map/str/struct) plus copy values +
+channels; shared binding immutable, cannot move out.
+Closure literals passed to synchronous builtin consumers
+(lock/read/write, Vec/Map/Option/Result combinators) may
+borrow-capture owned values; move captures stay call-once;
+user fn(T)->U params still reject borrow captures.
+Threads detached; join via channels;
+main returning can end workers. WASM: spawn runs inline (buffered
+channels work; blocking unbuffered rendezvous panics honestly).
+
+Mutex<T> scoped locking (no guard structs):
+    val m = mutex<i64>(0)
+    m.lock { data => data += 41 }        // data: &mut i64
+    val total = m.lock { data => data }  // returns closure value
+    m.lock { |data| { data += 1 } }      // block form also works
+Unlocks on every exit path. Mutex has no other methods.
+RwLock<T> same scoped handle: val m = rwlock<T>(v);
+m.read { data => ... } lends &T, m.write { data => ... } lends
+&mut T. Returning the payload copies it out under the lock
+(scalars as-is, str deep-copied); returning an owned Vec/Map/
+struct payload is E_BORROW (would alias the locked value) —
+compute a scalar/str inside instead. Same rule on Mutex.lock.
+Send/Sync are derived auto traits, enforced both modes (E_THREAD):
+chan element, channel send/recv, mutex/rwlock payload, lock,
+spawn captures must be Send; parallel-for captures Sync, elements
+Send. Borrows never Send (no lifetimes); Vec<i64> Send+Sync; fn
+Send not Sync; RwLock payload Send+Sync. Generic bound:
+fn drain<T: Send>(c: Chan<T>). impl Send for P is E_TRAIT.
+
+## 8b. Option<T>, Result<T, E>, ? (both modes, identical)
+
+    fn parseAge(s: str) -> Result<i64, str> {
+        if len(s) == 0 { return Err("empty") }
+        return Ok(len(s))
+    }
+    fn doubleAge(s: str) -> Result<i64, str> {
+        val age = parseAge(s)?   // ? returns Err early; defers+drops run
+        return Ok(age * 2)
+    }
+    // Some(v) / None, Ok(v) / Err(e)
+    // Expected type flows into if/match arms + array elements:
+    // val o: Option<i64> = if c { None } else { Some(1) }
+    // Arms/elements also infer from each other:
+    // val v = [None, Some(1)]; val r = if c { Ok(1) } else { Err("x") }
+    // var xs = [] + xs.push(1) infers Vec<i64> (slice 85)
+    // doubleAge("kaity").unwrapOr(-1) == 10
+    // find(xs, 99).isNone(), r.isOk(), r.isErr(), o.isSome()
+    // .unwrap() payload or panic; .expect("msg") payload or panic msg
+    // .map(|v| v + 1) transforms payload, keeps None/Err
+
+Safe access (slice 73): e?.a.b(c) on Option<T> runs the whole
+chain (args included) only on Some, yields Option<chain type>,
+flattens a chain ending in Option<V> to Option<V> (a?.b?.c);
+e?.x else dflt is the fallback form. Option-only: Result/plain
+receiver or void chain is pointed E_TYPE at the ?.; owned field
+cannot move out (p?.name.clone()). Desugars to map/andThen.
+
+Default parameter values (slice 74): fn greet(name: str,
+punct: str = "!") may be called greet("kaity"). Trailing defaults
+only, on fns/methods/associated/generic/fallible fns; evaluated
+fresh per call in the defining file's scope (earlier parameters,
+including earlier defaulted ones, private helpers and consts
+usable; owned defaults are new values per call; side effects only
+when omitted). Borrow params, extern fns, trait signatures and
+self take no default (pointed E_BORROW/E_FFI/E_TRAIT/E_PARSE).
+Wrong counts: E_ARITY naming the range (f takes 1..2 argument(s)).
+A fn used as a value keeps its full arity.
+
+Named arguments (slice 75): f(b: 2, a: 1) binds by parameter
+name on user functions, methods, associated fns, trait methods
+and struct constructors (Point(y: 2, x: 1)). Positional
+arguments come first and fill from the left (pipe value is
+argument 1, trailing lambda binds the last parameter); the
+supplied set is a parameter prefix, so trailing defaults may
+be omitted but not skipped over. Evaluation order between
+arguments is unspecified (as for positional calls). Unknown
+name E_NAME
+(did-you-mean), duplicate/missing/skipped/positional-after-
+named E_ARITY. Builtins, closure calls, builtin methods and
+variant payloads are positional-only; a name there is pointed
+E_ARITY.
+
+Combinators implemented: isSome isNone isOk isErr
+isSomeAnd(|v| bool) isOkAnd(|v| bool) isErrAnd(|e| bool)
+(variant tests borrow receiver, predicate payload lent as &T,
+short-circuit; temporary receiver payload drops after test) unwrap
+expect(str) unwrapOr(default) map(closure) unwrapOrElse(lazy;
+Result closure gets error) mapErr andThen(same family, Result
+keeps error type) okOr okOrElse(lazy) withContext(str error)
+filter(Option only, owned payload lent as &T) ok()/err()
+(Result -> Option, other side dropped) flatten() (nested same
+family only: Option<Option<T>> -> Option<T>,
+Result<Result<T,E>,E> -> Result<T,E>; else pointed E_TYPE)
+inspect(|v| ...) (both; tap on Some/Ok, payload lent &T,
+closure must return void, receiver passes through)
+inspectErr(|e| ...) (Result only; tap on Err).
+Receiver moves in
+#strict when payload owned, except variant tests above. Wrong-family test (Option.isOk) is
+E_NAME naming the right method. ? requires enclosing fn returns
+matching Option/Result; Result error type must match or
+convert via impl From<Inner> for Outer { fn from(value: Inner)
+-> Outer } (slice 30: ? calls it on Err path only, both
+backends, several sources per target, Outer.from(x) explicit
+with one impl, ambiguous = E_TRAIT, missing = E_TRY + hint);
+misuse is E_TRY.
+Ignored Result/Option statement warns W_MUST_USE (bind to _ to
+silence). impl Display for T drives println/print/strOf/
+interp (slice 31, overrides enum variant names, owned str
+drops after use); impl Error for E { fn message(self) -> str }
+is the fallible-main Err report: error: <message>, exit 1.
+Optional fn source(self) -> Option<str> (slice 35) adds
+"caused by: <cause>" under it; omitted = default None, so
+e.source() / T: Error bounds always work.
+impl Eq for T { fn eq(self, other: &T) -> bool } drives ==/!=
+(slice 32, overrides structural eq, nested in fields/payloads/
+Vec/Option) + Vec.contains/indexOf/lastIndexOf/countOf/dedup/
+startsWith/endsWith (probe borrowed, fresh probe drops).
+impl Ord for T { fn cmp(self, other: &T) -> i64 } drives
+< <= > >= (overrides enum order) + Vec.sort/isSorted/
+binarySearch; no impl = E_TYPE + impl hint. sort unstable,
+sortBy stable. T: Eq / T: Ord bounds work in generics.
+impl Hash for T { fn hash(self) -> i64 } + impl Eq for T make T a
+Map key (slice 33, both backends; user hash splitmix-mixed, equal
+keys must hash equal; set/m[k]=v move the key in, probes borrow and
+fresh probes drop; keys()/clone() reject owned keys they cannot
+deep-copy). <K: Hash + Eq> bounds work in generics.
+impl Iterator<Item> for T { fn next(&mut self) ->
+Option<Item> } drives for-in (slice 34).
+Generic From impls (slice 39): parameters by use on either
+side (impl From<Wrap<T>> for MyErr, impl From<T> for Wrap<T>),
+? matches by unification and monomorphizes per error-type pair
+both backends; overlapping impls E_REDECLARE, unknown longer
+source name E_NAME (no blanket-by-typo).
+
+## 9. Builtins (camelCase, flat names, no namespaces yet)
+
+Core: print(x) println(x) len(s|array) sqrt abs strOf
+  floor ceil round trunc (numeric -> f64; round half-away)
+  toI64(f64) saturating, toF64(x), min max, swap(a,b)
+  assert(cond) assert(cond, "msg") panic("msg")  // exit 101
+Args/env/process: argCount() arg(i) args() -> Vec<str>
+  envGet envHas envSet cwd() pid() osName() exit(code)
+  exec(cmd) -> i64
+Files/stdio: readFile writeFile appendFile fileExists deleteFile
+  readLine() input(prompt) eprint eprintln
+  (missing file reads as ""; writes return bool)
+Time/random: nowMs() monotonicMs() sleepMs(ms) sleep(ms)
+  randomI64(lo,hi) dateStr(ms) timeStr(ms)
+Strings: contains startsWith endsWith indexOf(s,sub) (-1 absent)
+  replace(s,from,to) repeat(s,n) substring(s,start,len)
+  toUpper toLower trim parseI64 parseF64 charCount(s)
+  codepointAt(s,byte_i) chr(codepoint) byteAt(s,i)
+  split(s,sep) -> Vec<str> join(xs,sep) padStart padEnd
+  Strings are UTF-8, byte-indexed (len/byteAt/substring count
+  bytes; substring snaps to char boundaries). Not iterable.
+Math constants: pi() eConst() tau()
+TCP: tcpConnect(host,port) tcpListen(port) tcpAccept(fd)
+  tcpPort(fd) tcpSend(fd,msg) tcpRecv(fd,max) tcpClose(fd)
+  Handles i64, -1 on error. tcpListen(0) = ephemeral port.
+UDP: udpBind(port) udpConnect(host,port)
+  udpSendTo(fd,host,port,msg) udpRecvFrom(fd,max)
+  udpFromHost() udpFromPort()  // last datagram's sender
+  bufUdpSendTo(fd,buf,n,host,port) bufUdpRecv(fd,buf)
+  fdClose(fd)  // udpConnect is connected: tcpSend/tcpRecv
+  // Socket handles are validated (slice 42): only sockets Kat
+  // created operate; bogus/stdio/closed fds are no-ops/defaults,
+  // double-close is safe. Same for buf handles (slice 41).
+  // and bufSend/bufRecv work on it
+Binary buffers: bufNew(cap) bufFree bufCap bufGet bufSet
+  bufRecv(fd,buf) bufSend(fd,buf,n) bufSendPart(fd,buf,off,n)
+  Binary-safe (NUL ok), manually freed, bypass GC.
+FD events: fdPoll fdPoll2 fdNb fdNodelay fdShutdown
+Processes: fork() spawn(cmd) waitPid killPid reap()
+  sigIgnore(sig) rssKb()   // POSIX; stubbed Windows/WASM
+  // Pid handles are validated (slice 43): only fork/spawn
+  // children are waitable/killable; bogus/0/-1/foreign/reaped
+  // pids return -1/false, waitPid/reap untrack what they reap.
+Terminal/GUI: termRaw(on) termKey(ms) termCols() termRows()
+  guiOpen(w,h,title) guiRect guiText guiClear guiFlush
+  guiEvent(ms) guiMouseX guiMouseY guiWidth guiHeight guiClose
+  // X11 via dlopen on Linux, stub elsewhere
+Threads: chan<T>(cap?) mutex<T>(v) rwlock<T>(v) atomicI64(v) atomicBool(v) timeout(ms) [select]
+allocLive() -> i64 live registered allocations (leak check)
+GC (#nonstrict only, E_GC in #strict): gcCollect() gcLive()
+  gcCollections() gcPauseMaxMs() gcPauseAvgMs()
+
+WASM: pure builtins (math/strings) work identically. OS builtins
+are safe stubs returning defaults (osName() = "wasm",
+monotonicMs() = 0, file reads ""). No WASI yet (ROADMAP).
+
+## 10. Modules, packages, FFI, C++
+
+    import "lib/shapes.kat"   // relative to this file, transitive
+
+Selective import: import "lib.kat": name, other (rest stay
+namespaced). Aliased: import "lib.kat" as lib, then lib.name,
+lib.Point(1, 2), lib.Shape.Circle(1.5), lib.Point.origin(),
+qualified types Vec<lib.Point>. Visibility: a file declaring any
+pub decl is a module — its non-pub decls are private to that file
+however reached (flat/selective/qualified), E_VIS at the use
+site, incl. field/method access on an inferred private value
+(opaque handle). A file with no pub keeps the legacy flat rule
+(everything visible). Per-field pub / pub methods: marking any
+field (pub struct P { pub x: i64, y: i64 }) or inherent method
+pub keeps the rest file-private (E_VIS cross-file); marking none
+keeps legacy follow-the-type. Trait impl methods take no pub.
+Diamond imports included once.
+Cycles/missing = E_IMPORT with
+chain/path; #strict importing #nonstrict = E_IMPORT (one-way).
+Diagnostics point at originating file/line. fmt is per-file.
+
+katpkg package manager:
+    katpkg init myapp / search http / add http / install
+    katpkg list / remove http
+    Aliases: sniff=search, bring=add, fetch=install.
+kat.toml declares deps (version, {git=, rev=}, {path=});
+packages install to kat_modules/, kat.lock pins versions.
+Import plainly: import "kat_modules/http/http.kat"
+Starter packages (7, all in registry; recipes in cookbook.md,
+don't hand-roll these):
+- http: HttpRouter (app.get/post/put/patch/delete(path, |req| ...),
+  route(method, path, h), before hooks, timeout(ms),
+  serve/serveN/serveOnce(listener)), HttpResponse.html/text/json
+  (+ .status(code)/.header(k, v) chaining), keep-alive + chunked + timeouts,
+  server loop owns accept/close; single-threaded — spawn-per-
+  connection waits on fn values being Send/Sync (ROADMAP).
+  Plus client helpers. Example: packages/http/example_server.kat.
+- json: Json value type — jsonParse(s) -> Result<Json, str>,
+  jsonEncode(j), jsonFromMapI64/Str/F64/Bool, jsonFromVecI64/Str/F64/Bool,
+  jsonFromVecVecStr/I64 (CSV rows), jsonFromMapVecStr/I64 (grouped lists)
+  (the res.json(hits) shape: HttpResponse.json(jsonEncode(
+  jsonFromMapI64(&hits)))), jsonField(&j, key)/jsonAt(&j, i)/
+  jsonLen/jsonIsNull/jsonClone, jsonAsStr/I64/F64/Bool(j, fallback);
+  older
+  flat getters jsonGetStr/jsonGetI64/... and builders
+  jsonPutStr/jsonObjEnd/... still exist.
+- fs: fsReadOr/fsLines/fsReadLines/fsWriteLines/fsAppendLine +
+  path helpers fsBase/fsDir/fsExt/fsStem/fsJoin (whole-file,
+  POSIX paths; no dir listing/metadata yet).
+- text: TextBuilder (add/line/build, join-once) + txWords/
+  txCapitalize/txTitle/txSlug/txTruncate/txCenter/txWrap/
+  txIndent/txStripPrefix/txStripSuffix (byte widths).
+- collections: cxUniqueI64/Str, cxCountsStr/I64, cxTopStr,
+  cxMergeCounts, cxChunkI64/Str, cxFlattenI64/Str, cxZipStrI64,
+  cxIndexStr, cxRange, cxRepeatI64/Str, cxSortedI64/Str/
+  cxSortedDescI64 (concrete i64/str; generic owned-element
+  unique is E_MOVE in #strict today).
+- csv: csvParse/csvTryParse (quoted fields, "" escapes, CRLF),
+  csvEscape/csvRow/csvWrite, csvGet/csvColumn/csvHeaderIndex/
+  csvColumnByName (ragged-safe).
+- mathx: pub const mxPi/mxTau/mxE; mxClampI64/F64/01, mxLerp/
+  mxInverseLerp/mxMapRange, mxGcd/mxLcm, mxIsPrime/mxFib,
+  mxPowI64/F64, mxHypot/mxDistance, mxDegToRad/mxRadToDeg...
+katcord/katgui also exist but are feature-frozen (demo/docs
+fixes only; katcord REST is real, gateway is not yet).
+Vendor copies ship in vendor/http|json|mathx|katcord|katgui.
+Registry: registry/index.json, --registry / $KAT_REGISTRY_URL.
+katpkg publish is ROADMAP.
+
+C FFI:
+    extern fn puts(s: &str) -> i64
+    extern "sqrt" fn katSqrt(x: f64) -> f64
+    extern fn c_sqrt(x: f64) -> f64 = "sqrt"  // legacy trailing alias
+    // one alias spelling only; bad C symbol = E_FFI
+    // katc build main.kat --link m   (repeatable)
+    // KAT_LINK=m,sqlite3 katc run main.kat
+Only C-ABI scalars: i64 f64 bool str &str in, void out.
+E_FFI otherwise; wrap structs in i64 handles. No callbacks,
+no struct-by-value, no variadics. Signature is trusted (UB if lied).
+
+C++ via katbind: .purr spec -> extern "C" shim (templates
+instantiated concretely, exceptions caught at boundary) + Kat
+bindings, compiled g++/clang++, linked libstdc++.
+    katbind build examples/cpp/stdcxx.purr examples/cpp/main.kat -o demo
+Verified with std::vector/std::string/std::unordered_map.
+Opaque i64 handles, defer x_free(h). No callbacks/struct-by-value.
+
+## 11. Errors, warnings, formatter
+
+Every error: exact span file:line:column, source line, underline,
+expected/got, fix hint. Single-error (first failure wins).
+
+    error[E_MOVE]: use of moved value 'name'
+      --> main.kat:6:13
+     6 |     println(name)
+       |             ^^^^
+       = hint: pass a borrow (&name) to keep using it, ...
+
+    error[E_NAME]: unknown function 'read_file'
+       = hint: did you mean readFile? builtins are camelCase in Kat
+
+--json on check/build/run/fmt: same diagnostic as JSON on stdout,
+exit code still non-zero:
+{"ok": false, "file": ..., "diagnostics": [{"severity", "code",
+"message", "file", "line", "column", "end_line", "end_column",
+"expected", "got", "hint", "source_line"}]}
+
+Stable codes: E_ARITY E_ASSIGN E_BORROW E_CONTROL E_ENUM E_FFI
+E_GC E_GENERIC E_ICE_CODEGEN E_IMMUTABLE E_IMPL E_IMPORT E_IO
+E_KAT E_LITERAL E_MAIN E_MATCH E_MOVE E_NAME E_PARSE E_REDECLARE
+E_RETURN E_SELECT E_STRUCT E_THREAD E_TOOLCHAIN E_TRY E_TYPE.
+E_ICE_CODEGEN = katc emitted C the C compiler rejected (a katc
+bug, wrapped cleanly; KAT_DEBUG_ICE=1 shows raw). User never sees
+a raw gcc/clang error. Full table: ../SPEC.md section 10.
+Unknown names suggest closest declared name.
+
+Warnings: W_UNUSED (prefix _ to silence), W_UNREACHABLE,
+W_UNUSED_FN, W_MUST_USE (ignored Result/Option; bind to _),
+W_UNNECESSARY_VAR (var never mutated; declare val). Printed to stderr; in --json severity "warning",
+ok stays true. --deny-warnings makes them fail (CI gate).
+
+katc fmt file.kat [--write|--check] [--json]
+Canonical: 4-space indent, one statement per line, comments
+preserved, idempotent, removes semicolons.
+
+## 12. CLI and targets
+
+    katc run file.kat [-- args...]
+    katc build file.kat [-o out] [--target t] [--static]
+                        [--link lib]... [--emit-c file.c]
+                        [--emit-llvm file.ll]
+    katc check file.kat [--json] [--deny-warnings]
+    katc fmt file.kat [--write|--check] [--json]
+    katc targets / --version / --help
+
+Targets: native, linux, linux-arm64, macos, macos-arm64,
+windows, windows-arm64, wasm, c, llvm, llvm-linux,
+llvm-linux-arm64 (llvm-macos/windows/wasm pointed not-yet).
+llvm = opt-in LLVM IR backend (slices 1-87+; functions, i64/f64/
+bool/str, &scalar borrows, if/while/for, print/println, scalar
+builtins, structs+methods, Vec<T> core: literals/push/pop/get/
+set/index/for-in/sort/contains/sum/join/clone/extend, fixed
+arrays [T; N]: literals/index/for-in/len/deep ==, C-matching
+bounds panic, Option<T>/Result<T,E>: Some/None/Ok/Err,
+isSome/isNone/isOk/isErr, unwrap/expect/unwrapOr/okOr/ok/err/
+flatten/withContext, ? operator, else fallback/fail/block/
+err-binding forms, deep ==, ordering, printing, Vec.min/max,
+Map<K,V> (K i64/str/bool or Hash+Eq struct/enum): Map.new/mapNew, set/get/getOr/has/
+remove/len/isEmpty/clear/keys/values/clone/extend, indexing
+with C-matching hash table, slot order and missing-key panic,
+enums + match (unit = i64 tag, payload = {i64, slots},
+bindings alias the payload slot, deep ==/ordering/printing),
+extern FFI declare+call with --link, defer + labeled
+break/continue (LIFO at scope exit, return value first,
+?/else-fail early returns included, by-reference reads),
+closures ({fn,env} values, copy/borrow/move captures
+exactly like C, fn(T)->U in fields/containers/params/
+returns, named fns as values) with Vec.map/filter/fold/
+any/all/count/find/position/retain/takeWhile/dropWhile/
+forEach/sortBy/minBy/maxBy/sumBy/productBy, Option/
+Result map/mapErr/andThen/filter/isSomeAnd/isOkAnd/
+isErrAnd/unwrapOrElse/okOrElse/inspect/inspectErr and
+Map.retain/any/all/count/forEach, generics (monomorphized
+like C: generic fns/impl methods on generic structs/
+trait-bound calls clone per type-argument set, generic
+structs per instantiation Pair<i64,str>), Mutex/RwLock
+scoped locks + AtomicI64/AtomicBool (pthread locks,
+seq_cst atomicrmw, copy-out under lock like C),
+threads (spawn block/fn-call/closure-call, Chan<T>
+chan<T>()/chan<T>(n)/Chan.new() send/recv/close/len/
+isEmpty/len(chan), for-in drain + index, select recv+
+timeout 1ms poll, parallel for Vec/[T;N] joined on done
+chan; pthread mutex+condvars mirroring C KatChan, C
+panic messages/exit 101, payloads any earlier type,
+handles leak like C, buffers drop/GC), native stdlib
+core (argCount/arg/args, envGet/envHas/envSet, cwd/pid/
+osName/exec, readFile/writeFile/appendFile/fileExists/
+deleteFile/readLine/input, nowMs/monotonicMs/sleepMs/
+dateStr/timeStr, randomI64, contains/startsWith/
+endsWith/substring/toUpper/toLower/trim/indexOf/
+replace/repeat/parseI64/parseF64/padStart/padEnd/chr/
+byteAt/charCount/codepointAt, pi/eConst/tau, split/join;
+C kat_os_* semantics mirrored, allocas hoisted to entry),
+tcp/buf/fd/process/term (tcpConnect/Listen/Accept/Port/
+Send/Recv/Close, bufNew/Free/Cap/Get/Set/Recv/Send/
+SendPart/LoadFile/SaveFile + zlib via dlopen, fdPoll/
+fdPoll2/fdNb/fdNodelay/fdShutdown, fork/spawn/waitPid/
+killPid/reap/sigIgnore/rssKb, termRaw/termKey/termCols/
+termRows; kat_os_* mirrored),
+gui/https (guiOpen/Close/Clear/Rect/Text/Flush/Event/
+MouseX/MouseY/Width/Height X11 dlopen headless-false,
+httpsRequest OpenSSL dlopen verify+SNI "" on failure;
+kattunnel.kat builds whole);
+cross llvm-linux/llvm-linux-arm64 (triple stamped in IR,
+clang --target link, arm64 object verified, link needs
+aarch64 sysroot else pointed E_TOOLCHAIN; llvm-macos/
+windows/wasm pointed not-yet, glibc-shaped layouts);
+fallible fns ! E / -> T ! E (bare return + fallthrough
+Ok(zero), return x wraps Ok, generic/impl clones, Result
+main Err -> error: msg/error stderr exit 1, Ok i64/bool/
+f64 -> (int)Ok exit, other Ok pointed; syntax.kat builds
+whole);
+Vec statistics plain + *By, 56 ops (keys into a scratch
+f64 buffer, C-identical formulas/None/NaN conditions);
+gc*/allocLive: tracked allocations + conservative
+mark-sweep GC in #nonstrict (stack+registers+heap roots,
+not precise statepoints; thread-safe stop-the-world
+since slice 23 (SIGUSR1 reserved in #nonstrict, FFI
+threads unscanned); counts differ
+from C; all 16 examples build);
+#strict drop glue (slice 20): owned locals/params drop at
+scope exit on every path (return/break/continue/?),
+live flags track conditional moves, assignment/Map-set
+overwrite drops old value, allocLive returns to baseline
+for bound values like C, registry-safe free (literals/
+aliases no-op); container-mutation drops (slice 21):
+Vec clear/truncate/set/retain, Map remove/clear/retain
+drop removed owned elements, extend drops source
+buffer/table; temporary drops (slice 22): discarded
+fresh values, temps borrowed by println/concat/interp/
+&T args/conditions/foreach iterables, and combinator
+unused-default/Err/unconverted/filter-rejected
+payloads drop at statement end/abrupt exit, hash
+registry (slice 24: O(1) drops, 60k strings 5.0s ->
+24ms, double/bogus bufFree no-op on LLVM), allocLive
+matching C on the probes; fresh match scrutinees
+drop at match end (borrowing a payload out of a
+match expression over a temporary is E_BORROW);
+closure env ownership (slice 25, both backends): env
+destructor + per-capture live flags, plain-fn copies
+retain, spawn/parallel envs drop after body/join;
+scoped combinator/lock closure envs drop at statement
+end/abrupt exit/per while-condition iteration (slice
+26, capture snapshot order unchanged); fresh
+place/receiver temps drop likewise (slice 28: fresh
+Vec/Map index, len(make()), join(split(...)), fresh
+method receivers); shared handles refcounted (slice 29:
+Chan/Mutex/RwLock/Atomic copies retain, last copy
+destroys sync primitive + drops payload/queued values,
+fresh handle receivers drop at statement end);
+From<E> ? conversion (slice 30: impl From<Source> for Target,
+Err-path call after defers, generic-fn Ok(x)/Some(x) variant
+types substituted in clones; slice 39 generic impls by
+unification, fresh field-access temps drop on LLVM too);
+Display/Error wiring
+(slice 31).
+C99 stays the default backend.
+Native: -O3 -march=native -flto, stripped. KAT_PORTABLE=1 or
+cross target drops march-native/LTO. KAT_CC picks C compiler
+(clang default; gcc faster on some recursion; clang required
+for WASM/cross). Cross presets need that target's SDK/sysroot;
+Linux x86_64 + WASM verified on the dev box.
+Install: ./install.sh (kat+katc+katpkg+katbind+kat_lsp to
+~/.local/bin, bytecode cache warmed). Compiler startup:
+Plain `kat check <file> [--json] [--deny-warnings]` is served by
+a warm per-user daemon (Unix socket, katc kept loaded, ~44ms warm
+hello check dev box, 60s idle exit; cold check spawns it and
+answers in-process ~60ms loading katc as a module) vs
+`python3 katc.py check` recompiling it (~300ms). KAT_DAEMON=0
+disables the daemon; KAT_LAUNCHER=subprocess restores the spawn.
+Domain katlang.dev is a placeholder, not live.
+
+## 13. Performance facts (measured, dev box)
+
+Audited (bench/BENCHMARKS.md): best of 31 interleaved rounds,
+shared 4-vCPU box, i64 everywhere, Rust overflow-checks off,
+backend named. fib(35): Kat 22ms (gcc backend) / 43ms (clang),
+C++ 21, Rust 43, Go ~80-105. 200k strings: Kat 8.5, C++ 7.6,
+Rust 10.5, Go ~30. Binary: Kat/C/C++ ~14 KiB, Rust 286 KiB,
+Go ~2 MiB unstripped (prebuilt; no Go toolchain on audit box).
+Honest claim: no overhead beyond the C backend (gcc partially
+unrolls fib recursion; clang/rustc don't). Kat does NOT beat Rust
+on fib; C++ wins strings (SSO, zero heap allocs). Compile: check ~0.2s,
+portable build ~0.5s, optimized ~1s (mostly clang LTO).
+Raytracer example (examples/raytrace.kat) 640x480 AA2x2:
+native ~0.8-1.3s including PPM text output; equivalent JS in
+Node ~0.5-0.7s (V8 JIT wins this one; Kat prints every pixel).
+
+## 14. ROADMAP — do not use, not implemented
+
+comptime, structural records,
+namespaces-as-only-import-form (flat + selective imports work
+today), playground, concurrent GC marking (today: generational
++ incremental mark-sweep, bounded slices), fn values Send/Sync
+(gates spawn-per-connection HTTP), precise GC statepoints,
+per-OS LLVM layouts, WASI stdlib, katpkg publish, hosted
+registry, self-hosting, production readiness.
+(Landed, not roadmap: Option/Result/?, T? = Option<T> + ?.
+safe access, Error/Display/From traits, Mutex<T>, RAII drop,
+pipe |>, trailing lambdas, REPL, LSP (kat_lsp.py), thread-safe
+GC in #nonstrict, one-way gradual-strictness interop, default
++ named arguments, raw strings r"...", type aliases, consts,
+per-field pub.)

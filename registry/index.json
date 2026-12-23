@@ -1,0 +1,69 @@
+{
+  "name": "kat-registry",
+  "version": 1,
+  "packages": [
+    {
+      "name": "http",
+      "version": "0.1.0",
+      "description": "HTTP/1.1 server + client: router, res.json, keep-alive, chunked, timeouts (single-threaded)",
+      "entry": "http.kat",
+      "source": "../packages/http",
+      "git": null,
+      "keywords": ["http", "server", "web", "network", "router", "client"]
+    },
+    {
+      "name": "json",
+      "version": "0.1.0",
+      "description": "Json value type: parse, field/index access, encode; Map/Vec constructors",
+      "entry": "json.kat",
+      "source": "../packages/json",
+      "git": null,
+      "keywords": ["json", "parse", "serialize"]
+    },
+    {
+      "name": "mathx",
+      "version": "0.1.0",
+      "description": "Extra math helpers: clamp, lerp, gcd, primes, distance",
+      "entry": "mathx.kat",
+      "source": "../packages/mathx",
+      "git": null,
+      "keywords": ["math", "numbers"]
+    },
+    {
+      "name": "fs",
+      "version": "0.1.0",
+      "description": "File-IO ergonomics: lines, append-line, path helpers",
+      "entry": "fs.kat",
+      "source": "../packages/fs",
+      "git": null,
+      "keywords": ["file", "io", "path", "lines"]
+    },
+    {
+      "name": "text",
+      "version": "0.1.0",
+      "description": "String builder + word helpers: slug, title, wrap, truncate",
+      "entry": "text.kat",
+      "source": "../packages/text",
+      "git": null,
+      "keywords": ["string", "text", "builder", "slug"]
+    },
+    {
+      "name": "collections",
+      "version": "0.1.0",
+      "description": "Vec/Map helpers: unique, counts, top-N, chunk, zip, sorted copies",
+      "entry": "collections.kat",
+      "source": "../packages/collections",
+      "git": null,
+      "keywords": ["collections", "vec", "map", "counts"]
+    },
+    {
+      "name": "csv",
+      "version": "0.1.0",
+      "description": "CSV parse/write: quoted fields, escapes, header/column helpers",
+      "entry": "csv.kat",
+      "source": "../packages/csv",
+      "git": null,
+      "keywords": ["csv", "parse", "spreadsheet", "data"]
+    }
+  ]
+}

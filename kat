@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""kat — unified Kat CLI. Compiler work delegates to katc.py,
+packages to katpkg.py, LSP to kat_lsp.py."""
+import os, signal, sys
+ROOT = os.path.dirname(os.path.abspath(__file__))
+def _sibling(script):
+    path = os.path.join(ROOT, script)
+    if not os.path.isfile(path) and script.endswith(".py"):
+        # Installed layout: siblings are extensionless (bin/katc, not
+        # bin/katc.py), so `kat run` works from an install.sh prefix.
+        alt = path[:-3]
+        if os.path.isfile(alt):
+            path = alt
+    return path
+def run(script, args):
+    import subprocess
+    path = _sibling(script)
+    rc = subprocess.run([sys.executable, path] + args).returncode
+    if rc < 0:  # child died by signal: die the same way, not 256-N
+        try:
+            signal.signal(-rc, signal.SIG_DFL)
+            os.kill(os.getpid(), -rc)
+        except (ValueError, OSError, AttributeError):
+            pass
+        return 128 - rc
+    return rc
+def _load_katc():
+    path = _sibling("katc.py")
+    if not os.path.isfile(path):
+        return None, path
+    import importlib.machinery, importlib.util
+    loader = importlib.machinery.SourceFileLoader("katc", path)
+    spec = importlib.util.spec_from_loader("katc", loader)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["katc"] = mod
+    loader.exec_module(mod)
+    return mod, path
+
+def run_katc(args):
+    # katc.py is ~1MB of Python; running it as a script recompiles
+    # it on every invocation (~300ms for `kat check hello.kat`).
+    # Loading it as a module reuses __pycache__ bytecode instead
+    # (~60ms, most of it Python startup) with identical behavior:
+    # katc.main returns the exit code and re-raises child signal
+    # deaths itself. KAT_LAUNCHER=subprocess restores the old spawn.
+    # Plain `check` goes to the warm daemon below when available.
+    if os.environ.get("KAT_LAUNCHER") == "subprocess":
+        return run("katc.py", args)
+    if args[:1] == ["check"]:
+        rc = _daemon_check(args)
+        if rc is not None:
+            return rc
+    mod, path = _load_katc()
+    if mod is None:
+        print(f"kat: katc not found beside kat ({path})",
+              file=sys.stderr)
+        return 2
+    return mod.main(args)
+
+# --- warm daemon for `kat check` -----------------------------------
+# Even bytecode-cached, every check pays Python startup + importing
+# ~1MB of katc (~60ms). A per-user daemon keeps katc loaded and
+# answers check requests over a Unix socket in the runtime dir, so
+# a warm check is just client startup + the check itself (<50ms
+# for hello). Only plain `check <file> [--json] [--deny-warnings]`
+# goes through it (stdin and odd flag shapes stay in-process);
+# any daemon failure falls back to the in-process path silently.
+# The socket name is keyed by katc's path+mtime+size, so editing
+# katc spawns a fresh daemon and the stale one idle-exits.
+# KAT_DAEMON=0 disables; KAT_DAEMON_IDLE=<seconds> sets idle exit
+# (default 60). The daemon re-reads source files on every request
+# and runs with the client's cwd and environment.
+
+def _daemon_sock():
+    path = _sibling("katc.py")
+    if not os.path.isfile(path) or not hasattr(os, "getuid"):
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    # No hashlib on the client hot path (import cost); inode +
+    # mtime + size identifies this katc build just as well.
+    key = f"{st.st_ino}-{st.st_mtime_ns}-{st.st_size}"
+    base = os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser(
+        "~/.cache")
+    d = os.path.join(base, "kat-daemon")
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        if os.stat(d).st_uid != os.getuid():
+            return None
+        os.chmod(d, 0o700)
+    except OSError:
+        return None
+    return os.path.join(d, f"check-{key}.sock")
+
+def _daemon_connect(sock_path, timeout=5.0):
+    import socket
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(sock_path)
+    except OSError:
+        s.close()
+        return None
+    return s
+
+def _send_fields(conn, fields):
+    # Length-prefixed byte fields: no json import on the client
+    # hot path, and env/argv/output bytes survive verbatim.
+    buf = b"".join(str(len(f)).encode() + b"\n" + f for f in fields)
+    conn.sendall(buf)
+
+class _FieldReader:
+    """Buffered length-prefixed field reader (one per connection:
+    a single recv may carry several fields)."""
+    def __init__(self, conn):
+        self.conn = conn
+        self.buf = b""
+    def fields(self, count):
+        out = []
+        while len(out) < count:
+            while b"\n" not in self.buf:
+                chunk = self.conn.recv(65536)
+                if not chunk:
+                    raise OSError("daemon closed")
+                self.buf += chunk
+            head, self.buf = self.buf.split(b"\n", 1)
+            n = int(head)
+            while len(self.buf) < n:
+                chunk = self.conn.recv(65536)
+                if not chunk:
+                    raise OSError("daemon closed")
+                self.buf += chunk
+            out.append(self.buf[:n])
+            self.buf = self.buf[n:]
+        return out
+
+def _daemon_check(args):
+    """Warm-daemon check; None means fall back to in-process."""
+    if os.environ.get("KAT_DAEMON") == "0":
+        return None
+    rest = args[1:]
+    files = [a for a in rest if not a.startswith("-")]
+    flags = [a for a in rest if a.startswith("-")]
+    if len(files) != 1 or files[0] == "-" or any(
+            f not in ("--json", "--deny-warnings") for f in flags):
+        return None
+    sock_path = _daemon_sock()
+    if sock_path is None:
+        return None
+    conn = _daemon_connect(sock_path, timeout=2.0)
+    if conn is None:
+        # Cold: spawn the daemon detached for the next check and
+        # answer this one in-process -- waiting for katc to load
+        # in the daemon would make the first check slower than
+        # no daemon at all. A racing client's daemon may win the
+        # bind; ours then exits on its own.
+        import subprocess
+        try:
+            subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__),
+                 "__daemon", sock_path],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+                close_fds=True)
+        except OSError:
+            pass
+        return None
+    try:
+        env = list(os.environ.items())
+        fields = [str(len(args)).encode()]
+        fields += [os.fsencode(a) for a in args]
+        fields.append(os.fsencode(os.getcwd()))
+        fields.append(str(len(env)).encode())
+        for k, v in env:
+            fields.append(os.fsencode(k))
+            fields.append(os.fsencode(v))
+        _send_fields(conn, fields)
+        rc_b, out, err = _FieldReader(conn).fields(3)
+        rc = int(rc_b)
+    except (OSError, ValueError):
+        return None
+    finally:
+        conn.close()
+    if out:
+        os.write(1, out)
+    if err:
+        os.write(2, err)
+    return rc
+
+def _daemon_serve(sock_path):
+    import contextlib, io, socket
+    mod, _ = _load_katc()
+    if mod is None:
+        return 2
+    try:
+        idle = float(os.environ.get("KAT_DAEMON_IDLE", "60"))
+    except ValueError:
+        idle = 60.0
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(sock_path)
+    except OSError:
+        # Another daemon owns it (or a stale socket file). If a
+        # connect succeeds it is alive and we are redundant; if
+        # not, clear the stale file and bind once more.
+        probe = _daemon_connect(sock_path, timeout=2.0)
+        if probe is not None:
+            probe.close()
+            return 0
+        try:
+            os.unlink(sock_path)
+            srv.bind(sock_path)
+        except OSError:
+            return 0
+    os.chmod(sock_path, 0o600)
+    srv.listen(16)
+    srv.settimeout(max(idle, 0.1))
+    served = 0
+    try:
+        while served < 500:  # recycle: bounds any state growth
+            try:
+                conn, _ = srv.accept()
+            except (socket.timeout, TimeoutError):
+                break
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(120.0)
+                try:
+                    rd = _FieldReader(conn)
+                    n = int(rd.fields(1)[0])
+                    argv = [os.fsdecode(f) for f in rd.fields(n)]
+                    cwd = os.fsdecode(rd.fields(1)[0])
+                    m = int(rd.fields(1)[0])
+                    flat = rd.fields(2 * m)
+                    env = {os.fsdecode(flat[i]):
+                           os.fsdecode(flat[i + 1])
+                           for i in range(0, 2 * m, 2)}
+                    if argv[:1] != ["check"]:
+                        raise ValueError("daemon serves check only")
+                except (OSError, ValueError):
+                    continue
+                out, err = io.StringIO(), io.StringIO()
+                old_cwd = os.getcwd()
+                old_env = dict(os.environ)
+                try:
+                    os.chdir(cwd)
+                    os.environ.clear()
+                    os.environ.update(env)
+                    with contextlib.redirect_stdout(out), \
+                            contextlib.redirect_stderr(err):
+                        rc = mod.main(argv)
+                except Exception:
+                    # Never let one request kill the daemon or
+                    # leak a traceback as the check result: close
+                    # empty so the client falls back in-process.
+                    continue
+                finally:
+                    os.environ.clear()
+                    os.environ.update(old_env)
+                    try:
+                        os.chdir(old_cwd)
+                    except OSError:
+                        pass
+                served += 1
+                try:
+                    _send_fields(conn, [
+                        str(rc).encode(),
+                        out.getvalue().encode("utf-8",
+                                               "surrogateescape"),
+                        err.getvalue().encode("utf-8",
+                                               "surrogateescape")])
+                except OSError:
+                    pass
+    finally:
+        srv.close()
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+    return 0
+
+def main(argv):
+    if argv and argv[0] in ("--help", "-h") and len(argv) > 1:
+        print(f"kat {argv[0]} takes no arguments; try kat --help", file=sys.stderr)
+        return 2
+    if not argv or argv[0] in ("--help", "-h"):
+        print("""kat — the Kat toolchain
+usage:
+  kat new <name>            scaffold a project
+  kat run <file.kat>        build + run
+  kat build <file.kat>      build a native binary
+  kat check <file.kat> [--json] [--deny-warnings]
+  kat test <file.kat> [--filter <s>]
+  kat fmt <file.kat> [--write | --check]
+  kat pkg <...>             katpkg (add/install/search/...)
+  kat lsp                   language server (stdio)
+  kat explain <E_CODE>
+  kat repl                  interactive REPL
+  kat targets               list build targets
+  kat --version
+  (the file may be - to read source from stdin; build then needs -o)""")
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "__daemon" and len(rest) == 1:
+        return _daemon_serve(rest[0])
+    if cmd == "new":
+        if rest in (["--help"], ["-h"]):
+            print("usage: kat new <name>  (lowercase letters, digits, - and _)")
+            return 0
+        if len(rest) != 1:
+            print("usage: kat new <name>", file=sys.stderr); return 2
+        name = rest[0]
+        # Same rule katpkg enforces for package names; without it a quote
+        # or slash here wrote a broken kat.toml / escaped the directory,
+        # and "--help" became a directory instead of showing usage.
+        import re
+        if not re.match(r"^[a-z][a-z0-9_-]*$", name):
+            print(f"invalid package name {name!r}: lowercase letters, "
+                  "digits, - and _, starting with a letter", file=sys.stderr)
+            return 2
+        if os.path.exists(name) and not os.path.isdir(name):
+            print(f"cannot create {name}/: a file with that name exists",
+                  file=sys.stderr)
+            return 2
+        try:
+            os.makedirs(name, exist_ok=True)
+            main_path = os.path.join(name, "main.kat")
+            if not os.path.exists(main_path):
+                with open(main_path, "w") as f:
+                    f.write('#strict\n\nfn main() {\n    println("hello from Kat")\n}\n')
+            toml = os.path.join(name, "kat.toml")
+            if not os.path.exists(toml):
+                with open(toml, "w") as f:
+                    f.write(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
+        except OSError as e:
+            print(f"cannot create {name}/: {e.strerror or e}", file=sys.stderr)
+            return 2
+        print(f"created {name}/main.kat")
+        return 0
+    if cmd == "pkg":
+        return run("katpkg.py", rest)
+    if cmd == "lsp":
+        return run("kat_lsp.py", rest)
+    if cmd in ("--version", "-V"):
+        return run_katc(argv)
+    if cmd in ("run", "build", "check", "test", "fmt", "explain", "repl", "targets"):
+        return run_katc(argv)
+    print(f"unknown command {cmd!r}; try kat --help", file=sys.stderr)
+    return 2
+if __name__ == "__main__":
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.dup2(devnull, sys.stderr.fileno())
+        sys.exit(141)
