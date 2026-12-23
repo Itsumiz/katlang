@@ -1,0 +1,16 @@
+#strict
+fn firstOver(xs: &Vec<i64>, limit: i64) -> Option<i64> {
+    for x in xs {
+        if x > limit { return Some(x) }
+    }
+    return None
+}
+fn main() {
+    var xs: Vec<i64> = Vec.new()
+    xs.push(3)
+    xs.push(7)
+    xs.push(12)
+    xs.push(5)
+    println(firstOver(&xs, 10).unwrapOr(-1))
+    println(firstOver(&xs, 100).unwrapOr(-1))
+}

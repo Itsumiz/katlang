@@ -1,0 +1,15 @@
+#strict
+fn worker(ch: Chan<i64>, n: i64) {
+    ch.send(n * n)
+}
+fn main() {
+    val results = chan<i64>(4)
+    for i in 1..=4 {
+        spawn worker(results, i)
+    }
+    var total = 0
+    for _i in 0..4 {
+        total += results.recv()
+    }
+    println(total)
+}

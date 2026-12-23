@@ -1,0 +1,26 @@
+#nonstrict
+// Huge-live scaled to this VM: ~128MiB live strings + churn.
+// (Not a 10GiB claim; scale stated honestly in BENCHMARKS.md.)
+fn main() {
+    val t0 = monotonicMs()
+    var live: Vec<str> = Vec.new()
+    for i in 0..130000 { live.push(repeat("h", 1000) + "{i}") }
+    println("rssLiveKb")
+    println(rssKb())
+    var acc = ""
+    for i in 0..200000 {
+        acc = "churn-{i}-" + repeat("c", 60)
+    }
+    println("wallMs")
+    println(monotonicMs() - t0)
+    println("accLen")
+    println(len(acc))
+    println("liveLen")
+    println(len(live))
+    println("pauseAvgMs")
+    println(gcPauseAvgMs())
+    println("pauseMaxMs")
+    println(gcPauseMaxMs())
+    println("collections")
+    println(gcCollections())
+}

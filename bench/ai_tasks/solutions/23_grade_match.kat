@@ -1,0 +1,13 @@
+#strict
+fn main() {
+    val score = 85
+    val grade = if score >= 90 { "A" } else if score >= 80 { "B" } else { "C" }
+    println(grade)
+    val day = match 3 {
+        1 => "Mon",
+        2 => "Tue",
+        3 => "Wed",
+        _ => "other",
+    }
+    println(day)
+}

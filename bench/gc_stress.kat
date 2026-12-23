@@ -1,0 +1,34 @@
+#nonstrict
+fn worker(id: i64, out: Chan<str>) {
+    var acc = ""
+    for i in 0..50000 {
+        var xs: Vec<str> = Vec.new()
+        xs.push("w{id}-{i}-" + repeat("x", 40))
+        xs.push(acc)
+        var m: Map<str, i64> = Map.new()
+        m.set(xs[0], i)
+        acc = xs[0]
+        if i % 5000 == 4999 { out.send(acc) }
+    }
+    out.send("done{id}")
+}
+fn main() {
+    val t0 = monotonicMs()
+    val out = chan<str>(64)
+    for id in 0..8 { spawn worker(id, out) }
+    var dones = 0
+    while dones < 8 {
+        val msg = out.recv()
+        if startsWith(msg, "done") { dones += 1 }
+    }
+    println("wallMs")
+    println(monotonicMs() - t0)
+    println("collections")
+    println(gcCollections())
+    println("live")
+    println(gcLive())
+    println("pauseMaxMs")
+    println(gcPauseMaxMs())
+    println("pauseAvgMs")
+    println(gcPauseAvgMs())
+}

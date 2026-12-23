@@ -1,0 +1,17 @@
+#strict
+struct Bag {
+    name: str,
+    items: Vec<str>
+}
+fn bagScore(b: &Bag) -> i64 {
+    return len(b.name) + b.items.len()
+}
+fn main() {
+    var items: Vec<str> = Vec.new()
+    items.push("sword")
+    items.push("shield")
+    var bag = Bag { name: "loot", items: items }
+    println(bagScore(&bag))
+    bag.items.push("potion")
+    println(bagScore(&bag))
+}

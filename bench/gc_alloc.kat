@@ -1,0 +1,18 @@
+#nonstrict
+// Alloc fast-path: 2M small string allocs, checksum kept.
+fn main() {
+    val t0 = monotonicMs()
+    var total: i64 = 0
+    for i in 0..2000000 {
+        val s = "x{i}-padding"
+        total += len(s)
+    }
+    println("wallMs")
+    println(monotonicMs() - t0)
+    println("total")
+    println(total)
+    println("pauseAvgMs")
+    println(gcPauseAvgMs())
+    println("pauseMaxMs")
+    println(gcPauseMaxMs())
+}

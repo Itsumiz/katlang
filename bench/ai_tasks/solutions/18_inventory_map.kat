@@ -1,0 +1,12 @@
+#strict
+fn main() {
+    var inv: Map<str, i64> = Map.new()
+    inv.set("apples", 10)
+    inv.set("pears", 4)
+    val apples = inv.get("apples") + 5
+    inv.set("apples", apples)
+    inv.remove("pears")
+    println(inv.get("apples"))
+    println(inv.getOr("pears", 0))
+    println(inv.len())
+}

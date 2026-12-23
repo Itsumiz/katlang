@@ -1,0 +1,8 @@
+#strict
+fn main() {
+    val m = mutex<i64>(0)
+    m.lock { data => data += 41 }
+    m.lock { data => data += 1 }
+    val total = m.lock { data => data }
+    println(total)
+}

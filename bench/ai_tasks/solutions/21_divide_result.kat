@@ -1,0 +1,13 @@
+#strict
+fn safeDiv(a: i64, b: i64) -> Result<i64, str> {
+    if b == 0 { return Err("div0") }
+    return Ok(a / b)
+}
+fn divPlusOne(a: i64, b: i64) -> Result<i64, str> {
+    val q = safeDiv(a, b)?
+    return Ok(q + 1)
+}
+fn main() {
+    println(divPlusOne(20, 4).unwrapOr(-1))
+    println(divPlusOne(1, 0).unwrapOr(-1))
+}

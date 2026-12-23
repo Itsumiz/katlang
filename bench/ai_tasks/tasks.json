@@ -1,0 +1,302 @@
+[
+  {
+    "id": 1,
+    "slug": "hello_greeting",
+    "category": "basics",
+    "difficulty": "easy",
+    "title": "Greeting with interpolation",
+    "prompt": "Write a #strict Kat program that binds a name \"kaity\" and a score 100, then prints exactly `kaity: 100` using string interpolation.",
+    "solution": "solutions/01_hello_greeting.kat",
+    "expected_stdout": "kaity: 100"
+  },
+  {
+    "id": 2,
+    "slug": "fib",
+    "category": "recursion",
+    "difficulty": "easy",
+    "title": "Fibonacci",
+    "prompt": "Write a #strict Kat program with a recursive fib(n: i64) -> i64 and print fib(20).",
+    "solution": "solutions/02_fib.kat",
+    "expected_stdout": "6765"
+  },
+  {
+    "id": 3,
+    "slug": "fizzbuzz",
+    "category": "control-flow",
+    "difficulty": "easy",
+    "title": "FizzBuzz",
+    "prompt": "Write a #strict Kat program printing FizzBuzz for 1..=15, one value per line.",
+    "solution": "solutions/03_fizzbuzz.kat",
+    "expected_stdout": "1\n2\nFizz\n4\nBuzz\nFizz\n7\n8\nFizz\nBuzz\n11\nFizz\n13\n14\nFizzBuzz"
+  },
+  {
+    "id": 4,
+    "slug": "gcd",
+    "category": "control-flow",
+    "difficulty": "easy",
+    "title": "Greatest common divisor",
+    "prompt": "Write a #strict Kat program with an iterative gcd(a, b) using a while loop; print gcd(1071, 462).",
+    "solution": "solutions/04_gcd.kat",
+    "expected_stdout": "21"
+  },
+  {
+    "id": 5,
+    "slug": "prime_sieve",
+    "category": "collections",
+    "difficulty": "medium",
+    "title": "Prime sieve",
+    "prompt": "Write a #strict Kat program that collects all primes below 50 into a Vec<i64> (sieve or trial division), then prints the count and the sum, each on its own line.",
+    "solution": "solutions/05_prime_sieve.kat",
+    "expected_stdout": "15\n328"
+  },
+  {
+    "id": 6,
+    "slug": "sort_desc",
+    "category": "collections",
+    "difficulty": "easy",
+    "title": "Sort descending",
+    "prompt": "Write a #strict Kat program that puts 5, 1, 4, 1, 5, 9, 2, 6 into a Vec<i64>, sorts it descending, and prints the first element, the last element, and the sum, each on its own line.",
+    "solution": "solutions/06_sort_desc.kat",
+    "expected_stdout": "9\n1\n33"
+  },
+  {
+    "id": 7,
+    "slug": "binary_search",
+    "category": "option",
+    "difficulty": "medium",
+    "title": "Binary search returning Option",
+    "prompt": "Write a #strict Kat program with binarySearch(xs: &Vec<i64>, want: i64) -> Option<i64> over a sorted Vec. In main, search [10, 20, 30, 40, 50] for 30 and for 99, printing each result with unwrapOr(-1).",
+    "solution": "solutions/07_binary_search.kat",
+    "expected_stdout": "2\n-1"
+  },
+  {
+    "id": 8,
+    "slug": "palindrome",
+    "category": "strings",
+    "difficulty": "medium",
+    "title": "Palindrome check",
+    "prompt": "Write a #strict Kat program with isPalindrome(s: &str) -> bool (byte-wise is fine). Print the result for \"racecar\" and for \"kat\", each on its own line.",
+    "solution": "solutions/08_palindrome.kat",
+    "expected_stdout": "true\nfalse"
+  },
+  {
+    "id": 9,
+    "slug": "word_count",
+    "category": "collections",
+    "difficulty": "medium",
+    "title": "Word counting with Map",
+    "prompt": "Write a #strict Kat program that splits \"kat dog kat bird kat dog\" on spaces, counts occurrences in a Map<str, i64>, and prints the counts for kat, dog, and bird, each on its own line.",
+    "solution": "solutions/09_word_count.kat",
+    "expected_stdout": "3\n2\n1"
+  },
+  {
+    "id": 10,
+    "slug": "point_struct",
+    "category": "structs",
+    "difficulty": "easy",
+    "title": "Point struct with methods",
+    "prompt": "Write a #strict Kat program defining struct Point { x: i64, y: i64 } with an impl providing dist2(self) -> i64 and moveBy(&mut self, dx: i64, dy: i64). Start at (3, 4), print dist2, move by (3, 0), print dist2 again.",
+    "solution": "solutions/10_point_struct.kat",
+    "expected_stdout": "25\n52"
+  },
+  {
+    "id": 11,
+    "slug": "shape_enum",
+    "category": "enums",
+    "difficulty": "medium",
+    "title": "Shape enum with payloads",
+    "prompt": "Write a #strict Kat program defining enum Shape { Circle(f64), Rect(f64), Unit } and area(s: &Shape) -> f64 using match (circle: 3.0*r*r, rect: w*w, unit: 0.0). Print the area of Circle(2.0), Rect(3.0), and Unit, each on its own line.",
+    "solution": "solutions/11_shape_enum.kat",
+    "expected_stdout": "12.0\n9.0\n0.0"
+  },
+  {
+    "id": 12,
+    "slug": "option_find",
+    "category": "option",
+    "difficulty": "easy",
+    "title": "First element over a threshold",
+    "prompt": "Write a #strict Kat program with firstOver(xs: &Vec<i64>, limit: i64) -> Option<i64>. In main use [3, 7, 12, 5]; print firstOver with limit 10 and with limit 100, each via unwrapOr(-1).",
+    "solution": "solutions/12_option_find.kat",
+    "expected_stdout": "12\n-1"
+  },
+  {
+    "id": 13,
+    "slug": "result_parse",
+    "category": "result",
+    "difficulty": "medium",
+    "title": "Result and the ? operator",
+    "prompt": "Write a #strict Kat program with parseAge(s: str) -> Result<i64, str> (Err(\"empty\") for an empty string, otherwise Ok(len(s))) and doubleAge(s: str) -> Result<i64, str> that uses ? and returns Ok(age * 2). Print doubleAge(\"kaity\") and doubleAge(\"\") via unwrapOr(-1).",
+    "solution": "solutions/13_result_parse.kat",
+    "expected_stdout": "10\n-1"
+  },
+  {
+    "id": 14,
+    "slug": "vec_map_filter",
+    "category": "collections",
+    "difficulty": "easy",
+    "title": "Map and filter a Vec",
+    "prompt": "Write a #strict Kat program that builds a Vec<i64> of 1..=6, maps it to doubled values, filters the doubled values to those > 6, and prints the filtered length and sum, each on its own line.",
+    "solution": "solutions/14_vec_map_filter.kat",
+    "expected_stdout": "3\n30"
+  },
+  {
+    "id": 15,
+    "slug": "closure_apply",
+    "category": "closures",
+    "difficulty": "medium",
+    "title": "Higher-order function and capturing closure",
+    "prompt": "Write a #strict Kat program with apply(f: fn(i64) -> i64, x: i64) -> i64. Print apply(|x| x * 2, 21). Then bind base = 100, make a closure that adds base to its argument, and print it applied to 1.",
+    "solution": "solutions/15_closure_apply.kat",
+    "expected_stdout": "42\n101"
+  },
+  {
+    "id": 16,
+    "slug": "defer_order",
+    "category": "defer",
+    "difficulty": "easy",
+    "title": "Defer LIFO order",
+    "prompt": "Write a #strict Kat program that demonstrates defer: in main, defer println(\"main done\") then defer println(\"cleaning up\"), print \"start\", then in an inner block defer println(\"inner done\") and print \"inner\". Output must show LIFO cleanup order.",
+    "solution": "solutions/16_defer_order.kat",
+    "expected_stdout": "start\ninner\ninner done\nafter\ncleaning up\nmain done"
+  },
+  {
+    "id": 17,
+    "slug": "borrow_move",
+    "category": "ownership",
+    "difficulty": "medium",
+    "title": "Borrow, move, and &mut",
+    "prompt": "Write a #strict Kat program with shout(s: &str) -> str returning s + \"!\", consume(s: str) printing \"consumed: {s}\", and bump(p: &mut i64). In main: shout a name without moving it and print both, bump a counter from 41 and print it, then consume an owned string.",
+    "solution": "solutions/17_borrow_move.kat",
+    "expected_stdout": "Itsumiz!\nItsumiz\n42\nconsumed: moved value"
+  },
+  {
+    "id": 18,
+    "slug": "inventory_map",
+    "category": "collections",
+    "difficulty": "medium",
+    "title": "Inventory with Map",
+    "prompt": "Write a #strict Kat program using a Map<str, i64> inventory: set apples=10, pears=4, add 5 more apples by reading and re-setting, remove pears, then print apples, the pears count via getOr(..., 0), and the map length, each on its own line.",
+    "solution": "solutions/18_inventory_map.kat",
+    "expected_stdout": "15\n0\n1"
+  },
+  {
+    "id": 19,
+    "slug": "bag_struct",
+    "category": "structs",
+    "difficulty": "medium",
+    "title": "Struct owning a Vec<str>",
+    "prompt": "Write a #strict Kat program defining struct Bag { name: str, items: Vec<str> } and bagScore(b: &Bag) -> i64 returning len(name) + items.len(). Build a bag named \"loot\" with items \"sword\" and \"shield\", print the score, push \"potion\", print the score again.",
+    "solution": "solutions/19_bag_struct.kat",
+    "expected_stdout": "6\n7"
+  },
+  {
+    "id": 20,
+    "slug": "generics_max_pair",
+    "category": "generics",
+    "difficulty": "medium",
+    "title": "Generic function and struct",
+    "prompt": "Write a #strict Kat program with a generic maxOf<T>(a: T, b: T) -> T and a generic struct Pair<A, B> { first: A, second: B }. Print maxOf(3, 9), maxOf(\"apple\", \"banana\"), and for Pair { first: 41, second: \"kaity\" } print first + 1 and second, each on its own line.",
+    "solution": "solutions/20_generics_max_pair.kat",
+    "expected_stdout": "9\nbanana\n42\nkaity"
+  },
+  {
+    "id": 21,
+    "slug": "divide_result",
+    "category": "result",
+    "difficulty": "medium",
+    "title": "Safe division with Result",
+    "prompt": "Write a #strict Kat program with safeDiv(a: i64, b: i64) -> Result<i64, str> (Err(\"div0\") when b == 0) and divPlusOne(a, b) -> Result<i64, str> using ?. Print divPlusOne(20, 4) and divPlusOne(1, 0) via unwrapOr(-1).",
+    "solution": "solutions/21_divide_result.kat",
+    "expected_stdout": "6\n-1"
+  },
+  {
+    "id": 22,
+    "slug": "array_stats",
+    "category": "arrays",
+    "difficulty": "easy",
+    "title": "Fixed array statistics",
+    "prompt": "Write a #strict Kat program with a fixed array [i64; 5] = [10, 20, 30, 40, 50]. Print the sum, the minimum, the maximum, and the integer average, each on its own line.",
+    "solution": "solutions/22_array_stats.kat",
+    "expected_stdout": "150\n10\n50\n30"
+  },
+  {
+    "id": 23,
+    "slug": "grade_match",
+    "category": "control-flow",
+    "difficulty": "easy",
+    "title": "If-expression and match expression",
+    "prompt": "Write a #strict Kat program that, for score = 85, binds grade with an if-expression (\"A\" if >= 90, \"B\" if >= 80, else \"C\") and prints it; then binds a day name with a match expression on 3 (1 => \"Mon\", 2 => \"Tue\", 3 => \"Wed\", _ => \"other\") and prints it.",
+    "solution": "solutions/23_grade_match.kat",
+    "expected_stdout": "B\nWed"
+  },
+  {
+    "id": 24,
+    "slug": "string_builder",
+    "category": "strings",
+    "difficulty": "easy",
+    "title": "Building a string in a loop",
+    "prompt": "Write a #strict Kat program that builds \"item-0,item-1,item-2\" by concatenating in a loop (no trailing comma), prints it, then prints repeat(\"ab\", 3) in upper case.",
+    "solution": "solutions/24_string_builder.kat",
+    "expected_stdout": "item-0,item-1,item-2\nABABAB"
+  },
+  {
+    "id": 25,
+    "slug": "chan_sum",
+    "category": "concurrency",
+    "difficulty": "hard",
+    "title": "Channel worker sum",
+    "prompt": "Write a #strict Kat program that spawns 4 workers, each sending the square of its index (1..=4) over a buffered Chan<i64>, then receives all 4 values and prints their sum.",
+    "solution": "solutions/25_chan_sum.kat",
+    "expected_stdout": "30"
+  },
+  {
+    "id": 26,
+    "slug": "mutex_counter",
+    "category": "concurrency",
+    "difficulty": "hard",
+    "title": "Scoped Mutex counter",
+    "prompt": "Write a #strict Kat program using mutex<i64>(0): add 41 inside one m.lock block, add 1 inside another, then read the total inside a lock block and print it.",
+    "solution": "solutions/26_mutex_counter.kat",
+    "expected_stdout": "42"
+  },
+  {
+    "id": 27,
+    "slug": "recursive_vec_sum",
+    "category": "recursion",
+    "difficulty": "medium",
+    "title": "Recursive Vec sum",
+    "prompt": "Write a #strict Kat program with sumFrom(xs: &Vec<i64>, i: i64) -> i64 that recursively sums xs[i..]. In main sum [1, 2, 3, 4, 5] from index 0 and print it.",
+    "solution": "solutions/27_recursive_vec_sum.kat",
+    "expected_stdout": "15"
+  },
+  {
+    "id": 28,
+    "slug": "enum_state_machine",
+    "category": "enums",
+    "difficulty": "easy",
+    "title": "Enum state machine",
+    "prompt": "Write a #strict Kat program defining enum Color { Red, Green, Blue } and next(c: Color) -> Color cycling Red -> Green -> Blue -> Red via match. Starting from Red, print the color and advance, 4 times.",
+    "solution": "solutions/28_enum_state_machine.kat",
+    "expected_stdout": "Red\nGreen\nBlue\nRed"
+  },
+  {
+    "id": 29,
+    "slug": "result_label",
+    "category": "result",
+    "difficulty": "medium",
+    "title": "Result<str, str> label builder",
+    "prompt": "Write a #strict Kat program with check(n: i64) -> Result<i64, str> (Err for negative, else Ok(n * 2)) and label(n: i64) -> Result<str, str> that uses ? and returns Ok(\"v\" + strOf(value)). Print label(3) and label(-1), each via unwrapOr(\"err\").",
+    "solution": "solutions/29_result_label.kat",
+    "expected_stdout": "v6\nerr"
+  },
+  {
+    "id": 30,
+    "slug": "player_capstone",
+    "category": "structs",
+    "difficulty": "hard",
+    "title": "Player with scores (capstone)",
+    "prompt": "Write a #strict Kat program defining struct Player { name: str, scores: Vec<i64> } with impl methods total(self) -> i64 and best(self) -> Option<i64> (None when there are no scores). Build player \"kaity\" with scores 10, 30, 20; print name, total, and best via unwrapOr(-1), each on its own line. Also print best for a player with no scores via unwrapOr(-1).",
+    "solution": "solutions/30_player_capstone.kat",
+    "expected_stdout": "kaity\n60\n30\n-1"
+  }
+]

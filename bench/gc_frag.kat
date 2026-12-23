@@ -1,0 +1,26 @@
+#nonstrict
+// Fragmentation phase shift: many small, free most, then larger.
+fn main() {
+    val t0 = monotonicMs()
+    var keep: Vec<str> = Vec.new()
+    for i in 0..200000 {
+        val s = repeat("a", 40) + "{i}"
+        if i % 20 == 0 { keep.push(s) }
+    }
+    gcCollect()
+    println("rssAfterSmallKb")
+    println(rssKb())
+    var big: Vec<str> = Vec.new()
+    for i in 0..20000 { big.push(repeat("b", 220) + "{i}") }
+    gcCollect()
+    println("wallMs")
+    println(monotonicMs() - t0)
+    println("rssAfterBigKb")
+    println(rssKb())
+    println("live")
+    println(gcLive())
+    println("keepLen")
+    println(len(keep))
+    println("bigLen")
+    println(len(big))
+}

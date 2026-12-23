@@ -1,0 +1,21 @@
+#strict
+fn shout(s: &str) -> str {
+    return s + "!"
+}
+fn consume(s: str) {
+    println("consumed: {s}")
+}
+fn bump(p: &mut i64) {
+    p += 1
+}
+fn main() {
+    var name: str = "Itsumiz"
+    val loud = shout(&name)
+    println(loud)
+    println(name)
+    var counter: i64 = 41
+    bump(&mut counter)
+    println(counter)
+    val owned: str = "moved value"
+    consume(owned)
+}

@@ -1,0 +1,10 @@
+#nonstrict
+fn main() {
+    var total: i64 = 0
+    for i in 0..200000 {
+        val s: str = "item-" + strOf(i)
+        total += len(s)
+    }
+    println(total)
+    println(gcCollections())
+}

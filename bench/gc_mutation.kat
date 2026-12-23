@@ -1,0 +1,34 @@
+#nonstrict
+// Mutation storm: shared graph pointer stores during collections.
+// Integrity checksum must match the deterministic expectation.
+struct Node { next: str, v: i64 }
+fn worker(id: i64, out: Chan<i64>) {
+    var nodes: Vec<Node> = Vec.new()
+    for i in 0..2000 { nodes.push(Node { next: "n{id}-{i}", v: i }) }
+    var sum: i64 = 0
+    for round in 0..200 {
+        for i in 0..2000 {
+            nodes[i].next = "r{round}-{i}-" + repeat("y", 24)
+            nodes[i].v = i + round
+        }
+        sum += nodes[round % 2000].v
+    }
+    var check: i64 = 0
+    for i in 0..2000 { check += nodes[i].v }
+    out.send(sum + check)
+}
+fn main() {
+    val t0 = monotonicMs()
+    val out = chan<i64>(16)
+    for id in 0..4 { spawn worker(id, out) }
+    var total: i64 = 0
+    for id in 0..4 { total += out.recv() }
+    println("wallMs")
+    println(monotonicMs() - t0)
+    println("checksum")
+    println(total)
+    println("pauseAvgMs")
+    println(gcPauseAvgMs())
+    println("pauseMaxMs")
+    println(gcPauseMaxMs())
+}

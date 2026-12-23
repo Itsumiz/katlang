@@ -1,0 +1,33 @@
+#strict
+struct Player {
+    name: str,
+    scores: Vec<i64>
+}
+impl Player {
+    fn total(self) -> i64 {
+        var sum = 0
+        for s in self.scores { sum += s }
+        return sum
+    }
+    fn best(self) -> Option<i64> {
+        if self.scores.isEmpty() { return None }
+        var top = self.scores.get(0)
+        for s in self.scores {
+            if s > top { top = s }
+        }
+        return Some(top)
+    }
+}
+fn main() {
+    var scores: Vec<i64> = Vec.new()
+    scores.push(10)
+    scores.push(30)
+    scores.push(20)
+    val p = Player { name: "kaity", scores: scores }
+    println(p.name)
+    println(p.total())
+    println(p.best().unwrapOr(-1))
+    var none: Vec<i64> = Vec.new()
+    val q = Player { name: "ghost", scores: none }
+    println(q.best().unwrapOr(-1))
+}

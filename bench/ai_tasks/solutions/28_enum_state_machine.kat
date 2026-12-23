@@ -1,0 +1,20 @@
+#strict
+enum Color {
+    Red,
+    Green,
+    Blue
+}
+fn next(c: Color) -> Color {
+    return match c {
+        Color.Red => Color.Green,
+        Color.Green => Color.Blue,
+        Color.Blue => Color.Red,
+    }
+}
+fn main() {
+    var c = Color.Red
+    for _i in 0..4 {
+        println(c)
+        c = next(c)
+    }
+}

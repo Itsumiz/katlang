@@ -1,0 +1,20 @@
+#strict
+fn isPrime(n: i64) -> bool {
+    if n < 2 { return false }
+    var d = 2
+    while d * d <= n {
+        if n % d == 0 { return false }
+        d += 1
+    }
+    return true
+}
+fn main() {
+    var primes: Vec<i64> = Vec.new()
+    for n in 2..50 {
+        if isPrime(n) { primes.push(n) }
+    }
+    var sum = 0
+    for p in primes { sum += p }
+    println(primes.len())
+    println(sum)
+}

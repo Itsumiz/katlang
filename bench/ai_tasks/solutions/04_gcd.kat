@@ -1,0 +1,14 @@
+#strict
+fn gcd(a: i64, b: i64) -> i64 {
+    var x = a
+    var y = b
+    while y != 0 {
+        val t = y
+        y = x % y
+        x = t
+    }
+    return x
+}
+fn main() {
+    println(gcd(1071, 462))
+}

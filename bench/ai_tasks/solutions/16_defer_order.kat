@@ -1,0 +1,11 @@
+#strict
+fn main() {
+    defer println("main done")
+    defer println("cleaning up")
+    println("start")
+    {
+        defer println("inner done")
+        println("inner")
+    }
+    println("after")
+}

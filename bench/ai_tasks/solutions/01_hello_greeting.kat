@@ -1,0 +1,6 @@
+#strict
+fn main() {
+    val name = "kaity"
+    val score = 100
+    println("{name}: {score}")
+}

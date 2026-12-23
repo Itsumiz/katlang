@@ -1,0 +1,21 @@
+#strict
+enum Shape {
+    Circle(f64),
+    Rect(f64),
+    Unit
+}
+fn area(s: &Shape) -> f64 {
+    return match s {
+        Shape.Circle(r) => 3.0 * r * r,
+        Shape.Rect(w) => w * w,
+        Shape.Unit => 0.0,
+    }
+}
+fn main() {
+    val c = Shape.Circle(2.0)
+    val r = Shape.Rect(3.0)
+    val u = Shape.Unit
+    println(area(&c))
+    println(area(&r))
+    println(area(&u))
+}

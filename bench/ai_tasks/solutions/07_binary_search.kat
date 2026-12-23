@@ -1,0 +1,26 @@
+#strict
+fn binarySearch(xs: &Vec<i64>, want: i64) -> Option<i64> {
+    var lo = 0
+    var hi = xs.len() - 1
+    while lo <= hi {
+        val mid = (lo + hi) / 2
+        val v = xs.get(mid)
+        if v == want { return Some(mid) }
+        if v < want {
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return None
+}
+fn main() {
+    var xs: Vec<i64> = Vec.new()
+    xs.push(10)
+    xs.push(20)
+    xs.push(30)
+    xs.push(40)
+    xs.push(50)
+    println(binarySearch(&xs, 30).unwrapOr(-1))
+    println(binarySearch(&xs, 99).unwrapOr(-1))
+}

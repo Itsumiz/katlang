@@ -1,0 +1,11 @@
+#strict
+fn main() {
+    var xs: Vec<i64> = Vec.new()
+    for i in 1..=6 { xs.push(i) }
+    val doubled = xs.map(|x| x * 2)
+    val big = doubled.filter(|x| x > 6)
+    var sum = 0
+    for v in big { sum += v }
+    println(big.len())
+    println(sum)
+}

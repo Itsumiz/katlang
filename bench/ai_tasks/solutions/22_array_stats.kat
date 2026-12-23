@@ -1,0 +1,16 @@
+#strict
+fn main() {
+    var xs: [i64; 5] = [10, 20, 30, 40, 50]
+    var sum = 0
+    var lo = xs[0]
+    var hi = xs[0]
+    for x in xs {
+        sum += x
+        if x < lo { lo = x }
+        if x > hi { hi = x }
+    }
+    println(sum)
+    println(lo)
+    println(hi)
+    println(sum / len(xs))
+}

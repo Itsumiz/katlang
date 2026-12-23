@@ -1,0 +1,16 @@
+#strict
+fn isPalindrome(s: &str) -> bool {
+    val n = len(s)
+    for i in 0..n / 2 {
+        if substring(s, i, 1) != substring(s, n - 1 - i, 1) {
+            return false
+        }
+    }
+    return true
+}
+fn main() {
+    val a = "racecar"
+    val b = "kat"
+    println(isPalindrome(&a))
+    println(isPalindrome(&b))
+}

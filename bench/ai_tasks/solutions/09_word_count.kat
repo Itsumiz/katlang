@@ -1,0 +1,14 @@
+#strict
+fn main() {
+    val text = "kat dog kat bird kat dog"
+    val words = split(text, " ")
+    var counts: Map<str, i64> = Map.new()
+    for w in words {
+        val word = w + ""
+        val n = counts.getOr(word, 0) + 1
+        counts.set(word, n)
+    }
+    println(counts.getOr("kat", 0))
+    println(counts.getOr("dog", 0))
+    println(counts.getOr("bird", 0))
+}

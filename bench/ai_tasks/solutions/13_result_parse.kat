@@ -1,0 +1,13 @@
+#strict
+fn parseAge(s: str) -> Result<i64, str> {
+    if len(s) == 0 { return Err("empty") }
+    return Ok(len(s))
+}
+fn doubleAge(s: str) -> Result<i64, str> {
+    val age = parseAge(s)?
+    return Ok(age * 2)
+}
+fn main() {
+    println(doubleAge("kaity").unwrapOr(-1))
+    println(doubleAge("").unwrapOr(-1))
+}

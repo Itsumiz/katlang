@@ -1,0 +1,11 @@
+#strict
+fn main() {
+    var out = ""
+    for i in 0..3 {
+        if i > 0 { out += "," }
+        out += "item-" + strOf(i)
+    }
+    println(out)
+    val r = repeat("ab", 3)
+    println(r.toUpper())
+}

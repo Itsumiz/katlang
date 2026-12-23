@@ -1,0 +1,10 @@
+#strict
+fn sumFrom(xs: &Vec<i64>, i: i64) -> i64 {
+    if i >= xs.len() { return 0 }
+    return xs.get(i) + sumFrom(xs, i + 1)
+}
+fn main() {
+    var xs: Vec<i64> = Vec.new()
+    for i in 1..=5 { xs.push(i) }
+    println(sumFrom(&xs, 0))
+}
