@@ -88,7 +88,8 @@ table exactly -- same FNV-1a (str) / splitmix64 (i64/bool)
 hash, linear probing, tombstones, growth at load > 0.7 from
 cap 16 doubling -- so hash-slot order (keys()/values()) and
 capacity growth match C. Map.new()/mapNew<K, V>(), set/get/
-getOr/has/remove/len/isEmpty/clear/keys/values/clone/extend,
+getOr/has/remove/len/isEmpty/clear/keys/values/clone/extend/
+capacity/reserve/shrinkToFit (slice 98),
 len(map), indexing read (panic "Map key not found", exit 101)
 and assign (insert/update), field-of-value places
 (m[k].field), &Map/&mut Map and by-value params/returns, Map
@@ -279,8 +280,9 @@ Slice 18 adds the Vec statistics family, plain and *By
 56 ops): keys collect into a scratch f64 buffer in receiver
 order (len snapshot, like sortBy; a closure pushing to the
 same Vec in #nonstrict is not rescanned) and one runtime
-dispatch (@kat_llvm_stat, generated from llvm_stats.c beside
-this file) computes exactly C's formulas -- Welford/Pebay
+dispatch (@kat_llvm_stat, llvm_stats.c beside this file,
+compiled to a cached bitcode object by the user's clang
+at link time and declared in _RUNTIME) computes exactly C's formulas -- Welford/Pebay
 moments, shell-sorted quantile interpolation, scaled share
 sums, NaN/inf poisoning and None conditions included.
 Sorted-family *By closures never run when len/q already
@@ -289,7 +291,9 @@ order matches C too. Scratch buffer leaks like the rest.
 
 Slice 19 adds gc*/allocLive: every runtime/codegen heap
 allocation is tracked (16-byte header, llvm_gc.c beside
-this file, IR embedded in _RUNTIME like slice 18's stats)
+this file, compiled to a cached bitcode object by the
+user's clang at link time like slice 18's stats;
+_RUNTIME only declares its symbols)
 and #nonstrict gets a conservative mark-sweep collector --
 roots are the main thread's stack words plus callee-saved
 registers (setjmp buffer), then marked heap contents word
@@ -401,11 +405,15 @@ table slots; the table never shrinks. Free/drop/realloc
 are registry-lookup only and never dereference the
 candidate pointer, so a double bufFree or a bogus
 bufFree handle is a no-op here (C's raw bufFree still
-crashes on those -- manual-handle UB there). The
-embedded GC IR is regenerated from llvm_gc.c by
-regen_llvm_gc.py (--check guards staleness), which also
-restored the documented-but-missing returns_twice on
-@_setjmp.
+crashes on those -- manual-handle UB there). The GC/stats C sources are compiled by the user's clang
+at link time (runtime_objects, cached bitcode) -- no
+pre-generated IR is embedded, so clang <= 22 and other
+libc/OS layouts work; regen_llvm_gc.py --check guards
+that no embedded IR creeps back. Collector entry points
+keep noinline in the C source (roots must stay above the
+scanned stack range); kat_gc_malloc/free/drop stay
+inlinable for the LTO freelist fast path, as they were
+in the embedded IR.
 
 Slice 27 adds swap(a, b): exchanges two mutable places
 (ident/field/Vec/array/Map index, &mut write-through) via
@@ -432,8 +440,11 @@ per-OS runtime layouts for macOS/Windows/WASM.
 """
 
 import copy
+import hashlib
+import os
 import re
 import struct
+import subprocess
 
 
 class LlvmUnsupported(Exception):
@@ -445,6 +456,108 @@ class LlvmUnsupported(Exception):
         super().__init__(what)
         self.what = what
         self.line = line
+
+
+# --- External runtime objects (Gemini review 2026-12-24) ---
+# _RUNTIME used to embed pre-generated Clang-23 textual IR for
+# llvm_stats.c + llvm_gc.c (~6k lines pasted into every .ll).
+# That IR used LLVM 23 f0x hex-float syntax (clang <= 22 rejects
+# it: E_ICE_CODEGEN "expected value token") and baked the dev
+# machine's glibc layouts (pthread_cond/ucontext/sem_t/sigaction)
+# into every binary. Now _RUNTIME only declares the symbols and
+# katc's _link_llvm links bitcode objects compiled from the .c
+# sources beside this file with the *user's* clang, cached by
+# source+clang+flags+triple hash. Bitcode (not .o) so the native
+# -flto link still inlines kat_gc_malloc's freelist fast path
+# exactly as the single-module embedding did.
+_RUNTIME_SOURCES = {
+    "llvm_gc.c": ["-O1", "-fno-unroll-loops"],
+    "llvm_stats.c": ["-O1", "-fno-unroll-loops",
+                     "-fno-math-errno", "-ffp-contract=off"],
+}
+
+
+def _runtime_cache_dir():
+    override = os.environ.get("KAT_LLVM_RUNTIME_CACHE_DIR")
+    if override:
+        return override
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "kat", "llvm-runtime")
+
+
+def runtime_objects(cc, triple=None, native=False):
+    """Compile (or fetch from cache) llvm_gc.c + llvm_stats.c
+    bitcode with cc; return [gc_bc, stats_bc] paths for the link.
+
+    Raises LlvmUnsupported with a pointed message when the
+    sources are missing beside this file or clang rejects them
+    (katc turns that into E_TOOLCHAIN). Cache key covers source
+    bytes, clang version string, flags and target triple, so
+    editing llvm_gc.c or upgrading clang rebuilds; a stale
+    object is never linked. KAT_LLVM_RUNTIME_CACHE=0 forces a
+    rebuild into the cache dir every time."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        ver = subprocess.run(cc + ["--version"], capture_output=True,
+                             text=True, timeout=30)
+        clang_ver = (ver.stdout or ver.stderr).splitlines()[0]
+    except (OSError, subprocess.TimeoutExpired, IndexError):
+        clang_ver = "unknown"
+    cache = _runtime_cache_dir()
+    try:
+        os.makedirs(cache, exist_ok=True)
+    except OSError:
+        import tempfile
+        cache = tempfile.mkdtemp(prefix="kat-llvm-runtime-")
+    out = []
+    for name, flags in _RUNTIME_SOURCES.items():
+        path = os.path.join(here, name)
+        if not os.path.isfile(path):
+            raise LlvmUnsupported(
+                f"LLVM runtime source {name} not found beside "
+                f"llvm_backend.py ({here}); reinstall Kat or use "
+                f"the default C99 backend (drop --target llvm)")
+        with open(path, "rb") as f:
+            digest = hashlib.sha256(f.read())
+        cmd_flags = list(flags)
+        if triple:
+            cmd_flags.append(f"--target={triple}")
+        elif native:
+            cmd_flags.append("-march=native")
+        digest.update(clang_ver.encode())
+        digest.update(" ".join(cmd_flags).encode())
+        bc = os.path.join(
+            cache, f"{name[:-2]}-{digest.hexdigest()[:16]}.bc")
+        if os.environ.get("KAT_LLVM_RUNTIME_CACHE") == "0" \
+                or not os.path.isfile(bc):
+            tmp = f"{bc}.tmp{os.getpid()}"
+            cmd = cc + cmd_flags + ["-emit-llvm", "-c", path,
+                                    "-o", tmp]
+            try:
+                r = subprocess.run(cmd, capture_output=True,
+                                   text=True, timeout=120)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                raise LlvmUnsupported(
+                    f"cannot compile LLVM runtime {name} with "
+                    f"{cc[0]!r}: {e}; check KAT_CC / PATH, or use "
+                    f"the default C99 backend")
+            if r.returncode != 0:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                extra = ""
+                if triple:
+                    extra = (f"\n(cross target {triple}: this "
+                             f"usually means the {triple} sysroot "
+                             f"/ libc headers are not installed)")
+                raise LlvmUnsupported(
+                    f"clang rejected LLVM runtime source {name}:\n"
+                    f"{r.stderr.strip()[:2000]}{extra}")
+            os.replace(tmp, bc)  # atomic; races just rewrite
+        out.append(bc)
+    return out
 
 
 _IR = {"i64": "i64", "f64": "double", "bool": "i1",
@@ -1363,12 +1476,56 @@ class LlvmGen:
             collect(pending.pop())
 
     # -- entry ---------------------------------------------------
+    def _with_recursive_clone(self, d, chunk):
+        """Perf (2026-12-24): one-level recursive inlining.
+
+        LLVM's inliner will not inline a function into itself
+        (inlinehint/alwaysinline/a raised inline-threshold all
+        leave fib at ~42 ms where gcc's recursive inlining
+        gets ~21), so a small self-recursive fn gets an
+        internal alwaysinline clone: the original's self-calls
+        go to the clone, the clone's self-calls go back to the
+        original, and the inliner splices exactly one level
+        into every frame. That halves call count on branching
+        recursion and lets LLVM CSE duplicate subcalls it can
+        prove pure (fib(n-3) twice). Inlining preserves
+        semantics for impure bodies too -- drops, defers and
+        panics in the clone execute once per recursive call,
+        exactly as the call did; fn-value references keep
+        naming the original. Gated to small bodies so a large
+        recursive fn does not pay double code size, and main
+        is excluded (its frame anchors the GC stack scan).
+        Mutual recursion is untouched."""
+        name = d.get("name") or ""
+        if (not name or name == "main" or d.get("extern")
+                or not chunk.startswith("define ")):
+            return [chunk]
+        sym = f"@kat_fn_{name}("
+        # The define line itself contains sym once.
+        self_calls = chunk.count(sym) - 1
+        if not 1 <= self_calls <= 8:
+            return [chunk]
+        if chunk.count("\n") > 160 or \
+                chunk.count("alloca") > 64:
+            return [chunk]
+        head, _, rest = chunk.partition("\n")
+        if not head.endswith(") {"):
+            return [chunk]
+        clone_head = ("define internal " +
+                      head[len("define "):].replace(
+                          sym, f"@kat_fn_{name}.inl(", 1)
+                      [:-2] + " alwaysinline {")
+        original = head + "\n" + rest.replace(
+            sym, f"@kat_fn_{name}.inl(")
+        return [original, clone_head + "\n" + rest]
+
     def generate(self):
         body = []
         for d in self.decls:
             k = d.get("k")
             if k == "fn":
-                body.append(self.gen_fn(d))
+                body.extend(self._with_recursive_clone(
+                    d, self.gen_fn(d)))
             elif k == "test":
                 continue  # only built in test mode, like C99
             elif k in ("struct", "enum", "trait"):
@@ -1414,10 +1571,50 @@ class LlvmGen:
         out += self._map_entry_defs()
         out += self._closure_env_defs()
         out += self._string_consts()
-        out += [_RUNTIME, ""]
-        out += self._map_helpers()
-        out += closure_body
-        out += body
+        # Perf (2026-12-24): #strict-specialized alloc
+        # entry. Generated chunks call
+        # @kat_gc_malloc_strict so LTO inlines the
+        # allocator with the mode constant (#strict
+        # callers carry no nursery/collect code; a _gc
+        # twin measured ~10% slower, so #nonstrict keeps
+        # the generic entry). Only generated text is
+        # renamed -- _string_consts above (user literals)
+        # and the filename header are untouched, and user
+        # fns are @kat_fn_* so no name can collide.
+        alloc_sym = ("@kat_gc_malloc_strict(" if self.strict
+                     else "@kat_gc_malloc(")
+        # Perf (2026-12-24): same specialization for the
+        # release side. #strict drop/retain/free/set_drop
+        # rename to always_inline _strict entries (mode
+        # constant, no kat_gc_strict load per scope exit;
+        # set_drop skips the nursery probe). #nonstrict
+        # drop/retain/free are pure no-ops in llvm_gc.c
+        # (collector owns everything; user glue was already
+        # gated off by drop_enabled), so their call lines
+        # in runtime helpers are deleted outright -- set_drop
+        # stays, the collector still runs destructors, and
+        # kat_gc_free_buf (manual handles) is untouched.
+        _noop_call = re.compile(
+            r"^\s*call void @(?:kat_llvm_drop_ptr|"
+            r"kat_llvm_retain_ptr|kat_gc_free)"
+            r"\(ptr [^)]*\)\s*$", re.M)
+
+        def mode_alloc(chunk):
+            chunk = chunk.replace("@kat_gc_malloc(", alloc_sym)
+            if self.strict:
+                for sym in ("kat_llvm_drop_ptr",
+                            "kat_llvm_retain_ptr",
+                            "kat_llvm_set_drop",
+                            "kat_gc_free"):
+                    chunk = chunk.replace(
+                        f"@{sym}(", f"@{sym}_strict(")
+            else:
+                chunk = _noop_call.sub("", chunk)
+            return chunk
+        out += [mode_alloc(_RUNTIME), ""]
+        out += [mode_alloc(c) for c in self._map_helpers()]
+        out += [mode_alloc(c) for c in closure_body]
+        out += [mode_alloc(c) for c in body]
         for t in sorted(self.qcmp_types):
             name = self.trait_fn_name(t, "Ord", "cmp")
             out.append(
@@ -1430,9 +1627,9 @@ class LlvmGen:
                 f"  %li = zext i1 %lt to i32\n"
                 f"  %d = sub i32 %gi, %li\n"
                 f"  ret i32 %d\n}}")
-        out += self._drop_glue()
-        out += self._retain_glue()
-        out.append(self._main_wrapper())
+        out += [mode_alloc(c) for c in self._drop_glue()]
+        out += [mode_alloc(c) for c in self._retain_glue()]
+        out.append(mode_alloc(self._main_wrapper()))
         return "\n".join(out) + "\n"
 
     def _string_consts(self):
@@ -2701,6 +2898,10 @@ class LlvmGen:
             # short keys paid call overhead to compare a
             # handful of bytes. Same semantics as strcmp
             # equality (NUL-terminated byte compare).
+            # Long keys hand off to vectorized strcmp
+            # after 16 equal bytes (it rescans those 16,
+            # trivial); a mismatch or NUL inside the head
+            # never pays the PLT call.
             eq_pred = "eq.done"
             eq_ir = (
                 "  br label %eq.loop\n"
@@ -2709,6 +2910,12 @@ class LlvmGen:
                 "[%pa2, %eq.next]\n"
                 "  %pb = phi ptr [%key, %check.key], "
                 "[%pb2, %eq.next]\n"
+                "  %eqi = phi i64 [0, %check.key], "
+                "[%eqi2, %eq.next]\n"
+                "  %eqcap = icmp eq i64 %eqi, 16\n"
+                "  br i1 %eqcap, label %eq.strcmp, "
+                "label %eq.byte\n"
+                "eq.byte:\n"
                 "  %ca = load i8, ptr %pa\n"
                 "  %cb = load i8, ptr %pb\n"
                 "  %same = icmp eq i8 %ca, %cb\n"
@@ -2721,14 +2928,20 @@ class LlvmGen:
                 "eq.next:\n"
                 "  %pa2 = getelementptr i8, ptr %pa, i64 1\n"
                 "  %pb2 = getelementptr i8, ptr %pb, i64 1\n"
+                "  %eqi2 = add i64 %eqi, 1\n"
                 "  br label %eq.loop\n"
+                "eq.strcmp:\n"
+                "  %eqsc = call i32 @strcmp(ptr %ek, "
+                "ptr %key)\n"
+                "  %eqseq = icmp eq i32 %eqsc, 0\n"
+                "  br label %eq.done\n"
                 "eq.true:\n"
                 "  br label %eq.done\n"
                 "eq.false:\n"
                 "  br label %eq.done\n"
                 "eq.done:\n"
                 "  %eq = phi i1 [true, %eq.true], "
-                "[false, %eq.false]")
+                "[false, %eq.false], [%eqseq, %eq.strcmp]")
         elif info["key"] == "bool":
             hash_ir = ("  %keyi = zext i1 %key to i64\n"
                        "  %hash = call i64 "
@@ -2957,7 +3170,7 @@ next:
   br label %loop
 }}
 {slot_hash_ir}
-define void @{p}_grow(ptr %m) {{
+define void @{p}_rehash(ptr %m, i64 %nc) {{
 entry:
   %entriesp = getelementptr %kat.map, ptr %m, i32 0, i32 0
   %old = load ptr, ptr %entriesp
@@ -2966,9 +3179,6 @@ entry:
   %capp = getelementptr %kat.map, ptr %m, i32 0, i32 2
   %cap = load i64, ptr %capp
   %filledp = getelementptr %kat.map, ptr %m, i32 0, i32 3
-  %has = icmp ne i64 %cap, 0
-  %cap2 = shl i64 %cap, 1
-  %nc = select i1 %has, i64 %cap2, i64 16
   %eszp = getelementptr {entry}, ptr null, i64 1
   %esz = ptrtoint ptr %eszp to i64
   %maxn = udiv i64 4611686018427387904, %esz
@@ -3011,6 +3221,121 @@ done:
 oom:
   call void @kat_llvm_panic(ptr @.kat.msg.oom)
   unreachable
+}}
+
+define void @{p}_grow(ptr %m) {{
+entry:
+  %capp = getelementptr %kat.map, ptr %m, i32 0, i32 2
+  %cap = load i64, ptr %capp
+  %has = icmp ne i64 %cap, 0
+  %cap2 = shl i64 %cap, 1
+  %nc = select i1 %has, i64 %cap2, i64 16
+  call void @{p}_rehash(ptr %m, i64 %nc)
+  ret void
+}}
+
+; Slice 98: reserve(n) = room for n more new keys with no
+; rehash (set grows past 70% load, so the table must satisfy
+; filled + n <= floor(cap * 7 / 10), or len + n after a rehash
+; clears tombstones). floor(x * 7 / 10) is computed as
+; (x / 10) * 7 + ((x % 10) * 7) / 10 so x * 7 cannot overflow.
+define void @{p}_reserve(ptr %m, i64 %n) {{
+entry:
+  %npos = icmp sgt i64 %n, 0
+  br i1 %npos, label %go, label %done
+go:
+  %lenp = getelementptr %kat.map, ptr %m, i32 0, i32 1
+  %len = load i64, ptr %lenp
+  %capp = getelementptr %kat.map, ptr %m, i32 0, i32 2
+  %cap = load i64, ptr %capp
+  %filledp = getelementptr %kat.map, ptr %m, i32 0, i32 3
+  %filled = load i64, ptr %filledp
+  %room0 = sub i64 9223372036854775807, %len
+  %toobig = icmp sgt i64 %n, %room0
+  br i1 %toobig, label %oom, label %check
+check:
+  %need = add i64 %len, %n
+  %cap10 = sdiv i64 %cap, 10
+  %cap7 = mul i64 %cap10, 7
+  %caprem = srem i64 %cap, 10
+  %rem7 = mul i64 %caprem, 7
+  %rem7d = sdiv i64 %rem7, 10
+  %usable = add i64 %cap7, %rem7d
+  %room = sub i64 %usable, %filled
+  %fits = icmp sle i64 %n, %room
+  %hascap = icmp ne i64 %cap, 0
+  %skip = and i1 %hascap, %fits
+  br i1 %skip, label %done, label %loop.init
+loop.init:
+  %nc0 = select i1 %hascap, i64 %cap, i64 16
+  br label %loop
+loop:
+  %nc = phi i64 [%nc0, %loop.init], [%nc2, %double]
+  %nc10 = sdiv i64 %nc, 10
+  %nc7 = mul i64 %nc10, 7
+  %ncrem = srem i64 %nc, 10
+  %nrem7 = mul i64 %ncrem, 7
+  %nrem7d = sdiv i64 %nrem7, 10
+  %ncusable = add i64 %nc7, %nrem7d
+  %enough = icmp sle i64 %need, %ncusable
+  br i1 %enough, label %rehash, label %grow.nc
+grow.nc:
+  %ncbig = icmp sgt i64 %nc, 4611686018427387903
+  br i1 %ncbig, label %oom, label %double
+double:
+  %nc2 = shl i64 %nc, 1
+  br label %loop
+rehash:
+  call void @{p}_rehash(ptr %m, i64 %nc)
+  br label %done
+oom:
+  call void @kat_llvm_panic(ptr @.kat.msg.oom)
+  unreachable
+done:
+  ret void
+}}
+
+define void @{p}_shrinkToFit(ptr %m) {{
+entry:
+  %entriesp = getelementptr %kat.map, ptr %m, i32 0, i32 0
+  %entries = load ptr, ptr %entriesp
+  %lenp = getelementptr %kat.map, ptr %m, i32 0, i32 1
+  %len = load i64, ptr %lenp
+  %capp = getelementptr %kat.map, ptr %m, i32 0, i32 2
+  %cap = load i64, ptr %capp
+  %filledp = getelementptr %kat.map, ptr %m, i32 0, i32 3
+  %filled = load i64, ptr %filledp
+  %empty = icmp eq i64 %len, 0
+  br i1 %empty, label %free, label %loop
+free:
+  call void @kat_llvm_drop_ptr(ptr %entries)
+  store ptr null, ptr %entriesp
+  store i64 0, ptr %capp
+  store i64 0, ptr %filledp
+  ret void
+loop:
+  %nc = phi i64 [16, %entry], [%nc2, %double]
+  %nc10 = sdiv i64 %nc, 10
+  %nc7 = mul i64 %nc10, 7
+  %ncrem = srem i64 %nc, 10
+  %nrem7 = mul i64 %ncrem, 7
+  %nrem7d = sdiv i64 %nrem7, 10
+  %ncusable = add i64 %nc7, %nrem7d
+  %enough = icmp sle i64 %len, %ncusable
+  br i1 %enough, label %check, label %double
+double:
+  %nc2 = shl i64 %nc, 1
+  br label %loop
+check:
+  %samecap = icmp eq i64 %nc, %cap
+  %notomb = icmp eq i64 %filled, %len
+  %skip = and i1 %samecap, %notomb
+  br i1 %skip, label %done, label %rehash
+rehash:
+  call void @{p}_rehash(ptr %m, i64 %nc)
+  br label %done
+done:
+  ret void
 }}
 
 define void @{p}_set(ptr %m, {kir} %key, {vir} %val) {{
@@ -3660,6 +3985,8 @@ done:
         if _is_ref_scalar(pt):
             return "ptr", self.gen_borrow_ptr(fn, arg)
         val = self.gen_value_as(fn, arg, _base(pt))
+        if pt == "&str" and self.is_fresh_owned(fn, arg):
+            self.track_temp(fn, "str", val)
         val = self.coerce(fn, val, self.expr_type(fn, arg),
                           _base(pt), node)
         return self.ir_type(pt, node), val
@@ -4459,6 +4786,49 @@ done:
         fn.emit(f"{out} = ptrtoint ptr {gp} to i64")
         return out
 
+    def approx_type_size(self, t, seen=()):
+        """Static size estimate for perf gating only (the
+        sortBy permute window): a wrong estimate costs
+        speed, never correctness, because both permute
+        shapes are correct for every element type and the
+        helper re-checks the real size. None = unknown."""
+        if not t or t in seen:
+            return None
+        if t.startswith("&"):
+            return 8
+        t = _base(t)
+        if t in ("i64", "f64", "str", "u64", "i32", "f32",
+                 "u32", "bool", "char"):
+            return {"bool": 1, "char": 4}.get(
+                t, 4 if t in ("i32", "f32", "u32") else 8)
+        if _vec_elem(t) is not None:
+            return 24
+        if _map_parts(t) is not None:
+            return 32
+        if _fn_type_parts(t) is not None:
+            return 16
+        ap = _array_parts(t)
+        if ap is not None:
+            inner = self.approx_type_size(ap[0], seen)
+            return None if inner is None else inner * ap[1]
+        decl = self.structs.get(t)
+        if decl is not None:
+            total, align = 0, 1
+            for _fname, ftype in decl.get("fields", []):
+                fsize = self.approx_type_size(
+                    ftype, seen + (t,))
+                if fsize is None:
+                    return None
+                falign = min(fsize, 8) if fsize else 1
+                # bool fields pack at byte alignment.
+                if _base(ftype) == "bool":
+                    falign = 1
+                align = max(align, falign)
+                total = (total + falign - 1) // falign \
+                    * falign + fsize
+            return (total + align - 1) // align * align
+        return None
+
     def vec_push_val(self, fn, vec_ptr, elem, val, node=None):
         irt = self.ir_type(elem, node)
         size = self.elem_size(fn, elem, node)
@@ -4705,6 +5075,14 @@ done:
             return self.vec_elem_ptr(fn, e, vec_ptr), \
                 _base(e.get("type"))
         if k == "call" and e.get("method") and \
+                e["method"][0] == "Array" and \
+                e["method"][2] in ("get", "first", "last"):
+            # Slice 111: &T result: the element address itself.
+            arr_ptr, _ = self.gen_place(
+                fn, e["fn"]["e"], track_fresh=True)
+            return self.array_elem_ptr(fn, e, arr_ptr), \
+                _base(e.get("type"))
+        if k == "call" and e.get("method") and \
                 e["method"][0] == "Map" and \
                 e["method"][2] in ("get", "getOr") and \
                 _is_ref_scalar(e.get("type")):
@@ -4868,6 +5246,16 @@ done:
         """Address of the borrowed place: &x / &mut x, &p.field,
         an auto-borrowed variable, or a reborrowed &T local."""
         inner = e["e"] if e.get("k") == "borrow" else e
+        if inner.get("k") == "str":
+            # Slice 100: &"missing" where an address is wanted
+            # (getOr borrowed default, ref if/match arm): spill
+            # the static literal into a slot, like &x on a str
+            # local. The slot is only ever loaded through.
+            slot = fn.fresh()
+            fn.emit(f"{slot} = alloca ptr")
+            fn.emit(f"store ptr {self.gen_expr(fn, inner)}, "
+                    f"ptr {slot}")
+            return slot
         if inner.get("k") == "matchexpr" and \
                 _is_ref_scalar(inner.get("type")):
             # phi of &T pointers, raw (gen_expr would deref)
@@ -4878,11 +5266,16 @@ done:
                 (inner.get("k") == "call"
                  and (inner.get("method")
                       or _is_ref_scalar(inner.get("type")))):
-            ptr, _ = self.gen_place(fn, inner)
+            ptr, _ = self.gen_place(fn, inner,
+                                    track_fresh=True)
             return ptr
-        raise LlvmUnsupported(
-            "borrow of a temporary is not in the LLVM backend "
-            "yet", e.get("line"))
+        # Slice 102: a temporary auto-borrowed into &T
+        # (show(Point { ... }), show(makePoint()), show(41))
+        # spills to a statement temp; gen_place materializes
+        # it and track_fresh drops an owned one at statement
+        # end, mirroring C's late_spill.
+        ptr, _ = self.gen_place(fn, inner, track_fresh=True)
+        return ptr
 
     def gen_ifexpr(self, fn, e):
         t = self.expr_type(fn, e)
@@ -5893,6 +6286,8 @@ done:
             return self.str_const(whole)
         pieces = [(k, p) for k, p in e["parts"]
                   if k != "text" or p]
+        if len(pieces) > 1:
+            return self._gen_interp_fused(fn, pieces)
         multi = len(pieces) > 1
         acc = None
         acc_owned = False
@@ -5934,6 +6329,199 @@ done:
                 acc = t
                 acc_owned = True
         return acc if acc is not None else self.str_const("")
+
+    def _gen_interp_fused(self, fn, pieces):
+        """Perf (2026-12-24): multi-piece interpolation in ONE
+        allocation. The old chain paid an alloc + a drop per
+        piece ("item-{i}-{j}" = concat_i64 + concat +
+        concat_i64, 146 ms per 1.6M strings where the Vec
+        around it cost ~3). Pieces still evaluate strictly
+        left to right; only the concatenations fuse: text
+        lengths are constants, str pieces strlen, i64 pieces
+        render reversed digits into a stack tmp (no strOf
+        alloc), then one malloc and a memcpy / i64_copy per
+        piece. Owned str pieces track_temp exactly as the
+        chain did (dropped at statement end, spilled so the
+        malloc's possible collection sees them as roots);
+        borrowed pieces read through their owner. Semantics
+        match the chain: same bytes, same piece order, one
+        fresh owned result."""
+        parts = []  # (kind, ptr/tmp, len, ndigits, sign)
+        for kind, part in pieces:
+            if kind == "text":
+                parts.append(("str", self.str_const(part),
+                              len(part.encode("utf-8")),
+                              None, None))
+            elif self.expr_type(fn, part) == "i64" and \
+                    not part.get("display_type"):
+                v = self.gen_expr(fn, part)
+                fn.tmp += 1
+                tmp = f"%interp.tmp.{fn.tmp}"
+                fn.emit(f"{tmp} = alloca [32 x i8]")
+                ndig = fn.fresh()
+                fn.emit(f"{ndig} = call i64 "
+                        f"@kat_llvm_i64_rev(i64 {v}, "
+                        f"ptr {tmp})")
+                neg = fn.fresh()
+                fn.emit(f"{neg} = icmp slt i64 {v}, 0")
+                sign = fn.fresh()
+                fn.emit(f"{sign} = zext i1 {neg} to i64")
+                length = fn.fresh()
+                fn.emit(f"{length} = add i64 {ndig}, {sign}")
+                parts.append(("i64", tmp, length, ndig, sign))
+            else:
+                pt = self.expr_type(fn, part)
+                piece = self.to_str(fn, part)
+                if pt != "str" or \
+                        self.is_fresh_owned(fn, part):
+                    self.track_temp(fn, "str", piece)
+                length = fn.fresh()
+                fn.emit(f"{length} = call i64 @strlen"
+                        f"(ptr {piece})")
+                parts.append(("str", piece, length,
+                              None, None))
+        return self._emit_fused_str(fn, parts)
+
+    def _emit_fused_str(self, fn, parts):
+        """Fill ONE malloc from pre-evaluated pieces
+        (kind, ptr/tmp, len, ndigits, sign): memcpy per str
+        piece, i64_copy per i64 piece, NUL at total. Shared
+        by fused interpolation and fused concat chains."""
+        total = parts[0][2]
+        for _k, _p, length, _n, _s in parts[1:]:
+            if isinstance(total, int) and \
+                    isinstance(length, int):
+                total += length
+            else:
+                t = fn.fresh()
+                fn.emit(f"{t} = add i64 {total}, {length}")
+                total = t
+        cap = fn.fresh()
+        fn.emit(f"{cap} = add i64 {total}, 1")
+        buf = fn.fresh()
+        fn.emit(f"{buf} = call ptr @kat_gc_malloc"
+                f"(i64 {cap})")
+        off = 0
+        for kind, ptr, length, ndig, sign in parts:
+            if off == 0:
+                dst = buf
+            else:
+                dst = fn.fresh()
+                fn.emit(f"{dst} = getelementptr i8, "
+                        f"ptr {buf}, i64 {off}")
+            if kind == "i64":
+                # Sign byte first; the digit copy overwrites
+                # it when sign is 0 (ndig >= 1 always), the
+                # same trick kat_llvm_concat_i64 uses.
+                fn.emit(f"store i8 45, ptr {dst}")
+                ddst = fn.fresh()
+                fn.emit(f"{ddst} = getelementptr i8, "
+                        f"ptr {dst}, i64 {sign}")
+                fn.emit(f"call void @kat_llvm_i64_copy"
+                        f"(ptr {ddst}, ptr {ptr}, "
+                        f"i64 {ndig})")
+            elif length != 0:
+                fn.emit(f"call ptr @memcpy(ptr {dst}, "
+                        f"ptr {ptr}, i64 {length})")
+            if isinstance(off, int) and \
+                    isinstance(length, int):
+                off += length
+            else:
+                t = fn.fresh()
+                fn.emit(f"{t} = add i64 {off}, {length}")
+                off = t
+        end = fn.fresh()
+        fn.emit(f"{end} = getelementptr i8, ptr {buf}, "
+                f"i64 {total}")
+        fn.emit(f"store i8 0, ptr {end}")
+        return buf
+
+    def _concat_operands(self, fn, e):
+        """Flatten a str `+` chain to its operands in
+        evaluation (left-to-right) order, or None when e is
+        not a 3+-operand chain (2-operand concat already
+        fuses via kat_llvm_concat/_i64). Only bin `+` nodes
+        whose both sides are str flatten; anything else is
+        an operand evaluated as-is."""
+        if e.get("k") != "bin" or e.get("op") != "+":
+            return None
+        if self.expr_type(fn, e["l"]) != "str" or \
+                self.expr_type(fn, e["r"]) != "str":
+            return None
+        ops = []
+        for side in (e["l"], e["r"]):
+            sub = self._concat_chain(fn, side)
+            if sub is not None:
+                ops.extend(sub)
+            else:
+                ops.append(side)
+        return ops if len(ops) >= 3 else None
+
+    def _concat_chain(self, fn, e):
+        """Operand list of any str `+` node (2+), else None;
+        _concat_operands applies the 3+ threshold on top."""
+        if e.get("k") != "bin" or e.get("op") != "+":
+            return None
+        if self.expr_type(fn, e["l"]) != "str" or \
+                self.expr_type(fn, e["r"]) != "str":
+            return None
+        ops = []
+        for side in (e["l"], e["r"]):
+            sub = self._concat_chain(fn, side)
+            if sub is not None:
+                ops.extend(sub)
+            else:
+                ops.append(side)
+        return ops
+
+    def _gen_concat_fused(self, fn, operands):
+        """Perf (2026-12-24): `a + b + c` in ONE allocation,
+        same builder shape as fused interpolation. The old
+        chain paid an alloc + a drop per `+` ("item-" +
+        strOf(i) + "-" + strOf(j) = concat_i64 + concat +
+        concat_i64). Operands evaluate strictly left to
+        right; literal operands are constant pieces,
+        strOf(i64) renders digits into a stack tmp (no
+        strOf alloc), other operands strlen. Fresh owned
+        operands track_temp exactly as the chain did
+        (dropped at statement end, spilled so a collecting
+        malloc sees them as roots); borrowed operands read
+        through their owner. Same bytes, same order, one
+        fresh owned result."""
+        parts = []  # (kind, ptr/tmp, len, ndigits, sign)
+        for operand in operands:
+            lit = self.const_str(operand)
+            if lit is not None:
+                parts.append(("str", self.str_const(lit),
+                              len(lit.encode("utf-8")),
+                              None, None))
+                continue
+            arg = self._str_of_i64_arg(fn, operand)
+            if arg is not None:
+                v = self.gen_expr(fn, arg)
+                fn.tmp += 1
+                tmp = f"%concat.tmp.{fn.tmp}"
+                fn.emit(f"{tmp} = alloca [32 x i8]")
+                ndig = fn.fresh()
+                fn.emit(f"{ndig} = call i64 "
+                        f"@kat_llvm_i64_rev(i64 {v}, "
+                        f"ptr {tmp})")
+                neg = fn.fresh()
+                fn.emit(f"{neg} = icmp slt i64 {v}, 0")
+                sign = fn.fresh()
+                fn.emit(f"{sign} = zext i1 {neg} to i64")
+                length = fn.fresh()
+                fn.emit(f"{length} = add i64 {ndig}, {sign}")
+                parts.append(("i64", tmp, length, ndig, sign))
+                continue
+            piece = self.gen_expr(fn, operand)
+            if self.is_fresh_owned(fn, operand):
+                self.track_temp(fn, "str", piece)
+            length = fn.fresh()
+            fn.emit(f"{length} = call i64 @strlen"
+                    f"(ptr {piece})")
+            parts.append(("str", piece, length, None, None))
+        return self._emit_fused_str(fn, parts)
 
     def trait_fn_name(self, t, trait, method):
         """Slice 32: IR fn name of t's impl trait method, or None."""
@@ -6772,6 +7360,12 @@ done:
             whole = self.const_str(e)
             if whole is not None:
                 return self.str_const(whole)
+            # Perf loop 2026-12-24: 3+-operand chains fuse
+            # into one allocation (see _gen_concat_fused);
+            # 2-operand shapes keep the paths below.
+            operands = self._concat_operands(fn, e)
+            if operands is not None:
+                return self._gen_concat_fused(fn, operands)
             # Perf loop 2026-12-23: "lit" + strOf(i) (the alloc
             # bench) and strOf(i) + s fuse to one allocation.
             # Operand evaluation order is unchanged; the fused
@@ -8110,6 +8704,8 @@ done:
                 return self.gen_map_method(fn, e)
             if kind == "Chan":
                 return self.gen_chan_method(fn, e)
+            if kind == "Array":
+                return self.gen_array_method(fn, e)
             raise LlvmUnsupported(
                 f"{kind} methods are not in the LLVM backend "
                 f"yet (slices 1-68: functions/structs/Vec/[T; N]/"
@@ -8381,7 +8977,7 @@ done:
             return out
         if name in _NATIVE13 or name in (
                 "envGet", "pi", "eConst", "tau", "split",
-                "join", "args"):
+                "join", "args", "lines", "isEmpty"):
             return self.gen_native(fn, e, name, args)
         if e.get("generic_fn"):
             name = _mono_name(e["generic_fn"], e["type_args"])
@@ -8438,18 +9034,41 @@ done:
             fn.emit(f"{out} = call ptr @kat_llvm_vec_join"
                     f"(ptr {vec_ptr}, ptr {sep})")
             return out
-        if name in ("split", "args"):
+        if name == "isEmpty":
+            # Slice 92: one byte load, like C.
+            text = self.gen_native_arg(fn, args[0])
+            byte = fn.fresh()
+            fn.emit(f"{byte} = load i8, ptr {text}")
+            out = fn.fresh()
+            fn.emit(f"{out} = icmp eq i8 {byte}, 0")
+            return out
+        if name in ("split", "lines"):
+            # Perf loop 2026-12-24: single-pass runtime
+            # helpers. The old gen loop called count +
+            # part(i), and part(i) rescanned from the
+            # start (plus substring strlen of the tail)
+            # per piece -- O(n^2) on real CSV/log text.
+            text = self.gen_native_arg(fn, args[0])
+            fn.tmp += 1
+            vec_ptr = f"%native.vec.{fn.tmp}"
+            fn.emit(f"{vec_ptr} = alloca %kat.vec")
+            fn.emit(f"store %kat.vec zeroinitializer, "
+                    f"ptr {vec_ptr}")
             if name == "split":
-                text = self.gen_native_arg(fn, args[0])
                 sep = self.gen_native_arg(fn, args[1])
-                count = fn.fresh()
-                fn.emit(f"{count} = call i64 "
-                        f"@kat_llvm_split_count(ptr {text}, "
+                fn.emit(f"call void @kat_llvm_split_into"
+                        f"(ptr {vec_ptr}, ptr {text}, "
                         f"ptr {sep})")
             else:
-                count = fn.fresh()
-                fn.emit(f"{count} = call i64 "
-                        f"@kat_llvm_arg_count()")
+                fn.emit(f"call void @kat_llvm_lines_into"
+                        f"(ptr {vec_ptr}, ptr {text})")
+            out = fn.fresh()
+            fn.emit(f"{out} = load %kat.vec, ptr {vec_ptr}")
+            return out
+        if name == "args":
+            count = fn.fresh()
+            fn.emit(f"{count} = call i64 "
+                    f"@kat_llvm_arg_count()")
             fn.tmp += 1
             vec_ptr = f"%native.vec.{fn.tmp}"
             idx_slot = f"%native.idx.{fn.tmp}"
@@ -8472,13 +9091,8 @@ done:
             fn.terminated = True
             fn.block(body_l)
             part = fn.fresh()
-            if name == "split":
-                fn.emit(f"{part} = call ptr "
-                        f"@kat_llvm_split_part(ptr {text}, "
-                        f"ptr {sep}, i64 {cur})")
-            else:
-                fn.emit(f"{part} = call ptr @kat_llvm_arg"
-                        f"(i64 {cur})")
+            fn.emit(f"{part} = call ptr @kat_llvm_arg"
+                    f"(i64 {cur})")
             self.vec_push_val(fn, vec_ptr, "str", part, e)
             nxt = fn.fresh()
             fn.emit(f"{nxt} = add i64 {cur}, 1")
@@ -8846,6 +9460,18 @@ done:
             fn.emit(f"call void @{info['prefix']}_clear"
                     f"(ptr {map_ptr})")
             return "0"
+        if method == "capacity":
+            _, cap = self._map_entries_cap(fn, map_ptr)
+            return cap
+        if method == "reserve":
+            n = self.gen_expr(fn, args[0])
+            fn.emit(f"call void @{info['prefix']}_reserve"
+                    f"(ptr {map_ptr}, i64 {n})")
+            return "0"
+        if method == "shrinkToFit":
+            fn.emit(f"call void @{info['prefix']}_shrinkToFit"
+                    f"(ptr {map_ptr})")
+            return "0"
         if method in ("keys", "values", "clone"):
             entries, cap = self._map_entries_cap(fn, map_ptr)
             fn.tmp += 1
@@ -9009,7 +9635,8 @@ done:
         raise LlvmUnsupported(
             f"Map.{method}() is not in the LLVM backend yet "
             f"(slices 6+9: set/get/getOr/has/remove/len/"
-            f"isEmpty/clear/keys/values/clone/extend + closure "
+            f"isEmpty/clear/keys/values/clone/extend/capacity/"
+            f"reserve/shrinkToFit + closure "
             f"retain/any/all/count/forEach)", e.get("line"))
 
     # -- Vec closure methods (slice 9) ---------------------------
@@ -9652,17 +10279,32 @@ done:
                                 f"i64 {key}, {cur}")
 
                     def take():
+                        # Slice 119: owned str keys drop
+                        # (old best here, loser in else,
+                        # final best after the loop).
+                        if ret_t == "str":
+                            self.emit_drop_value(
+                                fn, "str", cur)
                         fn.emit(f"store {key_irt} {key}, "
                                 f"ptr {best_k}")
                         fn.emit(f"store i64 {idx}, "
                                 f"ptr {best_i}")
 
-                    self._if(fn, better, take,
+                    def lose():
+                        if ret_t == "str":
+                            self.emit_drop_value(
+                                fn, "str", key)
+
+                    self._if(fn, better, take, lose,
                              hint="vec" + method)
 
                 self._vec_closure_loop(fn, vec_ptr, elem,
                                        "vec" + method, body,
                                        start="1")
+                if ret_t == "str":
+                    self.emit_drop_value(
+                        fn, "str",
+                        load_slot(best_k, key_irt))
                 idx = load_slot(best_i, "i64")
                 val = self._load_elem_at(fn, vec_ptr, elem,
                                          idx, e)
@@ -9697,9 +10339,19 @@ done:
                 # insertion below 64 elements, and C's
                 # shell sort (gap = len/2 halving, compare
                 # (key, index) so equal keys keep original
-                # order) above. Final order is identical
-                # to the old stable insertion sort and to
-                # C in every case.
+                # order) above. Perf (2026-12-24): i64/f64
+                # keys at >= 1024 now LSD-radix the indices
+                # (stable scatter, like Vec.sort radix) and
+                # bool keys counting-partition them; str
+                # keys >= 64 stable-merge the indices
+                # (shell measured 2-3x slower, C micro
+                # 2026-12-24). A strictly-descending scan
+                # hit reverses the indices in O(n) for
+                # every key type (strict, so no equal
+                # keys exist and stability is kept).
+                # Final
+                # order is identical to the old stable
+                # insertion sort and to C in every case.
                 ksize = self.elem_size(fn, ret_t
                                        if ret_t != "&str"
                                        else "str", e)
@@ -10037,12 +10689,528 @@ done:
                     fn.branch(gcond_l)
                     fn.block(gend_l)
 
-                # Presorted scan: breaks at the first
-                # descent, so random input pays a couple
-                # of compares and sorted input skips the
-                # sort entirely (the permute below still
-                # runs, keeping cap = len like C).
+                def emit_for(name, bound, body):
+                    i_slot = result_slot("i64", "0")
+                    cond_l = fn.fresh_label(name + ".c")
+                    body_l = fn.fresh_label(name + ".b")
+                    end_l = fn.fresh_label(name + ".e")
+                    fn.branch(cond_l)
+                    fn.block(cond_l)
+                    i_v = load_slot(i_slot, "i64")
+                    go = fn.fresh()
+                    fn.emit(f"{go} = icmp slt i64 {i_v}, "
+                            f"{bound}")
+                    fn.emit(f"br i1 {go}, label %{body_l}, "
+                            f"label %{end_l}")
+                    fn.terminated = True
+                    fn.block(body_l)
+                    body(load_slot(i_slot, "i64"))
+                    i_v = load_slot(i_slot, "i64")
+                    nxt = fn.fresh()
+                    fn.emit(f"{nxt} = add i64 {i_v}, 1")
+                    fn.emit(f"store i64 {nxt}, ptr {i_slot}")
+                    fn.branch(cond_l)
+                    fn.block(end_l)
+
+                def emit_radix_sortby():
+                    # 11-bit LSD radix over the indices at
+                    # len >= 1024 (same digit width Vec.sort
+                    # measured best). Keys are first
+                    # rewritten in place as order-preserving
+                    # u64s (i64 sign flip; f64 NaN greatest,
+                    # -0 == +0, slice 51), so each of the 6
+                    # stable passes just loads keys[idx];
+                    # stability keeps equal keys in input
+                    # order, exactly the shell tie-break.
+                    # 6 passes is even: result lands back
+                    # in idxs. Aux + 2048 counts, one alloc.
+                    def transform(i_v):
+                        v = load_key(i_v)
+                        if ret_t == "i64":
+                            out = fn.fresh()
+                            fn.emit(
+                                f"{out} = xor i64 {v}, "
+                                f"-9223372036854775808")
+                        else:
+                            bits = fn.fresh()
+                            fn.emit(f"{bits} = bitcast "
+                                    f"double {v} to i64")
+                            ab = fn.fresh()
+                            fn.emit(f"{ab} = and i64 {bits}, "
+                                    f"9223372036854775807")
+                            isnan = fn.fresh()
+                            fn.emit(
+                                f"{isnan} = icmp ugt i64 "
+                                f"{ab}, 9218868437227405312")
+                            iszero = fn.fresh()
+                            fn.emit(f"{iszero} = icmp eq "
+                                    f"i64 {ab}, 0")
+                            sign = fn.fresh()
+                            fn.emit(f"{sign} = icmp slt i64 "
+                                    f"{bits}, 0")
+                            flipped = fn.fresh()
+                            fn.emit(f"{flipped} = xor i64 "
+                                    f"{bits}, -1")
+                            pos = fn.fresh()
+                            fn.emit(
+                                f"{pos} = or i64 {bits}, "
+                                f"-9223372036854775808")
+                            normal = fn.fresh()
+                            fn.emit(f"{normal} = select i1 "
+                                    f"{sign}, i64 {flipped}, "
+                                    f"i64 {pos}")
+                            canon = fn.fresh()
+                            fn.emit(
+                                f"{canon} = select i1 "
+                                f"{iszero}, i64 "
+                                f"-9223372036854775808, "
+                                f"i64 {normal}")
+                            out = fn.fresh()
+                            fn.emit(f"{out} = select i1 "
+                                    f"{isnan}, i64 -1, "
+                                    f"i64 {canon}")
+                        kp = fn.fresh()
+                        fn.emit(f"{kp} = getelementptr i64, "
+                                f"ptr {keys}, i64 {i_v}")
+                        fn.emit(f"store i64 {out}, ptr {kp}")
+
+                    emit_for("vecsortby.rtr", length,
+                             transform)
+                    abytes = fn.fresh()
+                    fn.emit(f"{abytes} = mul i64 "
+                            f"{length}, 8")
+                    total = fn.fresh()
+                    fn.emit(f"{total} = add i64 "
+                            f"{abytes}, 16384")
+                    aux = self._malloc_checked(fn, total)
+                    counts = fn.fresh()
+                    fn.emit(f"{counts} = getelementptr "
+                            f"i8, ptr {aux}, i64 {abytes}")
+                    src_slot = result_slot("ptr", idxs)
+                    dst_slot = result_slot("ptr", aux)
+                    shift_slot = result_slot("i64", "0")
+                    run_slot = result_slot("i64", "0")
+
+                    def digit(idx, shift):
+                        kp = fn.fresh()
+                        fn.emit(f"{kp} = getelementptr i64, "
+                                f"ptr {keys}, i64 {idx}")
+                        k = fn.fresh()
+                        fn.emit(f"{k} = load i64, ptr {kp}")
+                        sh = fn.fresh()
+                        fn.emit(f"{sh} = lshr i64 {k}, "
+                                f"{shift}")
+                        out = fn.fresh()
+                        fn.emit(f"{out} = and i64 {sh}, "
+                                f"2047")
+                        return out
+
+                    def count_ptr(d):
+                        q = fn.fresh()
+                        fn.emit(f"{q} = getelementptr "
+                                f"i64, ptr {counts}, "
+                                f"i64 {d}")
+                        return q
+
+                    def load_from(base, i_v):
+                        q = fn.fresh()
+                        fn.emit(f"{q} = getelementptr i64, "
+                                f"ptr {base}, i64 {i_v}")
+                        out = fn.fresh()
+                        fn.emit(f"{out} = load i64, ptr {q}")
+                        return out
+
+                    pcond = fn.fresh_label("vecsortby.rpc")
+                    pbody = fn.fresh_label("vecsortby.rpb")
+                    pend = fn.fresh_label("vecsortby.rpe")
+                    fn.branch(pcond)
+                    fn.block(pcond)
+                    shift = load_slot(shift_slot, "i64")
+                    go = fn.fresh()
+                    fn.emit(f"{go} = icmp slt i64 "
+                            f"{shift}, 64")
+                    fn.emit(f"br i1 {go}, label "
+                            f"%{pbody}, label %{pend}")
+                    fn.terminated = True
+                    fn.block(pbody)
+                    fn.emit(f"call ptr @memset(ptr "
+                            f"{counts}, i32 0, i64 16384)")
+
+                    def count_body(i_v):
+                        src = load_slot(src_slot, "ptr")
+                        shift = load_slot(shift_slot, "i64")
+                        idx = load_from(src, i_v)
+                        cp = count_ptr(digit(idx, shift))
+                        c = fn.fresh()
+                        fn.emit(f"{c} = load i64, ptr {cp}")
+                        nxt = fn.fresh()
+                        fn.emit(f"{nxt} = add i64 {c}, 1")
+                        fn.emit(f"store i64 {nxt}, "
+                                f"ptr {cp}")
+
+                    emit_for("vecsortby.rcnt", length,
+                             count_body)
+                    fn.emit(f"store i64 0, ptr {run_slot}")
+
+                    def prefix_body(b_v):
+                        cp = count_ptr(b_v)
+                        c = fn.fresh()
+                        fn.emit(f"{c} = load i64, ptr {cp}")
+                        run = load_slot(run_slot, "i64")
+                        fn.emit(f"store i64 {run}, "
+                                f"ptr {cp}")
+                        nxt = fn.fresh()
+                        fn.emit(f"{nxt} = add i64 "
+                                f"{run}, {c}")
+                        fn.emit(f"store i64 {nxt}, "
+                                f"ptr {run_slot}")
+
+                    emit_for("vecsortby.rpre", "2048",
+                             prefix_body)
+
+                    def scatter_body(i_v):
+                        src = load_slot(src_slot, "ptr")
+                        dst = load_slot(dst_slot, "ptr")
+                        shift = load_slot(shift_slot, "i64")
+                        idx = load_from(src, i_v)
+                        cp = count_ptr(digit(idx, shift))
+                        pos = fn.fresh()
+                        fn.emit(f"{pos} = load i64, ptr {cp}")
+                        nxt = fn.fresh()
+                        fn.emit(f"{nxt} = add i64 "
+                                f"{pos}, 1")
+                        fn.emit(f"store i64 {nxt}, "
+                                f"ptr {cp}")
+                        dp = fn.fresh()
+                        fn.emit(f"{dp} = getelementptr i64, "
+                                f"ptr {dst}, i64 {pos}")
+                        fn.emit(f"store i64 {idx}, ptr {dp}")
+
+                    emit_for("vecsortby.rsca", length,
+                             scatter_body)
+                    src = load_slot(src_slot, "ptr")
+                    dst = load_slot(dst_slot, "ptr")
+                    fn.emit(f"store ptr {dst}, "
+                            f"ptr {src_slot}")
+                    fn.emit(f"store ptr {src}, "
+                            f"ptr {dst_slot}")
+                    shift = load_slot(shift_slot, "i64")
+                    nxt = fn.fresh()
+                    fn.emit(f"{nxt} = add i64 {shift}, "
+                            f"11")
+                    fn.emit(f"store i64 {nxt}, "
+                            f"ptr {shift_slot}")
+                    fn.branch(pcond)
+                    fn.block(pend)
+                    fn.emit(f"call void @kat_gc_free"
+                            f"(ptr {aux})")
+
+                def emit_bool_count():
+                    # Bool keys at len >= 1024: stable
+                    # counting partition (falses first, in
+                    # input order, then trues) instead of
+                    # shell compares. One aux alloc.
+                    abytes = fn.fresh()
+                    fn.emit(f"{abytes} = mul i64 "
+                            f"{length}, 8")
+                    aux = self._malloc_checked(fn, abytes)
+                    fpos_slot = result_slot("i64", "0")
+                    tpos_slot = result_slot("i64", "0")
+
+                    def count_body(i_v):
+                        idx = load_idx(i_v)
+                        flag = load_key(idx)
+                        inc = fn.fresh()
+                        fn.emit(f"{inc} = select i1 {flag}, "
+                                f"i64 0, i64 1")
+                        cur = load_slot(fpos_slot, "i64")
+                        nxt = fn.fresh()
+                        fn.emit(f"{nxt} = add i64 {cur}, "
+                                f"{inc}")
+                        fn.emit(f"store i64 {nxt}, "
+                                f"ptr {fpos_slot}")
+
+                    emit_for("vecsortby.bcnt", length,
+                             count_body)
+                    falses = load_slot(fpos_slot, "i64")
+                    fn.emit(f"store i64 {falses}, "
+                            f"ptr {tpos_slot}")
+                    fn.emit(f"store i64 0, ptr {fpos_slot}")
+
+                    def scatter_body(i_v):
+                        idx = load_idx(i_v)
+                        flag = load_key(idx)
+                        fpos = load_slot(fpos_slot, "i64")
+                        tpos = load_slot(tpos_slot, "i64")
+                        pos = fn.fresh()
+                        fn.emit(f"{pos} = select i1 {flag}, "
+                                f"i64 {tpos}, i64 {fpos}")
+                        dp = fn.fresh()
+                        fn.emit(f"{dp} = getelementptr i64, "
+                                f"ptr {aux}, i64 {pos}")
+                        fn.emit(f"store i64 {idx}, ptr {dp}")
+                        finc = fn.fresh()
+                        fn.emit(f"{finc} = select i1 {flag}, "
+                                f"i64 0, i64 1")
+                        nf = fn.fresh()
+                        fn.emit(f"{nf} = add i64 {fpos}, "
+                                f"{finc}")
+                        fn.emit(f"store i64 {nf}, "
+                                f"ptr {fpos_slot}")
+                        tinc = fn.fresh()
+                        fn.emit(f"{tinc} = select i1 {flag}, "
+                                f"i64 1, i64 0")
+                        nt = fn.fresh()
+                        fn.emit(f"{nt} = add i64 {tpos}, "
+                                f"{tinc}")
+                        fn.emit(f"store i64 {nt}, "
+                                f"ptr {tpos_slot}")
+
+                    emit_for("vecsortby.bsca", length,
+                             scatter_body)
+                    fn.emit(f"call ptr @memcpy(ptr {idxs}, "
+                            f"ptr {aux}, i64 {abytes})")
+                    fn.emit(f"call void @kat_gc_free"
+                            f"(ptr {aux})")
+
+
+                def emit_merge_sortby():
+                    # Str keys >= 64: bottom-up stable
+                    # merge over the indices, ping-pong
+                    # with an aux buffer. C micro
+                    # (2026-12-24, keys "k%lu" %5000):
+                    # shell 13.70/291.28 ms at 20k/100k,
+                    # merge 6.39/95.19 -- shell's strided
+                    # compares thrash cache and repeat
+                    # strcmp work. qsort_r was faster
+                    # still in the C micro (6.38/40.97)
+                    # but measured neutral in the real
+                    # Kat shape (2026-12-24 perf loop:
+                    # cpu within noise on 30x100k pooled
+                    # keys and 10x100k built keys, sort
+                    # is a minority of build+extract+
+                    # permute), so merge stays; it keeps
+                    # the (key, index) total order via
+                    # key_before, identical to shell/C.
+                    abytes = fn.fresh()
+                    fn.emit(f"{abytes} = mul i64 "
+                            f"{length}, 8")
+                    aux = self._malloc_checked(fn, abytes)
+                    src_slot = result_slot("ptr", idxs)
+                    dst_slot = result_slot("ptr", aux)
+                    width_slot = result_slot("i64", "1")
+                    lo_slot = result_slot("i64", "0")
+                    mid_slot = result_slot("i64", "0")
+                    hi_slot = result_slot("i64", "0")
+                    i_slot = result_slot("i64", "0")
+                    j_slot = result_slot("i64", "0")
+                    k_slot = result_slot("i64", "0")
+
+                    def load_from(base, i):
+                        q = fn.fresh()
+                        fn.emit(f"{q} = getelementptr i64, "
+                                f"ptr {base}, i64 {i}")
+                        out = fn.fresh()
+                        fn.emit(f"{out} = load i64, ptr {q}")
+                        return out
+
+                    def store_to(base, i, v):
+                        q = fn.fresh()
+                        fn.emit(f"{q} = getelementptr i64, "
+                                f"ptr {base}, i64 {i}")
+                        fn.emit(f"store i64 {v}, ptr {q}")
+
+                    def clamp_len(v):
+                        over = fn.fresh()
+                        fn.emit(f"{over} = icmp sgt i64 "
+                                f"{v}, {length}")
+                        out = fn.fresh()
+                        fn.emit(f"{out} = select i1 {over}, "
+                                f"i64 {length}, i64 {v}")
+                        return out
+
+                    pcond = fn.fresh_label("vecsortby.mpc")
+                    pbody = fn.fresh_label("vecsortby.mpb")
+                    pend = fn.fresh_label("vecsortby.mpe")
+                    fn.branch(pcond)
+                    fn.block(pcond)
+                    width = load_slot(width_slot, "i64")
+                    go = fn.fresh()
+                    fn.emit(f"{go} = icmp slt i64 "
+                            f"{width}, {length}")
+                    fn.emit(f"br i1 {go}, label %{pbody}, "
+                            f"label %{pend}")
+                    fn.terminated = True
+                    fn.block(pbody)
+                    fn.emit(f"store i64 0, ptr {lo_slot}")
+                    scond2 = fn.fresh_label("vecsortby.msc")
+                    sbody2 = fn.fresh_label("vecsortby.msb")
+                    send2 = fn.fresh_label("vecsortby.mse")
+                    fn.branch(scond2)
+                    fn.block(scond2)
+                    lo = load_slot(lo_slot, "i64")
+                    go = fn.fresh()
+                    fn.emit(f"{go} = icmp slt i64 {lo}, "
+                            f"{length}")
+                    fn.emit(f"br i1 {go}, label %{sbody2}, "
+                            f"label %{send2}")
+                    fn.terminated = True
+                    fn.block(sbody2)
+                    lo = load_slot(lo_slot, "i64")
+                    width = load_slot(width_slot, "i64")
+                    mid0 = fn.fresh()
+                    fn.emit(f"{mid0} = add i64 {lo}, "
+                            f"{width}")
+                    mid = clamp_len(mid0)
+                    fn.emit(f"store i64 {mid}, "
+                            f"ptr {mid_slot}")
+                    two_w = fn.fresh()
+                    fn.emit(f"{two_w} = add i64 {width}, "
+                            f"{width}")
+                    hi0 = fn.fresh()
+                    fn.emit(f"{hi0} = add i64 {lo}, "
+                            f"{two_w}")
+                    hi = clamp_len(hi0)
+                    fn.emit(f"store i64 {hi}, ptr {hi_slot}")
+                    fn.emit(f"store i64 {lo}, ptr {i_slot}")
+                    fn.emit(f"store i64 {mid}, ptr {j_slot}")
+                    fn.emit(f"store i64 {lo}, ptr {k_slot}")
+                    mcond = fn.fresh_label("vecsortby.mmc")
+                    mcmp = fn.fresh_label("vecsortby.mcmp")
+                    mdrain = fn.fresh_label("vecsortby.mdr")
+                    mleft = fn.fresh_label("vecsortby.mle")
+                    mright = fn.fresh_label("vecsortby.mri")
+                    mnext = fn.fresh_label("vecsortby.mnx")
+                    fn.branch(mcond)
+                    fn.block(mcond)
+                    i_v = load_slot(i_slot, "i64")
+                    mid = load_slot(mid_slot, "i64")
+                    has_i = fn.fresh()
+                    fn.emit(f"{has_i} = icmp slt i64 "
+                            f"{i_v}, {mid}")
+                    j_v = load_slot(j_slot, "i64")
+                    hi = load_slot(hi_slot, "i64")
+                    has_j = fn.fresh()
+                    fn.emit(f"{has_j} = icmp slt i64 "
+                            f"{j_v}, {hi}")
+                    both = fn.fresh()
+                    fn.emit(f"{both} = and i1 {has_i}, "
+                            f"{has_j}")
+                    fn.emit(f"br i1 {both}, label %{mcmp}, "
+                            f"label %{mdrain}")
+                    fn.terminated = True
+                    fn.block(mcmp)
+                    src = load_slot(src_slot, "ptr")
+                    i_v = load_slot(i_slot, "i64")
+                    j_v = load_slot(j_slot, "i64")
+                    # Take left unless it belongs after
+                    # right in (key, index) order.
+                    after = key_before(
+                        load_from(src, i_v),
+                        load_from(src, j_v))
+                    fn.emit(f"br i1 {after}, label "
+                            f"%{mright}, label %{mleft}")
+                    fn.terminated = True
+                    fn.block(mleft)
+                    src = load_slot(src_slot, "ptr")
+                    dst = load_slot(dst_slot, "ptr")
+                    i_v = load_slot(i_slot, "i64")
+                    k_v = load_slot(k_slot, "i64")
+                    store_to(dst, k_v, load_from(src, i_v))
+                    nxt = fn.fresh()
+                    fn.emit(f"{nxt} = add i64 {i_v}, 1")
+                    fn.emit(f"store i64 {nxt}, ptr {i_slot}")
+                    nxt = fn.fresh()
+                    fn.emit(f"{nxt} = add i64 {k_v}, 1")
+                    fn.emit(f"store i64 {nxt}, ptr {k_slot}")
+                    fn.branch(mcond)
+                    fn.block(mright)
+                    src = load_slot(src_slot, "ptr")
+                    dst = load_slot(dst_slot, "ptr")
+                    j_v = load_slot(j_slot, "i64")
+                    k_v = load_slot(k_slot, "i64")
+                    store_to(dst, k_v, load_from(src, j_v))
+                    nxt = fn.fresh()
+                    fn.emit(f"{nxt} = add i64 {j_v}, 1")
+                    fn.emit(f"store i64 {nxt}, ptr {j_slot}")
+                    nxt = fn.fresh()
+                    fn.emit(f"{nxt} = add i64 {k_v}, 1")
+                    fn.emit(f"store i64 {nxt}, ptr {k_slot}")
+                    fn.branch(mcond)
+                    fn.block(mdrain)
+                    i_v = load_slot(i_slot, "i64")
+                    mid = load_slot(mid_slot, "i64")
+                    has_i = fn.fresh()
+                    fn.emit(f"{has_i} = icmp slt i64 "
+                            f"{i_v}, {mid}")
+                    fn.emit(f"br i1 {has_i}, label "
+                            f"%{mleft}, label %{mnext}")
+                    fn.terminated = True
+                    fn.block(mnext)
+                    j_v = load_slot(j_slot, "i64")
+                    hi = load_slot(hi_slot, "i64")
+                    has_j = fn.fresh()
+                    fn.emit(f"{has_j} = icmp slt i64 "
+                            f"{j_v}, {hi}")
+                    segdone = fn.fresh_label(
+                        "vecsortby.msd")
+                    fn.emit(f"br i1 {has_j}, label "
+                            f"%{mright}, label %{segdone}")
+                    fn.terminated = True
+                    fn.block(segdone)
+                    lo = load_slot(lo_slot, "i64")
+                    width = load_slot(width_slot, "i64")
+                    two_w = fn.fresh()
+                    fn.emit(f"{two_w} = add i64 {width}, "
+                            f"{width}")
+                    nxt = fn.fresh()
+                    fn.emit(f"{nxt} = add i64 {lo}, "
+                            f"{two_w}")
+                    fn.emit(f"store i64 {nxt}, ptr {lo_slot}")
+                    fn.branch(scond2)
+                    fn.block(send2)
+                    src = load_slot(src_slot, "ptr")
+                    dst = load_slot(dst_slot, "ptr")
+                    fn.emit(f"store ptr {dst}, "
+                            f"ptr {src_slot}")
+                    fn.emit(f"store ptr {src}, "
+                            f"ptr {dst_slot}")
+                    width = load_slot(width_slot, "i64")
+                    nxt = fn.fresh()
+                    fn.emit(f"{nxt} = add i64 {width}, "
+                            f"{width}")
+                    fn.emit(f"store i64 {nxt}, "
+                            f"ptr {width_slot}")
+                    fn.branch(pcond)
+                    fn.block(pend)
+                    src = load_slot(src_slot, "ptr")
+                    in_aux = fn.fresh()
+                    fn.emit(f"{in_aux} = icmp ne ptr "
+                            f"{src}, {idxs}")
+
+                    def copy_back():
+                        fn.emit(f"call ptr @memcpy(ptr "
+                                f"{idxs}, ptr {aux}, "
+                                f"i64 {abytes})")
+
+                    self._if(fn, in_aux, copy_back,
+                             hint="vecsortby.mcopyback")
+                    fn.emit(f"call void @kat_gc_free"
+                            f"(ptr {aux})")
+
+                # Presorted scan: tracks ascending and
+                # strictly-descending at once, stopping
+                # as soon as both die (random input pays
+                # a couple of compares). Sorted skips
+                # the sort; strictly descending reverses
+                # the indices (strict means no equal
+                # keys, so stability cannot break --
+                # non-increasing with duplicates falls
+                # through to the real sort). Sorted skips
+                # the identity permute; cap = len either
+                # way, like C.
                 sorted_slot = result_slot("i1", "true")
+                desc_slot = result_slot("i1", "true")
                 si_slot = result_slot("i64", "1")
                 scond_l = fn.fresh_label(
                     "vecsortby.pcond")
@@ -10056,8 +11224,12 @@ done:
                 fn.emit(f"{lt} = icmp slt i64 {si_v}, "
                         f"{length}")
                 flag = load_slot(sorted_slot, "i1")
+                dflag = load_slot(desc_slot, "i1")
+                either = fn.fresh()
+                fn.emit(f"{either} = or i1 {flag}, "
+                        f"{dflag}")
                 go = fn.fresh()
-                fn.emit(f"{go} = and i1 {lt}, {flag}")
+                fn.emit(f"{go} = and i1 {lt}, {either}")
                 fn.emit(f"br i1 {go}, label %{sbody_l}, "
                         f"label %{send_l}")
                 fn.terminated = True
@@ -10068,63 +11240,202 @@ done:
                 prev = load_idx(sim1)
                 cur = load_idx(si_v)
                 gt = key_gt(prev, cur)
+                not_gt = fn.fresh()
+                fn.emit(f"{not_gt} = xor i1 {gt}, true")
+                was_sorted = load_slot(sorted_slot, "i1")
                 still = fn.fresh()
-                fn.emit(f"{still} = xor i1 {gt}, true")
+                fn.emit(f"{still} = and i1 {was_sorted}, "
+                        f"{not_gt}")
                 fn.emit(f"store i1 {still}, "
                         f"ptr {sorted_slot}")
+                was_desc = load_slot(desc_slot, "i1")
+                still_desc = fn.fresh()
+                fn.emit(f"{still_desc} = and i1 "
+                        f"{was_desc}, {gt}")
+                fn.emit(f"store i1 {still_desc}, "
+                        f"ptr {desc_slot}")
                 nxt = fn.fresh()
                 fn.emit(f"{nxt} = add i64 {si_v}, 1")
                 fn.emit(f"store i64 {nxt}, ptr {si_slot}")
                 fn.branch(scond_l)
                 fn.block(send_l)
                 is_sorted = load_slot(sorted_slot, "i1")
+                is_desc = load_slot(desc_slot, "i1")
 
                 def emit_unsorted():
-                    small = fn.fresh()
-                    fn.emit(f"{small} = icmp slt i64 "
-                            f"{length}, 64")
-                    self._if(fn, small,
-                             emit_insertion_sort,
-                             emit_shell_sort,
-                             hint="vecsortby.algo")
+                    def emit_rest():
+                        small = fn.fresh()
+                        fn.emit(f"{small} = icmp slt i64 "
+                                f"{length}, 64")
+                        self._if(
+                            fn, small,
+                            emit_insertion_sort,
+                            emit_merge_sortby
+                            if ret_t in ("str", "&str")
+                            else emit_shell_sort,
+                            hint="vecsortby.algo")
 
-                self._if(fn, is_sorted, lambda: None,
-                         emit_unsorted,
+                    if ret_t in ("i64", "f64", "bool"):
+                        big = fn.fresh()
+                        fn.emit(f"{big} = icmp sge i64 "
+                                f"{length}, 1024")
+                        self._if(
+                            fn, big,
+                            emit_bool_count
+                            if ret_t == "bool"
+                            else emit_radix_sortby,
+                            emit_rest,
+                            hint="vecsortby.radix")
+                    else:
+                        emit_rest()
+
+                def emit_free_scratch():
+                    # Slice 119: owned str keys drop
+                    # before their buffer (&str aliases
+                    # elements -- never dropped).
+                    if ret_t == "str":
+                        def drop_key(idx):
+                            self.emit_drop_value(
+                                fn, "str", load_key(idx))
+
+                        self._vec_closure_loop(
+                            fn, vec_ptr, elem,
+                            "vecsortby.dropkeys", drop_key,
+                            length=length)
+                    # Perf (2026-12-24): keys/idxs leaked
+                    # on every sortBy (allocLive +2, plus
+                    # the old buffer below = +3; C frees
+                    # all three). kat_gc_free releases in
+                    # #strict and is a no-op in #nonstrict,
+                    # where the collector owns them.
+                    fn.emit("call void @kat_gc_free"
+                            f"(ptr {keys})")
+                    fn.emit("call void @kat_gc_free"
+                            f"(ptr {idxs})")
+
+                # Static permute window (see the helper
+                # comment): only 24-32 byte elements get
+                # the outlined cycle permute + cap_len
+                # helper. Other types emit exactly the
+                # original inline code -- referencing
+                # the helpers from a 16-byte-element
+                # sortBy regressed its already-sorted
+                # guard 32 -> 40 ms (measured, code
+                # layout in the caller), so they must
+                # not be referenced there at all.
+                approx = self.approx_type_size(elem)
+                in_window = approx is not None and \
+                    24 <= approx <= 32
+
+                def emit_cap_len():
+                    if in_window:
+                        esize = self.elem_size(
+                            fn, elem, e)
+                        fn.emit("call void "
+                                "@kat_llvm_vec_cap_len"
+                                f"(ptr {vec_ptr}, "
+                                f"i64 {esize})")
+                    else:
+                        capp = self.vec_field(
+                            fn, vec_ptr, 2)
+                        fn.emit(f"store i64 {length}, "
+                                f"ptr {capp}")
+
+                def emit_sorted_done():
+                    # Perf (2026-12-24): the permute is
+                    # the identity here, so skip its
+                    # malloc + full copy.
+                    emit_cap_len()
+                    emit_free_scratch()
+
+                def emit_permute():
+                    esize = self.elem_size(fn, elem, e)
+                    if in_window:
+                        # Outlined helper cycle-follows
+                        # idxs in place at len >= 1024,
+                        # fresh-buffer permutes below
+                        # that; cap = len either way.
+                        fn.emit("call void "
+                                "@kat_llvm_vec_permute"
+                                f"(ptr {vec_ptr}, "
+                                f"ptr {idxs}, "
+                                f"i64 {esize})")
+                        emit_free_scratch()
+                        return
+                    # Fresh exact buffer, cap = len,
+                    # old buffer freed (elements
+                    # shallow-copied, buffer-only
+                    # release): sequential writes and
+                    # independent source loads beat
+                    # cycle-following outside the
+                    # measured window.
+                    ebytes = fn.fresh()
+                    fn.emit(f"{ebytes} = mul i64 "
+                            f"{length}, {esize}")
+                    new_data = self._malloc_checked(
+                        fn, ebytes)
+                    data = self.vec_data(fn, vec_ptr)
+
+                    def permute(idx):
+                        src_i = load_idx(idx)
+                        src_off = fn.fresh()
+                        fn.emit(f"{src_off} = mul i64 "
+                                f"{src_i}, {esize}")
+                        src = fn.fresh()
+                        fn.emit(f"{src} = getelementptr "
+                                f"i8, ptr {data}, "
+                                f"i64 {src_off}")
+                        dst_off = fn.fresh()
+                        fn.emit(f"{dst_off} = mul i64 "
+                                f"{idx}, {esize}")
+                        dst = fn.fresh()
+                        fn.emit(f"{dst} = getelementptr "
+                                f"i8, ptr {new_data}, "
+                                f"i64 {dst_off}")
+                        fn.emit(f"call ptr @memcpy"
+                                f"(ptr {dst}, ptr {src}, "
+                                f"i64 {esize})")
+
+                    self._vec_closure_loop(
+                        fn, vec_ptr, elem,
+                        "vecsortby.permute", permute,
+                        length=length)
+                    datap = self.vec_field(fn, vec_ptr, 0)
+                    fn.emit(f"store ptr {new_data}, "
+                            f"ptr {datap}")
+                    capp = self.vec_field(fn, vec_ptr, 2)
+                    fn.emit(f"store i64 {length}, "
+                            f"ptr {capp}")
+                    fn.emit("call void @kat_gc_free"
+                            f"(ptr {data})")
+                    emit_free_scratch()
+
+                def emit_desc_done():
+                    # Perf (2026-12-24): strictly
+                    # descending needs no permute buffer
+                    # either -- reverse the elements in
+                    # place (the Vec.reverse helper),
+                    # cap = len like C, free scratch.
+                    esize = self.elem_size(fn, elem, e)
+                    fn.emit("call void "
+                            "@kat_llvm_vec_reverse"
+                            f"(ptr {vec_ptr}, "
+                            f"i64 {esize})")
+                    emit_cap_len()
+                    emit_free_scratch()
+
+                def emit_unsorted_permute():
+                    emit_unsorted()
+                    emit_permute()
+
+                def emit_not_sorted():
+                    self._if(fn, is_desc, emit_desc_done,
+                             emit_unsorted_permute,
+                             hint="vecsortby.desc")
+
+                self._if(fn, is_sorted, emit_sorted_done,
+                         emit_not_sorted,
                          hint="vecsortby.presorted")
-                # Permute into a fresh buffer, cap = len,
-                # like C (old buffer leaks here, never
-                # double-freed).
-                esize = self.elem_size(fn, elem, e)
-                ebytes = fn.fresh()
-                fn.emit(f"{ebytes} = mul i64 {length}, "
-                        f"{esize}")
-                new_data = self._malloc_checked(fn, ebytes)
-                data = self.vec_data(fn, vec_ptr)
-
-                def permute(idx):
-                    src_i = load_idx(idx)
-                    src_off = fn.fresh()
-                    fn.emit(f"{src_off} = mul i64 {src_i}, "
-                            f"{esize}")
-                    src = fn.fresh()
-                    fn.emit(f"{src} = getelementptr i8, "
-                            f"ptr {data}, i64 {src_off}")
-                    dst_off = fn.fresh()
-                    fn.emit(f"{dst_off} = mul i64 {idx}, "
-                            f"{esize}")
-                    dst = fn.fresh()
-                    fn.emit(f"{dst} = getelementptr i8, "
-                            f"ptr {new_data}, i64 {dst_off}")
-                    fn.emit(f"call ptr @memcpy(ptr {dst}, "
-                            f"ptr {src}, i64 {esize})")
-
-                self._vec_closure_loop(
-                    fn, vec_ptr, elem, "vecsortby.permute",
-                    permute, length=length)
-                datap = self.vec_field(fn, vec_ptr, 0)
-                fn.emit(f"store ptr {new_data}, ptr {datap}")
-                capp = self.vec_field(fn, vec_ptr, 2)
-                fn.emit(f"store i64 {length}, ptr {capp}")
 
             self._if(fn, many, do_sort, hint="vecsortby")
             return "0"
@@ -10166,6 +11477,755 @@ done:
                 f"i64 {idx}")
         return out
 
+    def array_elem_ptr(self, fn, e, arr_ptr):
+        """Slice 111: address of get(i)/first()/last() element.
+        get panics located like indexing (kat_llvm_array_at);
+        first/last on [T; 0] never reach here (checker)."""
+        _, recv_t, method = e["method"]
+        elem, count = _array_parts(recv_t)
+        if method == "get":
+            idx = self.gen_expr(fn, e["args"][0])
+            size = self.elem_size(fn, elem, e)
+            out = fn.fresh()
+            fn.emit(f"{out} = call ptr @kat_llvm_array_at"
+                    f"(ptr {arr_ptr}, i64 {idx}, i64 {count}, "
+                    f"i64 {size}, {self.loc_args(e)})")
+            return out
+        idx = "0" if method == "first" else str(count - 1)
+        out = fn.fresh()
+        fn.emit(f"{out} = getelementptr "
+                f"{self.field_ir_type(elem, e)}, "
+                f"ptr {arr_ptr}, i64 {idx}")
+        return out
+
+    def array_scan(self, fn, e, arr_ptr, elem, count, method):
+        """Slice 111: contains/indexOf/lastIndexOf/countOf
+        over [T; N] storage -- vec_scan with a compile-time
+        length and the array base as data pointer."""
+        want = self.gen_expr(fn, e["args"][0])
+        want = self.coerce(fn, want,
+                           self.expr_type(fn, e["args"][0]),
+                           elem, e)
+        if self.is_fresh_owned(fn, e["args"][0]):
+            self.track_temp(fn, elem, want)
+        fn.tmp += 1
+        idx_slot = f"%arr.scan.idx.{fn.tmp}"
+        fn.emit(f"{idx_slot} = alloca i64")
+        fn.emit(f"store i64 0, ptr {idx_slot}")
+        res_slot = f"%arr.scan.res.{fn.tmp}"
+        init = "false" if method == "contains" else \
+            "0" if method == "countOf" else "-1"
+        res_irt = "i1" if method == "contains" else "i64"
+        fn.emit(f"{res_slot} = alloca {res_irt}")
+        fn.emit(f"store {res_irt} {init}, ptr {res_slot}")
+        cond_l = fn.fresh_label("arrscan.cond")
+        body_l = fn.fresh_label("arrscan.body")
+        inc_l = fn.fresh_label("arrscan.inc")
+        end_l = fn.fresh_label("arrscan.end")
+        fn.branch(cond_l)
+        fn.block(cond_l)
+        cur = fn.fresh()
+        fn.emit(f"{cur} = load i64, ptr {idx_slot}")
+        in_range = fn.fresh()
+        fn.emit(f"{in_range} = icmp slt i64 {cur}, {count}")
+        go = in_range
+        if method in ("contains", "indexOf"):
+            res = fn.fresh()
+            fn.emit(f"{res} = load {res_irt}, ptr {res_slot}")
+            not_found = fn.fresh()
+            if method == "contains":
+                fn.emit(f"{not_found} = xor i1 {res}, true")
+            else:
+                fn.emit(f"{not_found} = icmp eq i64 {res}, -1")
+            go = fn.fresh()
+            fn.emit(f"{go} = and i1 {in_range}, {not_found}")
+        fn.emit(f"br i1 {go}, label %{body_l}, label %{end_l}")
+        fn.terminated = True
+        fn.block(body_l)
+        ep = fn.fresh()
+        fn.emit(f"{ep} = getelementptr "
+                f"{self.field_ir_type(elem, e)}, "
+                f"ptr {arr_ptr}, i64 {cur}")
+        ev = fn.fresh()
+        fn.emit(f"{ev} = load {self.field_ir_type(elem, e)}, "
+                f"ptr {ep}")
+        eq = self.value_eq(fn, elem, ev, want, e)
+        hit_l = fn.fresh_label("arrscan.hit")
+        fn.emit(f"br i1 {eq}, label %{hit_l}, label %{inc_l}")
+        fn.terminated = True
+        fn.block(hit_l)
+        if method == "contains":
+            fn.emit(f"store i1 true, ptr {res_slot}")
+        elif method == "countOf":
+            res = fn.fresh()
+            fn.emit(f"{res} = load i64, ptr {res_slot}")
+            nxt = fn.fresh()
+            fn.emit(f"{nxt} = add i64 {res}, 1")
+            fn.emit(f"store i64 {nxt}, ptr {res_slot}")
+        else:
+            fn.emit(f"store i64 {cur}, ptr {res_slot}")
+        fn.branch(inc_l)
+        fn.block(inc_l)
+        nxt = fn.fresh()
+        fn.emit(f"{nxt} = add i64 {cur}, 1")
+        fn.emit(f"store i64 {nxt}, ptr {idx_slot}")
+        fn.branch(cond_l)
+        fn.block(end_l)
+        out = fn.fresh()
+        fn.emit(f"{out} = load {res_irt}, ptr {res_slot}")
+        return out
+
+    def gen_array_closure_method(self, fn, e, arr_ptr,
+                                 elem, count, method):
+        """Slice 114: [T; N] any/all/forEach and predicate
+        count/find/rfind/position/rposition, exact Vec
+        semantics over the array base with compile-time N:
+        receiver then closure evaluate once, any/all/find/
+        position short-circuit, rfind/rposition scan from
+        the end, find/rfind str deep-copied. Slice 116
+        adds map/filter/fold/partitionPoint (fold order:
+        receiver, closure, init -- like Vec). Slice 118
+        adds takeWhile/dropWhile/minBy/maxBy/sumBy with
+        the Vec bodies over compile-time N."""
+        cl_type = e.get("closure_type")
+        fp = _fn_type_parts(cl_type)
+        if fp is None:
+            raise LlvmUnsupported(
+                f"[{elem}; {count}].{method}() closure is "
+                "not in the LLVM backend yet (slice 114)",
+                e.get("line"))
+        cl_arg = e["args"][1] if method == "fold" \
+            else e["args"][0]
+        cl_val = self.gen_expr(fn, cl_arg)
+        param_t = fp[0][1] if method == "fold" \
+            else fp[0][0]
+
+        def elem_arg(idx):
+            ep = fn.fresh()
+            fn.emit(f"{ep} = getelementptr "
+                    f"{self.field_ir_type(elem, e)}, "
+                    f"ptr {arr_ptr}, i64 {idx}")
+            if _is_ref_scalar(param_t):
+                return ("ptr", ep)
+            val = fn.fresh()
+            fn.emit(f"{val} = load "
+                    f"{self.field_ir_type(elem, e)}, "
+                    f"ptr {ep}")
+            self.emit_retain_value(fn, param_t, val)
+            return (self.ir_type(param_t, e), val)
+
+        def call_elem(idx):
+            return self.call_closure_val(
+                fn, cl_val, cl_type, [elem_arg(idx)], e)
+
+        def result_slot(irt, init):
+            fn.tmp += 1
+            slot = f"%arr.cl.res.{fn.tmp}"
+            fn.emit(f"{slot} = alloca {irt}")
+            fn.emit(f"store {irt} {init}, ptr {slot}")
+            return slot
+
+        def load_slot(slot, irt):
+            out = fn.fresh()
+            fn.emit(f"{out} = load {irt}, ptr {slot}")
+            return out
+
+        def loop(body, reverse=False, decided=None,
+                 start=0):
+            fn.tmp += 1
+            idx_slot = f"%arr.cl.idx.{fn.tmp}"
+            fn.emit(f"{idx_slot} = alloca i64")
+            fn.emit(f"store i64 "
+                    f"{count - 1 if reverse else start}, "
+                    f"ptr {idx_slot}")
+            cond_l = fn.fresh_label("arrcl.cond")
+            body_l = fn.fresh_label("arrcl.body")
+            inc_l = fn.fresh_label("arrcl.inc")
+            end_l = fn.fresh_label("arrcl.end")
+            fn.branch(cond_l)
+            fn.block(cond_l)
+            cur = fn.fresh()
+            fn.emit(f"{cur} = load i64, ptr {idx_slot}")
+            in_range = fn.fresh()
+            if reverse:
+                fn.emit(f"{in_range} = icmp sge i64 "
+                        f"{cur}, 0")
+            else:
+                fn.emit(f"{in_range} = icmp slt i64 "
+                        f"{cur}, {count}")
+            go = in_range
+            if decided is not None:
+                stop = decided()
+                not_stop = fn.fresh()
+                fn.emit(f"{not_stop} = xor i1 {stop}, true")
+                go = fn.fresh()
+                fn.emit(f"{go} = and i1 {in_range}, "
+                        f"{not_stop}")
+            fn.emit(f"br i1 {go}, label %{body_l}, "
+                    f"label %{end_l}")
+            fn.terminated = True
+            fn.block(body_l)
+            body(cur)
+            fn.branch(inc_l)
+            fn.block(inc_l)
+            cur = fn.fresh()
+            fn.emit(f"{cur} = load i64, ptr {idx_slot}")
+            nxt = fn.fresh()
+            fn.emit(f"{nxt} = "
+                    f"{'sub' if reverse else 'add'} "
+                    f"i64 {cur}, 1")
+            fn.emit(f"store i64 {nxt}, ptr {idx_slot}")
+            fn.branch(cond_l)
+            fn.block(end_l)
+
+        if method in ("map", "filter"):
+            fn.tmp += 1
+            slot = f"%arr.cl.out.{fn.tmp}"
+            fn.emit(f"{slot} = alloca %kat.vec")
+            fn.emit(f"store %kat.vec zeroinitializer, "
+                    f"ptr {slot}")
+            if method == "map":
+                def body(idx):
+                    val = call_elem(idx)
+                    self.vec_push_val(
+                        fn, slot, fp[1], val, e)
+            else:
+                def body(idx):
+                    pred = call_elem(idx)
+
+                    def push_item():
+                        ep = fn.fresh()
+                        fn.emit(
+                            f"{ep} = getelementptr "
+                            f"{self.field_ir_type(elem, e)}"
+                            f", ptr {arr_ptr}, i64 {idx}")
+                        val = fn.fresh()
+                        fn.emit(
+                            f"{val} = load "
+                            f"{self.field_ir_type(elem, e)}"
+                            f", ptr {ep}")
+                        self.emit_retain_value(
+                            fn, elem, val)
+                        self.vec_push_val(
+                            fn, slot, elem, val, e)
+
+                    self._if(fn, pred, push_item,
+                             hint="arrfilter")
+
+            loop(body)
+            out = fn.fresh()
+            fn.emit(f"{out} = load %kat.vec, ptr {slot}")
+            return out
+        if method in ("takeWhile", "dropWhile"):
+            # Slice 118: Vec body -- predicate stops at
+            # first false, str elements deep-copied.
+            fn.tmp += 1
+            slot = f"%arr.cl.out.{fn.tmp}"
+            fn.emit(f"{slot} = alloca %kat.vec")
+            fn.emit(f"store %kat.vec zeroinitializer, "
+                    f"ptr {slot}")
+            done = result_slot("i1", "false") \
+                if method == "takeWhile" else None
+            dropping = result_slot("i1", "true") \
+                if method == "dropWhile" else None
+
+            def push_item(idx):
+                ep = fn.fresh()
+                fn.emit(f"{ep} = getelementptr "
+                        f"{self.field_ir_type(elem, e)}, "
+                        f"ptr {arr_ptr}, i64 {idx}")
+                val = fn.fresh()
+                fn.emit(f"{val} = load "
+                        f"{self.field_ir_type(elem, e)}, "
+                        f"ptr {ep}")
+                if elem == "str":
+                    val = self._deep_copy_str(fn, val)
+                else:
+                    self.emit_retain_value(fn, elem, val)
+                self.vec_push_val(fn, slot, elem, val, e)
+
+            def body(idx):
+                if method == "takeWhile":
+                    pred = call_elem(idx)
+                    self._if(
+                        fn, pred, lambda: push_item(idx),
+                        lambda: fn.emit(
+                            f"store i1 true, ptr {done}"),
+                        hint="arrtakewhile")
+                else:
+                    is_dropping = load_slot(dropping, "i1")
+
+                    def check():
+                        pred = call_elem(idx)
+
+                        def keep():
+                            fn.emit(f"store i1 false, "
+                                    f"ptr {dropping}")
+                            push_item(idx)
+
+                        not_pred = fn.fresh()
+                        fn.emit(f"{not_pred} = xor i1 "
+                                f"{pred}, true")
+                        self._if(fn, not_pred, keep,
+                                 hint="arrdropwhile.keep")
+
+                    self._if(fn, is_dropping, check,
+                             lambda: push_item(idx),
+                             hint="arrdropwhile")
+
+            decided = (lambda: load_slot(done, "i1")) \
+                if method == "takeWhile" else None
+            loop(body, decided=decided)
+            out = fn.fresh()
+            fn.emit(f"{out} = load %kat.vec, ptr {slot}")
+            return out
+        if method in ("sumBy", "productBy"):
+            # Slice 118/120: Vec body, i64 wrap via
+            # binop; identity 0/1 (0.0/1.0 for f64).
+            irt = self.ir_type(fp[1], e)
+            if method == "sumBy":
+                init = "0" if fp[1] == "i64" else "0.0"
+            else:
+                init = "1" if fp[1] == "i64" else "1.0"
+            slot = result_slot(irt, init)
+
+            def body(idx):
+                key = call_elem(idx)
+                acc = load_slot(slot, irt)
+                val = self.binop(
+                    fn, "+" if method == "sumBy" else "*",
+                    acc, key, fp[1], fp[1], e)
+                fn.emit(f"store {irt} {val}, ptr {slot}")
+
+            loop(body)
+            return load_slot(slot, irt)
+        if method == "avgBy":
+            # Slice 120: Vec body -- incremental f64
+            # mean, empty None, NaN poisons.
+            out_t = _base(e.get("type"))
+            slot = result_slot("double", "0.0")
+
+            def body(idx):
+                key = call_elem(idx)
+                if fp[1] == "i64":
+                    kd = fn.fresh()
+                    fn.emit(f"{kd} = sitofp i64 {key} "
+                            f"to double")
+                    key = kd
+                mean = load_slot(slot, "double")
+                diff = fn.fresh()
+                fn.emit(f"{diff} = fsub double {key}, "
+                        f"{mean}")
+                ip1 = fn.fresh()
+                fn.emit(f"{ip1} = add i64 {idx}, 1")
+                denom = fn.fresh()
+                fn.emit(f"{denom} = sitofp i64 {ip1} "
+                        f"to double")
+                step = fn.fresh()
+                fn.emit(f"{step} = fdiv double {diff}, "
+                        f"{denom}")
+                nxt = fn.fresh()
+                fn.emit(f"{nxt} = fadd double {mean}, "
+                        f"{step}")
+                fn.emit(f"store double {nxt}, ptr {slot}")
+
+            loop(body)
+            nonempty = fn.fresh()
+            fn.emit(f"{nonempty} = icmp sgt i64 "
+                    f"{count}, 0")
+            return self.branch_phi(
+                fn, nonempty, self.ir_type(out_t, e),
+                lambda: self.make_tagged(
+                    fn, out_t, "true",
+                    [(1, "f64",
+                      load_slot(slot, "double"))], e),
+                lambda: self.make_tagged(
+                    fn, out_t, "false", [], e),
+                "arravgBy")
+        if method in ("minBy", "maxBy"):
+            # Slice 118: Vec body -- first wins ties,
+            # NaN never replaces, str winner deep copy.
+            out_t = _base(e.get("type"))
+            nonempty = fn.fresh()
+            fn.emit(f"{nonempty} = icmp sgt i64 "
+                    f"{count}, 0")
+            key_irt = "ptr" if fp[1] in ("str", "&str") \
+                else self.ir_type(fp[1], e)
+
+            def make_none():
+                return self.make_tagged(
+                    fn, out_t, "false", [], e)
+
+            def make_some():
+                best_i = result_slot("i64", "0")
+                first_key = call_elem("0")
+                best_k = result_slot(key_irt, first_key)
+
+                def body(idx):
+                    key = call_elem(idx)
+                    cur = load_slot(best_k, key_irt)
+                    if fp[1] in ("str", "&str"):
+                        c = fn.fresh()
+                        fn.emit(f"{c} = call i32 @strcmp"
+                                f"(ptr {key}, ptr {cur})")
+                        better = fn.fresh()
+                        pred = "slt" if method == "minBy" \
+                            else "sgt"
+                        fn.emit(f"{better} = icmp {pred} "
+                                f"i32 {c}, 0")
+                    elif fp[1] == "f64":
+                        better = fn.fresh()
+                        pred = "olt" if method == "minBy" \
+                            else "ogt"
+                        fn.emit(f"{better} = fcmp {pred} "
+                                f"double {key}, {cur}")
+                    elif fp[1] == "bool":
+                        ki = fn.fresh()
+                        fn.emit(f"{ki} = zext i1 {key} "
+                                f"to i64")
+                        ci = fn.fresh()
+                        fn.emit(f"{ci} = zext i1 {cur} "
+                                f"to i64")
+                        better = fn.fresh()
+                        pred = "slt" if method == "minBy" \
+                            else "sgt"
+                        fn.emit(f"{better} = icmp {pred} "
+                                f"i64 {ki}, {ci}")
+                    else:
+                        better = fn.fresh()
+                        pred = "slt" if method == "minBy" \
+                            else "sgt"
+                        fn.emit(f"{better} = icmp {pred} "
+                                f"i64 {key}, {cur}")
+
+                    def take():
+                        # Slice 119: owned str key drops,
+                        # Vec body.
+                        if fp[1] == "str":
+                            self.emit_drop_value(
+                                fn, "str", cur)
+                        fn.emit(f"store {key_irt} {key}, "
+                                f"ptr {best_k}")
+                        fn.emit(f"store i64 {idx}, "
+                                f"ptr {best_i}")
+
+                    def lose():
+                        if fp[1] == "str":
+                            self.emit_drop_value(
+                                fn, "str", key)
+
+                    self._if(fn, better, take, lose,
+                             hint="arr" + method)
+
+                loop(body, start=1)
+                if fp[1] == "str":
+                    self.emit_drop_value(
+                        fn, "str",
+                        load_slot(best_k, key_irt))
+                idx = load_slot(best_i, "i64")
+                ep = fn.fresh()
+                fn.emit(f"{ep} = getelementptr "
+                        f"{self.field_ir_type(elem, e)}, "
+                        f"ptr {arr_ptr}, i64 {idx}")
+                val = fn.fresh()
+                fn.emit(f"{val} = load "
+                        f"{self.field_ir_type(elem, e)}, "
+                        f"ptr {ep}")
+                if elem == "str":
+                    val = self._deep_copy_str(fn, val)
+                else:
+                    self.emit_retain_value(fn, elem, val)
+                return self.make_tagged(
+                    fn, out_t, "true", [(1, elem, val)], e)
+
+            return self.branch_phi(
+                fn, nonempty, self.ir_type(out_t, e),
+                make_some, make_none, "arr" + method)
+        if method == "partitionPoint":
+            lo = result_slot("i64", "0")
+            hi = result_slot("i64", str(count))
+            cond_l = fn.fresh_label("arrpp.cond")
+            body_l = fn.fresh_label("arrpp.body")
+            end_l = fn.fresh_label("arrpp.end")
+            fn.branch(cond_l)
+            fn.block(cond_l)
+            lo_v = load_slot(lo, "i64")
+            hi_v = load_slot(hi, "i64")
+            go = fn.fresh()
+            fn.emit(f"{go} = icmp slt i64 {lo_v}, {hi_v}")
+            fn.emit(f"br i1 {go}, label %{body_l}, "
+                    f"label %{end_l}")
+            fn.terminated = True
+            fn.block(body_l)
+            span = fn.fresh()
+            fn.emit(f"{span} = sub i64 {hi_v}, {lo_v}")
+            half = fn.fresh()
+            fn.emit(f"{half} = sdiv i64 {span}, 2")
+            mid = fn.fresh()
+            fn.emit(f"{mid} = add i64 {lo_v}, {half}")
+            pred = call_elem(mid)
+
+            def take_lo():
+                nxt = fn.fresh()
+                fn.emit(f"{nxt} = add i64 {mid}, 1")
+                fn.emit(f"store i64 {nxt}, ptr {lo}")
+
+            self._if(fn, pred, take_lo,
+                     lambda: fn.emit(
+                         f"store i64 {mid}, ptr {hi}"),
+                     hint="arrpp")
+            fn.branch(cond_l)
+            fn.block(end_l)
+            return load_slot(lo, "i64")
+        if method == "fold":
+            acc_t = e.get("acc_type") or fp[0][0]
+            init = self.gen_expr(fn, e["args"][0])
+            init = self.coerce(
+                fn, init,
+                self.expr_type(fn, e["args"][0]),
+                _base(acc_t), e)
+            slot = result_slot(
+                self.ir_type(acc_t, e), init)
+
+            def body(idx):
+                acc = load_slot(
+                    slot, self.ir_type(acc_t, e))
+                val = self.call_closure_val(
+                    fn, cl_val, cl_type,
+                    [(self.ir_type(acc_t, e), acc),
+                     elem_arg(idx)], e)
+                fn.emit(f"store {self.ir_type(acc_t, e)} "
+                        f"{val}, ptr {slot}")
+
+            loop(body)
+            return load_slot(slot, self.ir_type(acc_t, e))
+        if method == "forEach":
+            loop(lambda idx: call_elem(idx))
+            return "0"
+        if method in ("any", "all", "count"):
+            irt = "i64" if method == "count" else "i1"
+            init = {"any": "false", "all": "true",
+                    "count": "0"}[method]
+            slot = result_slot(irt, init)
+
+            def body(idx):
+                pred = call_elem(idx)
+                if method == "count":
+                    def inc():
+                        cur = load_slot(slot, "i64")
+                        nxt = fn.fresh()
+                        fn.emit(f"{nxt} = add i64 {cur}, 1")
+                        fn.emit(f"store i64 {nxt}, "
+                                f"ptr {slot}")
+                    self._if(fn, pred, inc, hint="arrcount")
+                elif method == "any":
+                    self._if(fn, pred, lambda: fn.emit(
+                        f"store i1 true, ptr {slot}"),
+                        hint="arrany")
+                else:
+                    not_pred = fn.fresh()
+                    fn.emit(f"{not_pred} = xor i1 {pred}, "
+                            "true")
+                    self._if(fn, not_pred, lambda: fn.emit(
+                        f"store i1 false, ptr {slot}"),
+                        hint="arrall")
+
+            decided = None
+            if method == "any":
+                decided = lambda: load_slot(slot, "i1")
+            elif method == "all":
+                def decided():
+                    cur = load_slot(slot, "i1")
+                    out = fn.fresh()
+                    fn.emit(f"{out} = xor i1 {cur}, true")
+                    return out
+            loop(body, decided=decided)
+            return load_slot(slot, irt)
+        # find/rfind/position/rposition
+        out_t = _base(e.get("type"))
+        payload_t = _option_elem(out_t)
+        found = result_slot("i1", "false")
+        value = result_slot(
+            self.field_ir_type(payload_t, e),
+            self.default_val(payload_t))
+
+        def body(idx):
+            pred = call_elem(idx)
+
+            def hit():
+                if method in ("position", "rposition"):
+                    val = idx
+                else:
+                    ep = fn.fresh()
+                    fn.emit(
+                        f"{ep} = getelementptr "
+                        f"{self.field_ir_type(elem, e)}, "
+                        f"ptr {arr_ptr}, i64 {idx}")
+                    val = fn.fresh()
+                    fn.emit(
+                        f"{val} = load "
+                        f"{self.field_ir_type(elem, e)}, "
+                        f"ptr {ep}")
+                    if elem == "str":
+                        val = self._deep_copy_str(fn, val)
+                    else:
+                        self.emit_retain_value(
+                            fn, elem, val)
+                fn.emit(f"store "
+                        f"{self.field_ir_type(payload_t, e)}"
+                        f" {val}, ptr {value}")
+                fn.emit(f"store i1 true, ptr {found}")
+
+            self._if(fn, pred, hit, hint="arrfind")
+
+        loop(body, reverse=method in ("rfind", "rposition"),
+             decided=lambda: load_slot(found, "i1"))
+        tag = load_slot(found, "i1")
+        val = load_slot(
+            value, self.field_ir_type(payload_t, e))
+        return self.make_tagged(fn, out_t, tag,
+                                [(1, payload_t, val)], e)
+
+    def gen_array_method(self, fn, e):
+        """Slice 111: [T; N] read/search, Vec parity, no alloc."""
+        _, recv_t, method = e["method"]
+        elem, count = _array_parts(recv_t)
+        arr_ptr, _ = self.gen_place(
+            fn, e["fn"]["e"], track_fresh=True)
+        if method == "isEmpty":
+            return "true" if count == 0 else "false"
+        if method in ("get", "first", "last"):
+            ptr = self.array_elem_ptr(fn, e, arr_ptr)
+            if _is_ref_scalar(e.get("type")):
+                return ptr
+            out = fn.fresh()
+            fn.emit(f"{out} = load "
+                    f"{self.field_ir_type(elem, e)}, ptr {ptr}")
+            self.emit_retain_value(fn, elem, out)
+            return out
+        if e.get("predicate_form"):
+            return self.gen_array_closure_method(
+                fn, e, arr_ptr, elem, count, method)
+        if method in ("isSorted", "binarySearch"):
+            # Slice 115: Vec order scan over the array base
+            # with compile-time N, like slice-111 search.
+            return self.vec_order_method(
+                fn, e, arr_ptr, elem, method,
+                data=arr_ptr, length=str(count))
+        if method in ("reverse", "swap"):
+            # Slice 115: owned values trade slots, nothing
+            # drops; swap bounds panic located via
+            # kat_llvm_array_at like get, i == j no-op.
+            irt = self.field_ir_type(elem, e)
+            size = self.elem_size(fn, elem, e)
+
+            def elem_ptr(idx):
+                out = fn.fresh()
+                fn.emit(f"{out} = getelementptr {irt}, "
+                        f"ptr {arr_ptr}, i64 {idx}")
+                return out
+
+            def trade(pa, pb):
+                va = fn.fresh()
+                fn.emit(f"{va} = load {irt}, ptr {pa}")
+                vb = fn.fresh()
+                fn.emit(f"{vb} = load {irt}, ptr {pb}")
+                fn.emit(f"store {irt} {vb}, ptr {pa}")
+                fn.emit(f"store {irt} {va}, ptr {pb}")
+
+            if method == "swap":
+                ptrs = []
+                for arg in e["args"]:
+                    idx = self.gen_expr(fn, arg)
+                    ptr = fn.fresh()
+                    fn.emit(
+                        f"{ptr} = call ptr "
+                        f"@kat_llvm_array_at(ptr {arr_ptr}, "
+                        f"i64 {idx}, i64 {count}, "
+                        f"i64 {size}, {self.loc_args(e)})")
+                    ptrs.append(ptr)
+                trade(ptrs[0], ptrs[1])
+                return "0"
+            fn.tmp += 1
+            idx_slot = f"%arr.rev.idx.{fn.tmp}"
+            fn.emit(f"{idx_slot} = alloca i64")
+            fn.emit(f"store i64 0, ptr {idx_slot}")
+            cond_l = fn.fresh_label("arrrev.cond")
+            body_l = fn.fresh_label("arrrev.body")
+            inc_l = fn.fresh_label("arrrev.inc")
+            end_l = fn.fresh_label("arrrev.end")
+            fn.branch(cond_l)
+            fn.block(cond_l)
+            cur = fn.fresh()
+            fn.emit(f"{cur} = load i64, ptr {idx_slot}")
+            in_range = fn.fresh()
+            fn.emit(f"{in_range} = icmp slt i64 {cur}, "
+                    f"{count // 2}")
+            fn.emit(f"br i1 {in_range}, label %{body_l}, "
+                    f"label %{end_l}")
+            fn.terminated = True
+            fn.block(body_l)
+            mirror = fn.fresh()
+            fn.emit(f"{mirror} = sub i64 {count - 1}, "
+                    f"{cur}")
+            trade(elem_ptr(cur), elem_ptr(mirror))
+            fn.branch(inc_l)
+            fn.block(inc_l)
+            nxt = fn.fresh()
+            fn.emit(f"{nxt} = add i64 {cur}, 1")
+            fn.emit(f"store i64 {nxt}, ptr {idx_slot}")
+            fn.branch(cond_l)
+            fn.block(end_l)
+            return "0"
+        if method in ("min", "max"):
+            return self.min_max_scan(
+                fn, e, arr_ptr, str(count), elem, method)
+        if method in ("sum", "product"):
+            return self.sum_product_scan(
+                fn, e, arr_ptr, str(count), elem, method)
+        if method == "avg":
+            return self.avg_scan(
+                fn, e, arr_ptr, str(count), elem)
+        if e.get("value_form"):
+            scan = ("lastIndexOf" if method in
+                    ("rfind", "rposition") else "indexOf")
+            idx = self.array_scan(
+                fn, e, arr_ptr, elem, count, scan)
+            out_t = _base(e.get("type"))
+            payload_t = _option_elem(out_t)
+            found = fn.fresh()
+            fn.emit(f"{found} = icmp sge i64 {idx}, 0")
+
+            def some():
+                if method in ("position", "rposition"):
+                    val = idx
+                else:
+                    ep = fn.fresh()
+                    fn.emit(
+                        f"{ep} = getelementptr "
+                        f"{self.field_ir_type(elem, e)}, "
+                        f"ptr {arr_ptr}, i64 {idx}")
+                    val = fn.fresh()
+                    fn.emit(
+                        f"{val} = load "
+                        f"{self.field_ir_type(elem, e)}, "
+                        f"ptr {ep}")
+                    if elem == "str":
+                        val = self._deep_copy_str(fn, val)
+                    else:
+                        self.emit_retain_value(fn, elem, val)
+                return self.make_tagged(
+                    fn, out_t, "true",
+                    [(1, payload_t, val)], e)
+
+            return self.branch_phi(
+                fn, found, self.ir_type(out_t, e), some,
+                lambda: self.make_tagged(
+                    fn, out_t, "false", [], e),
+                "arrvaluefind")
+        return self.array_scan(
+            fn, e, arr_ptr, elem, count, method)
+
     def gen_vec_method(self, fn, e):
         _, recv_t, method = e["method"]
         args = e.get("args", [])
@@ -10180,6 +12240,38 @@ done:
         irt = self.ir_type(elem, e)
         vec_ptr, _ = self.gen_place(
             fn, e["fn"]["e"], track_fresh=True)
+        if e.get("value_form"):
+            # Slice 107: xs.find(v) / rfind / position /
+            # rposition by equality, over the same scan
+            # contains/indexOf use (value_eq, Eq impls, NaN
+            # never matches); probe borrowed, evaluated once.
+            scan = ("lastIndexOf" if method in
+                    ("rfind", "rposition") else "indexOf")
+            idx = self.vec_scan(fn, e, vec_ptr, elem, scan)
+            out_t = _base(e.get("type"))
+            payload_t = _option_elem(out_t)
+            found = fn.fresh()
+            fn.emit(f"{found} = icmp sge i64 {idx}, 0")
+
+            def some():
+                if method in ("position", "rposition"):
+                    val = idx
+                else:
+                    val = self._load_elem_at(
+                        fn, vec_ptr, elem, idx, e)
+                    if elem == "str":
+                        val = self._deep_copy_str(fn, val)
+                    else:
+                        self.emit_retain_value(fn, elem, val)
+                return self.make_tagged(
+                    fn, out_t, "true",
+                    [(1, payload_t, val)], e)
+
+            return self.branch_phi(
+                fn, found, self.ir_type(out_t, e), some,
+                lambda: self.make_tagged(
+                    fn, out_t, "false", [], e),
+                "vecvaluefind")
         if method in ("map", "filter", "fold", "any", "all",
                       "count", "find", "rfind", "position",
                       "rposition", "partitionPoint", "retain",
@@ -10373,6 +12465,941 @@ done:
                     e.get("line"))
             data = self.vec_data(fn, vec_ptr)
             length = self.vec_len(fn, vec_ptr)
+            if elem in ("i64", "f64", "bool"):
+                # Perf (2026-12-24): libc qsort pays an
+                # indirect comparator call per compare.
+                # Emit directly on the elements: presorted
+                # scan breaking at the first descent,
+                # insertion below 64, bottom-up merge
+                # (ping-pong aux, stable) to 1023, 11-bit
+                # LSD radix for i64/f64 at >= 1024 -- shell
+                # sort measured slower than glibc qsort
+                # on large random input. Order matches
+                # the qsort
+                # comparator exactly: f64 NaN greatest
+                # (slice 51 total order), bool false < true
+                # widened (i1 signed compare would invert).
+                # Ord keeps qsort (user cmp dominates);
+                # str gets the scan/reverse hybrid below.
+                sirt = self.ir_type(elem, e)
+
+                def slot(irt, init):
+                    fn.tmp += 1
+                    p = f"%vec.sort.{fn.tmp}"
+                    fn.emit(f"{p} = alloca {irt}")
+                    fn.emit(f"store {irt} {init}, ptr {p}")
+                    return p
+
+                def load(p, irt):
+                    out = fn.fresh()
+                    fn.emit(f"{out} = load {irt}, ptr {p}")
+                    return out
+
+                def load_at(i):
+                    p = fn.fresh()
+                    fn.emit(f"{p} = getelementptr {sirt}, "
+                            f"ptr {data}, i64 {i}")
+                    return load(p, sirt)
+
+                def store_at(i, v):
+                    p = fn.fresh()
+                    fn.emit(f"{p} = getelementptr {sirt}, "
+                            f"ptr {data}, i64 {i}")
+                    fn.emit(f"store {sirt} {v}, ptr {p}")
+
+                def val_gt(a, b):
+                    if elem == "f64":
+                        gt = fn.fresh()
+                        fn.emit(f"{gt} = fcmp ogt double "
+                                f"{a}, {b}")
+                        an = fn.fresh()
+                        fn.emit(f"{an} = fcmp uno double "
+                                f"{a}, {a}")
+                        bord = fn.fresh()
+                        fn.emit(f"{bord} = fcmp ord double "
+                                f"{b}, {b}")
+                        gtn = fn.fresh()
+                        fn.emit(f"{gtn} = and i1 {an}, "
+                                f"{bord}")
+                        out = fn.fresh()
+                        fn.emit(f"{out} = or i1 {gt}, {gtn}")
+                        return out
+                    if elem == "bool":
+                        ai = fn.fresh()
+                        fn.emit(f"{ai} = zext i1 {a} to i64")
+                        bi = fn.fresh()
+                        fn.emit(f"{bi} = zext i1 {b} to i64")
+                        out = fn.fresh()
+                        fn.emit(f"{out} = icmp sgt i64 {ai}, "
+                                f"{bi}")
+                        return out
+                    out = fn.fresh()
+                    fn.emit(f"{out} = icmp sgt i64 {a}, {b}")
+                    return out
+
+                many = fn.fresh()
+                fn.emit(f"{many} = icmp sgt i64 {length}, 1")
+
+                def do_sort():
+                    # Presorted scan (breaks at first
+                    # descent, like sortBy).
+                    sorted_slot = slot("i1", "true")
+                    si_slot = slot("i64", "1")
+                    scond = fn.fresh_label("vecsort.pcond")
+                    sbody = fn.fresh_label("vecsort.pbody")
+                    send = fn.fresh_label("vecsort.pend")
+                    fn.branch(scond)
+                    fn.block(scond)
+                    si = load(si_slot, "i64")
+                    lt = fn.fresh()
+                    fn.emit(f"{lt} = icmp slt i64 {si}, "
+                            f"{length}")
+                    flag = load(sorted_slot, "i1")
+                    go = fn.fresh()
+                    fn.emit(f"{go} = and i1 {lt}, {flag}")
+                    fn.emit(f"br i1 {go}, label %{sbody}, "
+                            f"label %{send}")
+                    fn.terminated = True
+                    fn.block(sbody)
+                    si = load(si_slot, "i64")
+                    sim1 = fn.fresh()
+                    fn.emit(f"{sim1} = sub i64 {si}, 1")
+                    gt = val_gt(load_at(sim1), load_at(si))
+                    still = fn.fresh()
+                    fn.emit(f"{still} = xor i1 {gt}, true")
+                    fn.emit(f"store i1 {still}, "
+                            f"ptr {sorted_slot}")
+                    nxt = fn.fresh()
+                    fn.emit(f"{nxt} = add i64 {si}, 1")
+                    fn.emit(f"store i64 {nxt}, ptr {si_slot}")
+                    fn.branch(scond)
+                    fn.block(send)
+                    is_sorted = load(sorted_slot, "i1")
+
+                    def emit_shell():
+                        half = fn.fresh()
+                        fn.emit(f"{half} = sdiv i64 "
+                                f"{length}, 2")
+                        small = fn.fresh()
+                        fn.emit(f"{small} = icmp slt i64 "
+                                f"{length}, 64")
+                        gap0 = fn.fresh()
+                        fn.emit(f"{gap0} = select i1 "
+                                f"{small}, i64 1, i64 {half}")
+                        gap_slot = slot("i64", gap0)
+                        i_slot = slot("i64", "0")
+                        j_slot = slot("i64", "0")
+                        t_slot = slot(sirt,
+                                      "0" if elem != "f64"
+                                      else "0.0")
+                        gcond = fn.fresh_label(
+                            "vecsort.gcond")
+                        gbody = fn.fresh_label(
+                            "vecsort.gbody")
+                        gend = fn.fresh_label("vecsort.gend")
+                        fn.branch(gcond)
+                        fn.block(gcond)
+                        gap = load(gap_slot, "i64")
+                        go = fn.fresh()
+                        fn.emit(f"{go} = icmp sgt i64 "
+                                f"{gap}, 0")
+                        fn.emit(f"br i1 {go}, label "
+                                f"%{gbody}, label %{gend}")
+                        fn.terminated = True
+                        fn.block(gbody)
+                        gap = load(gap_slot, "i64")
+                        fn.emit(f"store i64 {gap}, "
+                                f"ptr {i_slot}")
+                        cond = fn.fresh_label(
+                            "vecsort.scond")
+                        body = fn.fresh_label(
+                            "vecsort.sbody")
+                        end = fn.fresh_label("vecsort.send")
+                        fn.branch(cond)
+                        fn.block(cond)
+                        i_v = load(i_slot, "i64")
+                        go = fn.fresh()
+                        fn.emit(f"{go} = icmp slt i64 "
+                                f"{i_v}, {length}")
+                        fn.emit(f"br i1 {go}, label "
+                                f"%{body}, label %{end}")
+                        fn.terminated = True
+                        fn.block(body)
+                        i_v = load(i_slot, "i64")
+                        fn.emit(f"store {sirt} "
+                                f"{load_at(i_v)}, "
+                                f"ptr {t_slot}")
+                        fn.emit(f"store i64 {i_v}, "
+                                f"ptr {j_slot}")
+                        wcond = fn.fresh_label(
+                            "vecsort.wcond")
+                        wbody = fn.fresh_label(
+                            "vecsort.wbody")
+                        wend = fn.fresh_label(
+                            "vecsort.wend")
+                        fn.branch(wcond)
+                        fn.block(wcond)
+                        j_v = load(j_slot, "i64")
+                        gap = load(gap_slot, "i64")
+                        ge = fn.fresh()
+                        fn.emit(f"{ge} = icmp sge i64 "
+                                f"{j_v}, {gap}")
+
+                        def check_gt():
+                            jm = fn.fresh()
+                            fn.emit(f"{jm} = sub i64 "
+                                    f"{j_v}, {gap}")
+                            return val_gt(
+                                load_at(jm),
+                                load(t_slot, sirt))
+
+                        gt = self.branch_phi(
+                            fn, ge, "i1", check_gt,
+                            lambda: "false", "vecsort.gt")
+                        fn.emit(f"br i1 {gt}, label "
+                                f"%{wbody}, label %{wend}")
+                        fn.terminated = True
+                        fn.block(wbody)
+                        j_v = load(j_slot, "i64")
+                        gap = load(gap_slot, "i64")
+                        jm = fn.fresh()
+                        fn.emit(f"{jm} = sub i64 {j_v}, "
+                                f"{gap}")
+                        store_at(j_v, load_at(jm))
+                        fn.emit(f"store i64 {jm}, "
+                                f"ptr {j_slot}")
+                        fn.branch(wcond)
+                        fn.block(wend)
+                        j_v = load(j_slot, "i64")
+                        store_at(j_v, load(t_slot, sirt))
+                        i_v = load(i_slot, "i64")
+                        nxt = fn.fresh()
+                        fn.emit(f"{nxt} = add i64 {i_v}, 1")
+                        fn.emit(f"store i64 {nxt}, "
+                                f"ptr {i_slot}")
+                        fn.branch(cond)
+                        fn.block(end)
+                        gap = load(gap_slot, "i64")
+                        half = fn.fresh()
+                        fn.emit(f"{half} = sdiv i64 {gap}, "
+                                f"2")
+                        fn.emit(f"store i64 {half}, "
+                                f"ptr {gap_slot}")
+                        fn.branch(gcond)
+                        fn.block(gend)
+
+                    def emit_merge():
+                        # Bottom-up merge for len >= 64:
+                        # measured shell sort LOSES to
+                        # glibc qsort on large random input
+                        # (its mergesort is sequential; the
+                        # callback is not the whole cost),
+                        # so large sorts merge ping-pong
+                        # between data and an aux buffer
+                        # with the compare inlined -- same
+                        # sequential shape, no callback,
+                        # stable. Aux freed after (scalar
+                        # elements, nothing to drop).
+                        esize = self.elem_size(fn, elem, e)
+                        abytes = fn.fresh()
+                        fn.emit(f"{abytes} = mul i64 "
+                                f"{length}, {esize}")
+                        aux = self._malloc_checked(fn, abytes)
+                        src_slot = slot("ptr", data)
+                        dst_slot = slot("ptr", aux)
+                        width_slot = slot("i64", "1")
+                        lo_slot = slot("i64", "0")
+                        mid_slot = slot("i64", "0")
+                        hi_slot = slot("i64", "0")
+                        i_slot = slot("i64", "0")
+                        j_slot = slot("i64", "0")
+                        k_slot = slot("i64", "0")
+
+                        def load_from(base, i):
+                            p = fn.fresh()
+                            fn.emit(f"{p} = getelementptr "
+                                    f"{sirt}, ptr {base}, "
+                                    f"i64 {i}")
+                            return load(p, sirt)
+
+                        def store_to(base, i, v):
+                            p = fn.fresh()
+                            fn.emit(f"{p} = getelementptr "
+                                    f"{sirt}, ptr {base}, "
+                                    f"i64 {i}")
+                            fn.emit(f"store {sirt} {v}, "
+                                    f"ptr {p}")
+
+                        def clamp_len(v):
+                            over = fn.fresh()
+                            fn.emit(f"{over} = icmp sgt i64 "
+                                    f"{v}, {length}")
+                            out = fn.fresh()
+                            fn.emit(f"{out} = select i1 "
+                                    f"{over}, i64 {length}, "
+                                    f"i64 {v}")
+                            return out
+
+                        pcond = fn.fresh_label("vecsort.mpc")
+                        pbody = fn.fresh_label("vecsort.mpb")
+                        pend = fn.fresh_label("vecsort.mpe")
+                        fn.branch(pcond)
+                        fn.block(pcond)
+                        width = load(width_slot, "i64")
+                        go = fn.fresh()
+                        fn.emit(f"{go} = icmp slt i64 "
+                                f"{width}, {length}")
+                        fn.emit(f"br i1 {go}, label "
+                                f"%{pbody}, label %{pend}")
+                        fn.terminated = True
+                        fn.block(pbody)
+                        fn.emit(f"store i64 0, ptr {lo_slot}")
+                        scond2 = fn.fresh_label("vecsort.msc")
+                        sbody2 = fn.fresh_label("vecsort.msb")
+                        send2 = fn.fresh_label("vecsort.mse")
+                        fn.branch(scond2)
+                        fn.block(scond2)
+                        lo = load(lo_slot, "i64")
+                        go = fn.fresh()
+                        fn.emit(f"{go} = icmp slt i64 {lo}, "
+                                f"{length}")
+                        fn.emit(f"br i1 {go}, label "
+                                f"%{sbody2}, label %{send2}")
+                        fn.terminated = True
+                        fn.block(sbody2)
+                        lo = load(lo_slot, "i64")
+                        width = load(width_slot, "i64")
+                        mid0 = fn.fresh()
+                        fn.emit(f"{mid0} = add i64 {lo}, "
+                                f"{width}")
+                        mid = clamp_len(mid0)
+                        fn.emit(f"store i64 {mid}, "
+                                f"ptr {mid_slot}")
+                        two_w = fn.fresh()
+                        fn.emit(f"{two_w} = add i64 "
+                                f"{width}, {width}")
+                        hi0 = fn.fresh()
+                        fn.emit(f"{hi0} = add i64 {lo}, "
+                                f"{two_w}")
+                        hi = clamp_len(hi0)
+                        fn.emit(f"store i64 {hi}, "
+                                f"ptr {hi_slot}")
+                        fn.emit(f"store i64 {lo}, "
+                                f"ptr {i_slot}")
+                        fn.emit(f"store i64 {mid}, "
+                                f"ptr {j_slot}")
+                        fn.emit(f"store i64 {lo}, "
+                                f"ptr {k_slot}")
+                        mcond = fn.fresh_label("vecsort.mmc")
+                        mcmp = fn.fresh_label("vecsort.mcmp")
+                        mdrain = fn.fresh_label("vecsort.mdr")
+                        mleft = fn.fresh_label("vecsort.mle")
+                        mright = fn.fresh_label("vecsort.mri")
+                        mnext = fn.fresh_label("vecsort.mnx")
+                        fn.branch(mcond)
+                        fn.block(mcond)
+                        i_v = load(i_slot, "i64")
+                        mid = load(mid_slot, "i64")
+                        has_i = fn.fresh()
+                        fn.emit(f"{has_i} = icmp slt i64 "
+                                f"{i_v}, {mid}")
+                        j_v = load(j_slot, "i64")
+                        hi = load(hi_slot, "i64")
+                        has_j = fn.fresh()
+                        fn.emit(f"{has_j} = icmp slt i64 "
+                                f"{j_v}, {hi}")
+                        both = fn.fresh()
+                        fn.emit(f"{both} = and i1 {has_i}, "
+                                f"{has_j}")
+                        fn.emit(f"br i1 {both}, label "
+                                f"%{mcmp}, label %{mdrain}")
+                        fn.terminated = True
+                        fn.block(mcmp)
+                        src = load(src_slot, "ptr")
+                        i_v = load(i_slot, "i64")
+                        j_v = load(j_slot, "i64")
+                        # Take left unless left > right:
+                        # equal keys keep order (stable).
+                        gt = val_gt(load_from(src, i_v),
+                                    load_from(src, j_v))
+                        fn.emit(f"br i1 {gt}, label "
+                                f"%{mright}, label %{mleft}")
+                        fn.terminated = True
+                        fn.block(mleft)
+                        src = load(src_slot, "ptr")
+                        dst = load(dst_slot, "ptr")
+                        i_v = load(i_slot, "i64")
+                        k_v = load(k_slot, "i64")
+                        store_to(dst, k_v,
+                                 load_from(src, i_v))
+                        nxt = fn.fresh()
+                        fn.emit(f"{nxt} = add i64 {i_v}, 1")
+                        fn.emit(f"store i64 {nxt}, "
+                                f"ptr {i_slot}")
+                        nxt = fn.fresh()
+                        fn.emit(f"{nxt} = add i64 {k_v}, 1")
+                        fn.emit(f"store i64 {nxt}, "
+                                f"ptr {k_slot}")
+                        fn.branch(mcond)
+                        fn.block(mright)
+                        src = load(src_slot, "ptr")
+                        dst = load(dst_slot, "ptr")
+                        j_v = load(j_slot, "i64")
+                        k_v = load(k_slot, "i64")
+                        store_to(dst, k_v,
+                                 load_from(src, j_v))
+                        nxt = fn.fresh()
+                        fn.emit(f"{nxt} = add i64 {j_v}, 1")
+                        fn.emit(f"store i64 {nxt}, "
+                                f"ptr {j_slot}")
+                        nxt = fn.fresh()
+                        fn.emit(f"{nxt} = add i64 {k_v}, 1")
+                        fn.emit(f"store i64 {nxt}, "
+                                f"ptr {k_slot}")
+                        fn.branch(mcond)
+                        fn.block(mdrain)
+                        i_v = load(i_slot, "i64")
+                        mid = load(mid_slot, "i64")
+                        has_i = fn.fresh()
+                        fn.emit(f"{has_i} = icmp slt i64 "
+                                f"{i_v}, {mid}")
+                        j_v = load(j_slot, "i64")
+                        hi = load(hi_slot, "i64")
+                        has_j = fn.fresh()
+                        fn.emit(f"{has_j} = icmp slt i64 "
+                                f"{j_v}, {hi}")
+                        fn.emit(f"br i1 {has_i}, label "
+                                f"%{mleft}, label %{mnext}")
+                        fn.terminated = True
+                        # mnext doubles as the has_j check:
+                        # reached with has_i false; if the
+                        # right side remains, take from it.
+                        fn.block(mnext)
+                        j_v = load(j_slot, "i64")
+                        hi = load(hi_slot, "i64")
+                        has_j = fn.fresh()
+                        fn.emit(f"{has_j} = icmp slt i64 "
+                                f"{j_v}, {hi}")
+                        segdone = fn.fresh_label(
+                            "vecsort.msd")
+                        fn.emit(f"br i1 {has_j}, label "
+                                f"%{mright}, label "
+                                f"%{segdone}")
+                        fn.terminated = True
+                        fn.block(segdone)
+                        lo = load(lo_slot, "i64")
+                        width = load(width_slot, "i64")
+                        two_w = fn.fresh()
+                        fn.emit(f"{two_w} = add i64 "
+                                f"{width}, {width}")
+                        nxt = fn.fresh()
+                        fn.emit(f"{nxt} = add i64 {lo}, "
+                                f"{two_w}")
+                        fn.emit(f"store i64 {nxt}, "
+                                f"ptr {lo_slot}")
+                        fn.branch(scond2)
+                        fn.block(send2)
+                        src = load(src_slot, "ptr")
+                        dst = load(dst_slot, "ptr")
+                        fn.emit(f"store ptr {dst}, "
+                                f"ptr {src_slot}")
+                        fn.emit(f"store ptr {src}, "
+                                f"ptr {dst_slot}")
+                        width = load(width_slot, "i64")
+                        nxt = fn.fresh()
+                        fn.emit(f"{nxt} = add i64 {width}, "
+                                f"{width}")
+                        fn.emit(f"store i64 {nxt}, "
+                                f"ptr {width_slot}")
+                        fn.branch(pcond)
+                        fn.block(pend)
+                        src = load(src_slot, "ptr")
+                        in_aux = fn.fresh()
+                        fn.emit(f"{in_aux} = icmp ne ptr "
+                                f"{src}, {data}")
+
+                        def copy_back():
+                            fn.emit(
+                                f"call ptr @memcpy(ptr "
+                                f"{data}, ptr {aux}, "
+                                f"i64 {abytes})")
+
+                        self._if(fn, in_aux, copy_back,
+                                 hint="vecsort.copyback")
+                        fn.emit(f"call void @kat_gc_free"
+                                f"(ptr {aux})")
+
+                    def emit_radix():
+                        # LSD radix for i64/f64 len >= 1024:
+                        # 11-bit digits, 6 passes (even, so
+                        # the result lands back in data, no
+                        # copy-back), stable scatter. C micro
+                        # (2026-12-24): 100k random 1.97 ms
+                        # vs qsort 19.96, and already faster
+                        # at n=1024 (0.020 vs 0.037); 8/13/16
+                        # -bit digits all measured worse.
+                        # Order-preserving u64 key: i64 flips
+                        # the sign bit; f64 canonicalizes
+                        # NaN to greatest and -0.0 == +0.0
+                        # (slice 51 total order, equal keys
+                        # keep input order like the merge),
+                        # else sign ? ~bits : bits|sign.
+                        # Aux + 2048 i64 counts in one alloc.
+                        abytes = fn.fresh()
+                        fn.emit(f"{abytes} = mul i64 "
+                                f"{length}, 8")
+                        total = fn.fresh()
+                        fn.emit(f"{total} = add i64 "
+                                f"{abytes}, 16384")
+                        aux = self._malloc_checked(fn, total)
+                        counts = fn.fresh()
+                        fn.emit(f"{counts} = getelementptr "
+                                f"i8, ptr {aux}, i64 {abytes}")
+                        src_slot = slot("ptr", data)
+                        dst_slot = slot("ptr", aux)
+                        shift_slot = slot("i64", "0")
+                        run_slot = slot("i64", "0")
+
+                        def load_from(base, i):
+                            q = fn.fresh()
+                            fn.emit(f"{q} = getelementptr "
+                                    f"{sirt}, ptr {base}, "
+                                    f"i64 {i}")
+                            return load(q, sirt)
+
+                        def store_to(base, i, v):
+                            q = fn.fresh()
+                            fn.emit(f"{q} = getelementptr "
+                                    f"{sirt}, ptr {base}, "
+                                    f"i64 {i}")
+                            fn.emit(f"store {sirt} {v}, "
+                                    f"ptr {q}")
+
+                        def key_of(v):
+                            if elem == "i64":
+                                out = fn.fresh()
+                                fn.emit(
+                                    f"{out} = xor i64 {v}, "
+                                    f"-9223372036854775808")
+                                return out
+                            bits = fn.fresh()
+                            fn.emit(f"{bits} = bitcast "
+                                    f"double {v} to i64")
+                            ab = fn.fresh()
+                            fn.emit(f"{ab} = and i64 {bits}, "
+                                    f"9223372036854775807")
+                            isnan = fn.fresh()
+                            fn.emit(
+                                f"{isnan} = icmp ugt i64 "
+                                f"{ab}, 9218868437227405312")
+                            iszero = fn.fresh()
+                            fn.emit(f"{iszero} = icmp eq "
+                                    f"i64 {ab}, 0")
+                            sign = fn.fresh()
+                            fn.emit(f"{sign} = icmp slt i64 "
+                                    f"{bits}, 0")
+                            flipped = fn.fresh()
+                            fn.emit(f"{flipped} = xor i64 "
+                                    f"{bits}, -1")
+                            pos = fn.fresh()
+                            fn.emit(
+                                f"{pos} = or i64 {bits}, "
+                                f"-9223372036854775808")
+                            normal = fn.fresh()
+                            fn.emit(f"{normal} = select i1 "
+                                    f"{sign}, i64 {flipped}, "
+                                    f"i64 {pos}")
+                            canon = fn.fresh()
+                            fn.emit(
+                                f"{canon} = select i1 "
+                                f"{iszero}, i64 "
+                                f"-9223372036854775808, "
+                                f"i64 {normal}")
+                            out = fn.fresh()
+                            fn.emit(f"{out} = select i1 "
+                                    f"{isnan}, i64 -1, "
+                                    f"i64 {canon}")
+                            return out
+
+                        def digit(v, shift):
+                            key = key_of(v)
+                            sh = fn.fresh()
+                            fn.emit(f"{sh} = lshr i64 {key}, "
+                                    f"{shift}")
+                            out = fn.fresh()
+                            fn.emit(f"{out} = and i64 {sh}, "
+                                    f"2047")
+                            return out
+
+                        def count_ptr(d):
+                            q = fn.fresh()
+                            fn.emit(f"{q} = getelementptr "
+                                    f"i64, ptr {counts}, "
+                                    f"i64 {d}")
+                            return q
+
+                        def emit_for(name, bound, body):
+                            i_slot = slot("i64", "0")
+                            cond = fn.fresh_label(name + ".c")
+                            bod = fn.fresh_label(name + ".b")
+                            end = fn.fresh_label(name + ".e")
+                            fn.branch(cond)
+                            fn.block(cond)
+                            i_v = load(i_slot, "i64")
+                            go = fn.fresh()
+                            fn.emit(f"{go} = icmp slt i64 "
+                                    f"{i_v}, {bound}")
+                            fn.emit(f"br i1 {go}, label "
+                                    f"%{bod}, label %{end}")
+                            fn.terminated = True
+                            fn.block(bod)
+                            body(load(i_slot, "i64"))
+                            i_v = load(i_slot, "i64")
+                            nxt = fn.fresh()
+                            fn.emit(f"{nxt} = add i64 "
+                                    f"{i_v}, 1")
+                            fn.emit(f"store i64 {nxt}, "
+                                    f"ptr {i_slot}")
+                            fn.branch(cond)
+                            fn.block(end)
+
+                        pcond = fn.fresh_label("vecsort.rpc")
+                        pbody = fn.fresh_label("vecsort.rpb")
+                        pend = fn.fresh_label("vecsort.rpe")
+                        fn.branch(pcond)
+                        fn.block(pcond)
+                        shift = load(shift_slot, "i64")
+                        go = fn.fresh()
+                        fn.emit(f"{go} = icmp slt i64 "
+                                f"{shift}, 64")
+                        fn.emit(f"br i1 {go}, label "
+                                f"%{pbody}, label %{pend}")
+                        fn.terminated = True
+                        fn.block(pbody)
+                        fn.emit(f"call ptr @memset(ptr "
+                                f"{counts}, i32 0, i64 16384)")
+
+                        def count_body(i_v):
+                            src = load(src_slot, "ptr")
+                            shift = load(shift_slot, "i64")
+                            d = digit(load_from(src, i_v),
+                                      shift)
+                            cp = count_ptr(d)
+                            c = load(cp, "i64")
+                            nxt = fn.fresh()
+                            fn.emit(f"{nxt} = add i64 {c}, 1")
+                            fn.emit(f"store i64 {nxt}, "
+                                    f"ptr {cp}")
+
+                        emit_for("vecsort.rcnt", length,
+                                 count_body)
+                        fn.emit(f"store i64 0, ptr {run_slot}")
+
+                        def prefix_body(b_v):
+                            cp = count_ptr(b_v)
+                            c = load(cp, "i64")
+                            run = load(run_slot, "i64")
+                            fn.emit(f"store i64 {run}, "
+                                    f"ptr {cp}")
+                            nxt = fn.fresh()
+                            fn.emit(f"{nxt} = add i64 "
+                                    f"{run}, {c}")
+                            fn.emit(f"store i64 {nxt}, "
+                                    f"ptr {run_slot}")
+
+                        emit_for("vecsort.rpre", "2048",
+                                 prefix_body)
+
+                        def scatter_body(i_v):
+                            src = load(src_slot, "ptr")
+                            dst = load(dst_slot, "ptr")
+                            shift = load(shift_slot, "i64")
+                            v = load_from(src, i_v)
+                            cp = count_ptr(digit(v, shift))
+                            pos = load(cp, "i64")
+                            nxt = fn.fresh()
+                            fn.emit(f"{nxt} = add i64 "
+                                    f"{pos}, 1")
+                            fn.emit(f"store i64 {nxt}, "
+                                    f"ptr {cp}")
+                            store_to(dst, pos, v)
+
+                        emit_for("vecsort.rsca", length,
+                                 scatter_body)
+                        src = load(src_slot, "ptr")
+                        dst = load(dst_slot, "ptr")
+                        fn.emit(f"store ptr {dst}, "
+                                f"ptr {src_slot}")
+                        fn.emit(f"store ptr {src}, "
+                                f"ptr {dst_slot}")
+                        shift = load(shift_slot, "i64")
+                        nxt = fn.fresh()
+                        fn.emit(f"{nxt} = add i64 {shift}, "
+                                f"11")
+                        fn.emit(f"store i64 {nxt}, "
+                                f"ptr {shift_slot}")
+                        fn.branch(pcond)
+                        fn.block(pend)
+                        fn.emit(f"call void @kat_gc_free"
+                                f"(ptr {aux})")
+
+                    def emit_unsorted():
+                        def emit_rest():
+                            small = fn.fresh()
+                            fn.emit(f"{small} = icmp slt "
+                                    f"i64 {length}, 64")
+                            self._if(fn, small, emit_shell,
+                                     emit_merge,
+                                     hint="vecsort.algo")
+                        if elem in ("i64", "f64"):
+                            big = fn.fresh()
+                            fn.emit(f"{big} = icmp sge i64 "
+                                    f"{length}, 1024")
+                            self._if(fn, big, emit_radix,
+                                     emit_rest,
+                                     hint="vecsort.radix")
+                        else:
+                            emit_rest()
+
+                    self._if(fn, is_sorted, lambda: None,
+                             emit_unsorted,
+                             hint="vecsort.presorted")
+
+                self._if(fn, many, do_sort, hint="vecsort")
+                return "0"
+            if elem == "str":
+                # Perf (2026-12-24): Vec<str>.sort() kept
+                # libc qsort on the unmeasured assumption
+                # strcmp dominates the callback. C micro
+                # (100k "key%08u"): inline bottom-up merge
+                # 48.4 ms and top-down merge 38.5 both LOSE
+                # to glibc qsort 33.8 on random input, but
+                # qsort has no run detection -- already
+                # sorted costs it 5.33 ms and descending
+                # 6.02, where one adjacent scan (breaking
+                # as soon as both orders die, ~2 compares
+                # on random data) plus a reverse for the
+                # descending case costs 0.35/0.39. So:
+                # scan, reverse if non-increasing (equal
+                # strs are indistinguishable, stability
+                # is unobservable), insertion below 64,
+                # glibc qsort otherwise. Ord keeps qsort.
+                def sslot(irt, init):
+                    fn.tmp += 1
+                    p = f"%vec.strsort.{fn.tmp}"
+                    fn.emit(f"{p} = alloca {irt}")
+                    fn.emit(f"store {irt} {init}, ptr {p}")
+                    return p
+
+                def sload(p, irt):
+                    out = fn.fresh()
+                    fn.emit(f"{out} = load {irt}, ptr {p}")
+                    return out
+
+                def sptr(i):
+                    p = fn.fresh()
+                    fn.emit(f"{p} = getelementptr ptr, "
+                            f"ptr {data}, i64 {i}")
+                    return p
+
+                def sget(i):
+                    return sload(sptr(i), "ptr")
+
+                def sput(i, v):
+                    fn.emit(f"store ptr {v}, ptr {sptr(i)}")
+
+                def scmp_gt(a, b):
+                    c = fn.fresh()
+                    fn.emit(f"{c} = call i32 @strcmp"
+                            f"(ptr {a}, ptr {b})")
+                    out = fn.fresh()
+                    fn.emit(f"{out} = icmp sgt i32 {c}, 0")
+                    return out
+
+                def do_strsort():
+                    asc_slot = sslot("i1", "true")
+                    desc_slot = sslot("i1", "true")
+                    i_slot = sslot("i64", "1")
+                    cond = fn.fresh_label("strsort.scond")
+                    body = fn.fresh_label("strsort.sbody")
+                    end = fn.fresh_label("strsort.send")
+                    fn.branch(cond)
+                    fn.block(cond)
+                    i_v = sload(i_slot, "i64")
+                    lt = fn.fresh()
+                    fn.emit(f"{lt} = icmp slt i64 {i_v}, "
+                            f"{length}")
+                    either = fn.fresh()
+                    fn.emit(f"{either} = or i1 "
+                            f"{sload(asc_slot, 'i1')}, "
+                            f"{sload(desc_slot, 'i1')}")
+                    go = fn.fresh()
+                    fn.emit(f"{go} = and i1 {lt}, {either}")
+                    fn.emit(f"br i1 {go}, label %{body}, "
+                            f"label %{end}")
+                    fn.terminated = True
+                    fn.block(body)
+                    i_v = sload(i_slot, "i64")
+                    im1 = fn.fresh()
+                    fn.emit(f"{im1} = sub i64 {i_v}, 1")
+                    c = fn.fresh()
+                    fn.emit(f"{c} = call i32 @strcmp"
+                            f"(ptr {sget(im1)}, "
+                            f"ptr {sget(i_v)})")
+                    le = fn.fresh()
+                    fn.emit(f"{le} = icmp sle i32 {c}, 0")
+                    asc = fn.fresh()
+                    fn.emit(f"{asc} = and i1 "
+                            f"{sload(asc_slot, 'i1')}, {le}")
+                    fn.emit(f"store i1 {asc}, "
+                            f"ptr {asc_slot}")
+                    ge = fn.fresh()
+                    fn.emit(f"{ge} = icmp sge i32 {c}, 0")
+                    desc = fn.fresh()
+                    fn.emit(f"{desc} = and i1 "
+                            f"{sload(desc_slot, 'i1')}, {ge}")
+                    fn.emit(f"store i1 {desc}, "
+                            f"ptr {desc_slot}")
+                    nxt = fn.fresh()
+                    fn.emit(f"{nxt} = add i64 {i_v}, 1")
+                    fn.emit(f"store i64 {nxt}, ptr {i_slot}")
+                    fn.branch(cond)
+                    fn.block(end)
+
+                    def do_reverse():
+                        lo_slot = sslot("i64", "0")
+                        lenm1 = fn.fresh()
+                        fn.emit(f"{lenm1} = sub i64 "
+                                f"{length}, 1")
+                        hi_slot = sslot("i64", lenm1)
+                        rcond = fn.fresh_label(
+                            "strsort.rcond")
+                        rbody = fn.fresh_label(
+                            "strsort.rbody")
+                        rend = fn.fresh_label("strsort.rend")
+                        fn.branch(rcond)
+                        fn.block(rcond)
+                        go = fn.fresh()
+                        fn.emit(f"{go} = icmp slt i64 "
+                                f"{sload(lo_slot, 'i64')}, "
+                                f"{sload(hi_slot, 'i64')}")
+                        fn.emit(f"br i1 {go}, label %{rbody},"
+                                f" label %{rend}")
+                        fn.terminated = True
+                        fn.block(rbody)
+                        lo = sload(lo_slot, "i64")
+                        hi = sload(hi_slot, "i64")
+                        a = sget(lo)
+                        sput(lo, sget(hi))
+                        sput(hi, a)
+                        nxt = fn.fresh()
+                        fn.emit(f"{nxt} = add i64 {lo}, 1")
+                        fn.emit(f"store i64 {nxt}, "
+                                f"ptr {lo_slot}")
+                        prv = fn.fresh()
+                        fn.emit(f"{prv} = sub i64 {hi}, 1")
+                        fn.emit(f"store i64 {prv}, "
+                                f"ptr {hi_slot}")
+                        fn.branch(rcond)
+                        fn.block(rend)
+
+                    def do_insertion():
+                        i2_slot = sslot("i64", "1")
+                        j_slot = sslot("i64", "0")
+                        t_slot = sslot("ptr", "null")
+                        icond = fn.fresh_label(
+                            "strsort.icond")
+                        ibody = fn.fresh_label(
+                            "strsort.ibody")
+                        iend = fn.fresh_label("strsort.iend")
+                        fn.branch(icond)
+                        fn.block(icond)
+                        go = fn.fresh()
+                        fn.emit(f"{go} = icmp slt i64 "
+                                f"{sload(i2_slot, 'i64')}, "
+                                f"{length}")
+                        fn.emit(f"br i1 {go}, label %{ibody},"
+                                f" label %{iend}")
+                        fn.terminated = True
+                        fn.block(ibody)
+                        i_v = sload(i2_slot, "i64")
+                        fn.emit(f"store ptr {sget(i_v)}, "
+                                f"ptr {t_slot}")
+                        jm1 = fn.fresh()
+                        fn.emit(f"{jm1} = sub i64 {i_v}, 1")
+                        fn.emit(f"store i64 {jm1}, "
+                                f"ptr {j_slot}")
+                        wcond = fn.fresh_label(
+                            "strsort.wcond")
+                        wcmp = fn.fresh_label("strsort.wcmp")
+                        wbody = fn.fresh_label(
+                            "strsort.wbody")
+                        wend = fn.fresh_label("strsort.wend")
+                        fn.branch(wcond)
+                        fn.block(wcond)
+                        go = fn.fresh()
+                        fn.emit(f"{go} = icmp sge i64 "
+                                f"{sload(j_slot, 'i64')}, 0")
+                        fn.emit(f"br i1 {go}, label %{wcmp},"
+                                f" label %{wend}")
+                        fn.terminated = True
+                        fn.block(wcmp)
+                        gt = scmp_gt(
+                            sget(sload(j_slot, "i64")),
+                            sload(t_slot, "ptr"))
+                        fn.emit(f"br i1 {gt}, label %{wbody},"
+                                f" label %{wend}")
+                        fn.terminated = True
+                        fn.block(wbody)
+                        j_v = sload(j_slot, "i64")
+                        jp1 = fn.fresh()
+                        fn.emit(f"{jp1} = add i64 {j_v}, 1")
+                        sput(jp1, sget(j_v))
+                        prv = fn.fresh()
+                        fn.emit(f"{prv} = sub i64 {j_v}, 1")
+                        fn.emit(f"store i64 {prv}, "
+                                f"ptr {j_slot}")
+                        fn.branch(wcond)
+                        fn.block(wend)
+                        jp1 = fn.fresh()
+                        fn.emit(f"{jp1} = add i64 "
+                                f"{sload(j_slot, 'i64')}, 1")
+                        sput(jp1, sload(t_slot, "ptr"))
+                        nxt = fn.fresh()
+                        fn.emit(f"{nxt} = add i64 "
+                                f"{sload(i2_slot, 'i64')}, 1")
+                        fn.emit(f"store i64 {nxt}, "
+                                f"ptr {i2_slot}")
+                        fn.branch(icond)
+                        fn.block(iend)
+
+                    def do_qsort():
+                        fn.emit(f"call void @qsort"
+                                f"(ptr {data}, i64 {length},"
+                                f" i64 8, ptr {cmp_fn})")
+
+                    def do_rest():
+                        small = fn.fresh()
+                        fn.emit(f"{small} = icmp slt i64 "
+                                f"{length}, 64")
+                        self._if(fn, small, do_insertion,
+                                 do_qsort,
+                                 hint="strsort.algo")
+
+                    def do_not_asc():
+                        self._if(fn, sload(desc_slot, "i1"),
+                                 do_reverse, do_rest,
+                                 hint="strsort.desc")
+
+                    self._if(fn, sload(asc_slot, "i1"),
+                             lambda: None, do_not_asc,
+                             hint="strsort.asc")
+
+                many = fn.fresh()
+                fn.emit(f"{many} = icmp sgt i64 {length}, 1")
+                self._if(fn, many, do_strsort,
+                         hint="strsort")
+                return "0"
             size = self.elem_size(fn, elem, e)
             fn.emit(f"call void @qsort(ptr {data}, "
                     f"i64 {length}, i64 {size}, ptr {cmp_fn})")
@@ -10641,13 +13668,17 @@ done:
         fn.emit(f"{out} = load {res_irt}, ptr {res_slot}")
         return out
 
-    def vec_order_method(self, fn, e, vec_ptr, elem, method):
+    def vec_order_method(self, fn, e, vec_ptr, elem, method,
+                         data=None, length=None):
         """Slice 32: isSorted/binarySearch (Ord or scalar cmp),
         dedup/startsWith/endsWith (Eq or structural eq) -- the
-        C collection helpers, in IR."""
+        C collection helpers, in IR. Slice 115: [T; N] passes
+        its base + compile-time count for isSorted/
+        binarySearch (vec_ptr unused then)."""
         irt = self.ir_type(elem, e)
-        data = self.vec_data(fn, vec_ptr)
-        length = self.vec_len(fn, vec_ptr)
+        if data is None:
+            data = self.vec_data(fn, vec_ptr)
+            length = self.vec_len(fn, vec_ptr)
         if method == "dedup":
             # w = write index; drop consecutive duplicates.
             fn.tmp += 1
@@ -10915,12 +13946,20 @@ done:
             "vecbsearch.out")
 
     def vec_sum_product(self, fn, e, vec_ptr, elem, method):
+        return self.sum_product_scan(
+            fn, e, self.vec_data(fn, vec_ptr),
+            self.vec_len(fn, vec_ptr), elem, method)
+
+    def sum_product_scan(self, fn, e, data, length, elem,
+                         method):
+        # Vec (slice 3) and [T; N] (slice 113) share the fold:
+        # i64 wraps via binop, f64 plain; data/length are SSA
+        # values (array passes base + compile-time count).
         if elem not in ("i64", "f64"):
             raise LlvmUnsupported(
-                f"Vec<{elem}>.{method}() is not in the LLVM "
+                f"{method}() on {elem} is not in the LLVM "
                 f"backend yet (slice 3: i64/f64)", e.get("line"))
         irt = self.ir_type(elem, e)
-        length = self.vec_len(fn, vec_ptr)
         fn.tmp += 1
         idx_slot = f"%vec.fold.idx.{fn.tmp}"
         fn.emit(f"{idx_slot} = alloca i64")
@@ -10944,7 +13983,6 @@ done:
                 f"label %{end_l}")
         fn.terminated = True
         fn.block(body_l)
-        data = self.vec_data(fn, vec_ptr)
         ep = fn.fresh()
         fn.emit(f"{ep} = getelementptr {irt}, ptr {data}, "
                 f"i64 {cur}")
@@ -10966,17 +14004,24 @@ done:
         return out
 
     def vec_min_max(self, fn, e, vec_ptr, elem, method):
-        """Vec.min()/max() -> Option<T>: empty is None; scan
-        keeps the first element and replaces only on a strict
-        improvement, so a leading NaN sticks and later NaNs are
-        ignored -- exactly C's scan."""
+        return self.min_max_scan(
+            fn, e, self.vec_data(fn, vec_ptr),
+            self.vec_len(fn, vec_ptr), elem, method)
+
+    def min_max_scan(self, fn, e, data, length, elem, method):
+        """min()/max() -> Option<T> for Vec and [T; N]
+        (slice 113): empty is None; scan keeps the first
+        element and replaces only on a strict improvement,
+        so a leading NaN sticks and later NaNs are ignored
+        -- exactly C's scan. A str winner deep-copies (C
+        does; the old Vec form aliased the element pointer,
+        so the Option dangled once the Vec dropped)."""
         if elem not in ("i64", "f64", "str"):
             raise LlvmUnsupported(
-                f"Vec<{elem}>.{method}() is not in the LLVM "
+                f"{method}() on {elem} is not in the LLVM "
                 f"backend yet (slice 5: i64/f64/str)",
                 e.get("line"))
         irt = self.ir_type(elem, e)
-        length = self.vec_len(fn, vec_ptr)
         fn.tmp += 1
         idx_slot = f"%vec.mm.idx.{fn.tmp}"
         fn.emit(f"{idx_slot} = alloca i64")
@@ -11004,7 +14049,6 @@ done:
                 f"label %{end_l}")
         fn.terminated = True
         fn.block(body_l)
-        data = self.vec_data(fn, vec_ptr)
         ep = fn.fresh()
         fn.emit(f"{ep} = getelementptr {irt}, ptr {data}, "
                 f"i64 {cur}")
@@ -11048,8 +14092,79 @@ done:
         fn.emit(f"{acc} = load {irt}, ptr {acc_slot}")
         nonempty = fn.fresh()
         fn.emit(f"{nonempty} = icmp sgt i64 {length}, 0")
+        if elem == "str":
+            # Copy only on Some: copying the "" seed on the
+            # empty path would leak (None payload never
+            # drops).
+            return self.branch_phi(
+                fn, nonempty,
+                self.ir_type("Option<str>", e),
+                lambda: self.make_tagged(
+                    fn, "Option<str>", "true",
+                    [(1, "str",
+                      self._deep_copy_str(fn, acc))], e),
+                lambda: self.make_tagged(
+                    fn, "Option<str>", "false", [], e),
+                "minmaxstr")
         return self.make_tagged(fn, f"Option<{elem}>",
                                 nonempty, [(1, elem, acc)], e)
+
+    def avg_scan(self, fn, e, data, length, elem):
+        """[T; N].avg() -> Option<f64> (slice 113): C's
+        incremental mean, empty is None. Vec avg goes
+        through the stat runtime instead; same formula."""
+        irt = self.ir_type(elem, e)
+        fn.tmp += 1
+        idx_slot = f"%arr.avg.idx.{fn.tmp}"
+        fn.emit(f"{idx_slot} = alloca i64")
+        fn.emit(f"store i64 0, ptr {idx_slot}")
+        acc_slot = f"%arr.avg.acc.{fn.tmp}"
+        fn.emit(f"{acc_slot} = alloca double")
+        fn.emit(f"store double 0.0, ptr {acc_slot}")
+        cond_l = fn.fresh_label("arravg.cond")
+        body_l = fn.fresh_label("arravg.body")
+        end_l = fn.fresh_label("arravg.end")
+        fn.branch(cond_l)
+        fn.block(cond_l)
+        cur = fn.fresh()
+        fn.emit(f"{cur} = load i64, ptr {idx_slot}")
+        in_range = fn.fresh()
+        fn.emit(f"{in_range} = icmp slt i64 {cur}, {length}")
+        fn.emit(f"br i1 {in_range}, label %{body_l}, "
+                f"label %{end_l}")
+        fn.terminated = True
+        fn.block(body_l)
+        ep = fn.fresh()
+        fn.emit(f"{ep} = getelementptr {irt}, ptr {data}, "
+                f"i64 {cur}")
+        ev = fn.fresh()
+        fn.emit(f"{ev} = load {irt}, ptr {ep}")
+        if elem == "i64":
+            evf = fn.fresh()
+            fn.emit(f"{evf} = sitofp i64 {ev} to double")
+            ev = evf
+        acc = fn.fresh()
+        fn.emit(f"{acc} = load double, ptr {acc_slot}")
+        diff = fn.fresh()
+        fn.emit(f"{diff} = fsub double {ev}, {acc}")
+        nxt_i = fn.fresh()
+        fn.emit(f"{nxt_i} = add i64 {cur}, 1")
+        denom = fn.fresh()
+        fn.emit(f"{denom} = sitofp i64 {nxt_i} to double")
+        step = fn.fresh()
+        fn.emit(f"{step} = fdiv double {diff}, {denom}")
+        nxt_acc = fn.fresh()
+        fn.emit(f"{nxt_acc} = fadd double {acc}, {step}")
+        fn.emit(f"store double {nxt_acc}, ptr {acc_slot}")
+        fn.emit(f"store i64 {nxt_i}, ptr {idx_slot}")
+        fn.branch(cond_l)
+        fn.block(end_l)
+        acc = fn.fresh()
+        fn.emit(f"{acc} = load double, ptr {acc_slot}")
+        nonempty = fn.fresh()
+        fn.emit(f"{nonempty} = icmp sgt i64 {length}, 0")
+        return self.make_tagged(fn, "Option<f64>", nonempty,
+                                [(1, "f64", acc)], e)
 
     def gen_trait_call(self, fn, e):
         """Trait-bound method (v.show() where v: T: Show):
@@ -11135,20 +14250,16 @@ done:
         params = decl.get("params", [])[skip:]
         vals = list(head)
         for arg, (_, pt) in zip(args, params):
-            if pt and pt.startswith("&") and \
-                    self.is_fresh_owned(fn, arg):
-                # Borrowed fresh temp (show(makeStr()),
-                # take(&makeP())): the callee only borrows,
-                # so the caller drops it at statement end.
+            if pt == "&str" and self.is_fresh_owned(fn, arg):
+                # Borrowed fresh str temp (show(makeStr())):
+                # the callee only borrows, so the caller drops
+                # it at statement end. &T temps (slice 102)
+                # spill through gen_borrow_ptr below, which
+                # also covers no-drop types track_temp
+                # returned None for (ptr None in the IR).
                 v = self.gen_expr(fn, arg)
-                v = self.coerce(fn, v,
-                                self.expr_type(fn, arg),
-                                _base(pt), e)
-                slot = self.track_temp(fn, _base(pt), v)
-                if _is_ref_scalar(pt):
-                    vals.append(f"ptr {slot}")
-                else:
-                    vals.append(f"ptr {v}")
+                self.track_temp(fn, "str", v)
+                vals.append(f"ptr {v}")
                 continue
             if _is_ref_scalar(pt):
                 v = self.gen_borrow_ptr(fn, arg)
@@ -11310,10 +14421,12 @@ declare void @free(ptr)
 declare ptr @memmove(ptr, ptr, i64)
 declare void @qsort(ptr, i64, i64, ptr)
 declare i64 @strlen(ptr)
+declare i64 @strnlen(ptr, i64)
 declare i32 @strcmp(ptr, ptr)
 declare ptr @memcpy(ptr, ptr, i64)
 declare ptr @memset(ptr, i32, i64)
 declare ptr @strcat(ptr, ptr)
+declare ptr @stpcpy(ptr, ptr)
 declare ptr @strchr(ptr, i32)
 declare void @exit(i32) noreturn
 declare i32 @fflush(ptr)
@@ -11333,6 +14446,7 @@ declare double @llvm.ceil.f64(double)
 declare double @llvm.round.f64(double)
 declare double @llvm.trunc.f64(double)
 declare double @llvm.fabs.f64(double)
+declare i64 @llvm.ctpop.i64(i64)
 
 @.kat.fmt.panic = private unnamed_addr constant [16 x i8] c"kat: panic: %s\0A\00"
 @.kat.fmt.panic.at = private unnamed_addr constant [25 x i8] c"kat: panic: %s:%lld: %s\0A\00"
@@ -12538,21 +15652,76 @@ entry:
   ret void
 }
 
-define void @kat_llvm_vec_reverse(ptr %v, i64 %size) {
+; Perf (2026-12-24): shared reversal range with word-size
+; swap loops. 8-byte reverse already vectorized via the
+; call-site constant size, but 16-byte elements swapped
+; through three runtime-size memcpy calls per pair
+; (100k Pair x200: 14.4 -> 10.4 ms with an i128 loop).
+; One range helper: index loops with 8/16-byte load/store
+; swaps, generic memcpy loop for other sizes, used by
+; reverse only -- rotate's large-k fallback keeps its
+; own inlined triple reversal, because this helper's
+; loop does not vectorize with runtime lo/hi bounds
+; (rotate-by-half regressed 6.8 -> 17.3 ms through it).
+; (A pointer-induction 8-byte loop measured 2x slower --
+; the index form is what the vectorizer wants.)
+define void @kat_llvm_reverse_range(ptr noalias align 16 %data, i64 %lo, i64 %hi, i64 %size) {
 entry:
+  %is8 = icmp eq i64 %size, 8
+  br i1 %is8, label %w8.init, label %check16
+check16:
+  %is16 = icmp eq i64 %size, 16
+  br i1 %is16, label %w16.init, label %gen.init
+w8.init:
+  %last8 = sub i64 %hi, 1
+  br label %w8.loop
+w8.loop:
+  %i8 = phi i64 [%lo, %w8.init], [%i8.next, %w8.body]
+  %j8 = phi i64 [%last8, %w8.init], [%j8.next, %w8.body]
+  %go8 = icmp slt i64 %i8, %j8
+  br i1 %go8, label %w8.body, label %done
+w8.body:
+  %a8 = getelementptr i64, ptr %data, i64 %i8
+  %b8 = getelementptr i64, ptr %data, i64 %j8
+  %va8 = load i64, ptr %a8, align 8
+  %vb8 = load i64, ptr %b8, align 8
+  store i64 %vb8, ptr %a8, align 8
+  store i64 %va8, ptr %b8, align 8
+  %i8.next = add i64 %i8, 1
+  %j8.next = sub i64 %j8, 1
+  br label %w8.loop
+w16.init:
+  %lo16 = shl i64 %lo, 1
+  %a16.start = getelementptr i64, ptr %data, i64 %lo16
+  %hi16m1 = sub i64 %hi, 1
+  %hi16 = shl i64 %hi16m1, 1
+  %b16.start = getelementptr i64, ptr %data, i64 %hi16
+  br label %w16.loop
+w16.loop:
+  %a16 = phi ptr [%a16.start, %w16.init], [%a16.next, %w16.body]
+  %b16 = phi ptr [%b16.start, %w16.init], [%b16.next, %w16.body]
+  %ai16 = ptrtoint ptr %a16 to i64
+  %bi16 = ptrtoint ptr %b16 to i64
+  %go16 = icmp slt i64 %ai16, %bi16
+  br i1 %go16, label %w16.body, label %done
+w16.body:
+  %va16 = load i128, ptr %a16, align 8
+  %vb16 = load i128, ptr %b16, align 8
+  store i128 %vb16, ptr %a16, align 8
+  store i128 %va16, ptr %b16, align 8
+  %a16.next = getelementptr i64, ptr %a16, i64 2
+  %b16.next = getelementptr i64, ptr %b16, i64 -2
+  br label %w16.loop
+gen.init:
   %tmp = alloca i8, i64 %size
-  %datap = getelementptr %kat.vec, ptr %v, i32 0, i32 0
-  %data = load ptr, ptr %datap
-  %lenp = getelementptr %kat.vec, ptr %v, i32 0, i32 1
-  %len = load i64, ptr %lenp
-  %last = sub i64 %len, 1
-  br label %loop
-loop:
-  %i = phi i64 [0, %entry], [%i2, %body]
-  %j = phi i64 [%last, %entry], [%j2, %body]
+  %last = sub i64 %hi, 1
+  br label %gen.loop
+gen.loop:
+  %i = phi i64 [%lo, %gen.init], [%i2, %gen.body]
+  %j = phi i64 [%last, %gen.init], [%j2, %gen.body]
   %go = icmp slt i64 %i, %j
-  br i1 %go, label %body, label %done
-body:
+  br i1 %go, label %gen.body, label %done
+gen.body:
   %ioff = mul i64 %i, %size
   %a = getelementptr i8, ptr %data, i64 %ioff
   %joff = mul i64 %j, %size
@@ -12562,13 +15731,224 @@ body:
   call ptr @memcpy(ptr %b, ptr %tmp, i64 %size)
   %i2 = add i64 %i, 1
   %j2 = sub i64 %j, 1
-  br label %loop
+  br label %gen.loop
 done:
+  ret void
+}
+
+define void @kat_llvm_vec_reverse(ptr %v, i64 %size) {
+entry:
+  %datap = getelementptr %kat.vec, ptr %v, i32 0, i32 0
+  %data = load ptr, ptr %datap
+  %lenp = getelementptr %kat.vec, ptr %v, i32 0, i32 1
+  %len = load i64, ptr %lenp
+  call void @kat_llvm_reverse_range(ptr %data, i64 0, i64 %len, i64 %size)
+  ret void
+}
+
+; Perf (2026-12-24): sortBy cap = len. capacity() is
+; observable and C reports len after sortBy. The in-place
+; paths keep the buffer (the next push sees cap == len and
+; reallocs, exactly as after C's fresh exact buffer), except
+; a gross over-reserve (cap >= 4*len) shrinks for real so
+; sortBy does not pin spare pages C would have freed.
+define void @kat_llvm_vec_cap_len(ptr %v, i64 %size) noinline {
+entry:
+  %lenp = getelementptr %kat.vec, ptr %v, i32 0, i32 1
+  %len = load i64, ptr %lenp
+  %capp = getelementptr %kat.vec, ptr %v, i32 0, i32 2
+  %cap = load i64, ptr %capp
+  %quarter = lshr i64 %cap, 2
+  %gross = icmp sge i64 %quarter, %len
+  br i1 %gross, label %shrink, label %store
+shrink:
+  call void @kat_llvm_vec_shrink(ptr %v, i64 %size)
+  ret void
+store:
+  store i64 %len, ptr %capp
+  ret void
+}
+
+; Perf (2026-12-24): sortBy permute, idxs[i] = source index
+; for position i. Two shapes, gated by measurement:
+; cycle-following in place (one element temp, visited idxs
+; slots marked -1 in the scratch, freed right after) is a
+; serial dependency chain -- each step loads idxs[j] to find
+; the next -- so it loses at 8/16-byte elements (100k random
+; sortBy: 76.7 -> 110.5 ms at 8B, 95.0 -> 127.2 at 16B), at
+; 64B (73.7 -> 104.5), and at n=40. It wins only for 24-32
+; byte elements at len >= 1024, where the fresh buffer's
+; alloc/copy/free dominates (100k random: 115.7 -> 97.7 ms
+; at 24B, 133.5 -> 102.0 at 32B, persisting over 200 rounds
+; in one process). Outside that window: permute into a
+; fresh exact buffer (sequential writes, independent source
+; loads), cap = len, old buffer freed. No allocation runs
+; during the cycle permute, so no GC cycle can observe the
+; transient duplicate elements.
+define void @kat_llvm_vec_permute(ptr %v, ptr %idxs, i64 %size) noinline {
+entry:
+  %tmp = alloca i8, i64 %size
+  %datap = getelementptr %kat.vec, ptr %v, i32 0, i32 0
+  %data = load ptr, ptr %datap
+  %lenp = getelementptr %kat.vec, ptr %v, i32 0, i32 1
+  %len = load i64, ptr %lenp
+  %lo = icmp sge i64 %size, 24
+  %hi = icmp sle i64 %size, 32
+  %window = and i1 %lo, %hi
+  %big = icmp sge i64 %len, 1024
+  %usecycle = and i1 %window, %big
+  br i1 %usecycle, label %outer, label %fresh.init
+fresh.init:
+  %bytes = mul i64 %len, %size
+  %nd = call ptr @kat_gc_malloc(i64 %bytes)
+  %null = icmp eq ptr %nd, null
+  br i1 %null, label %oom, label %fresh.loop
+oom:
+  call void @kat_llvm_panic(ptr @.kat.msg.oom)
+  unreachable
+fresh.loop:
+  %fi = phi i64 [0, %fresh.init], [%fi2, %fresh.body]
+  %fgo = icmp slt i64 %fi, %len
+  br i1 %fgo, label %fresh.body, label %fresh.done
+fresh.body:
+  %fip = getelementptr i64, ptr %idxs, i64 %fi
+  %fsrc = load i64, ptr %fip
+  %fsoff = mul i64 %fsrc, %size
+  %fsptr = getelementptr i8, ptr %data, i64 %fsoff
+  %fdoff = mul i64 %fi, %size
+  %fdptr = getelementptr i8, ptr %nd, i64 %fdoff
+  call ptr @memcpy(ptr %fdptr, ptr %fsptr, i64 %size)
+  %fi2 = add i64 %fi, 1
+  br label %fresh.loop
+fresh.done:
+  store ptr %nd, ptr %datap
+  %capp = getelementptr %kat.vec, ptr %v, i32 0, i32 2
+  store i64 %len, ptr %capp
+  call void @kat_gc_free(ptr %data)
+  ret void
+outer:
+  %i = phi i64 [0, %entry], [%i2, %next]
+  %go = icmp slt i64 %i, %len
+  br i1 %go, label %check, label %cap
+check:
+  %ip = getelementptr i64, ptr %idxs, i64 %i
+  %src0 = load i64, ptr %ip
+  %visited = icmp slt i64 %src0, 0
+  %fixed = icmp eq i64 %src0, %i
+  %skip = or i1 %visited, %fixed
+  br i1 %skip, label %next, label %cycle.init
+cycle.init:
+  %ioff = mul i64 %i, %size
+  %a = getelementptr i8, ptr %data, i64 %ioff
+  call ptr @memcpy(ptr %tmp, ptr %a, i64 %size)
+  br label %cycle
+cycle:
+  %j = phi i64 [%i, %cycle.init], [%src, %cycle.body]
+  %jp = getelementptr i64, ptr %idxs, i64 %j
+  %src = load i64, ptr %jp
+  store i64 -1, ptr %jp
+  %close = icmp eq i64 %src, %i
+  br i1 %close, label %cycle.close, label %cycle.body
+cycle.body:
+  %joff = mul i64 %j, %size
+  %dst = getelementptr i8, ptr %data, i64 %joff
+  %soff = mul i64 %src, %size
+  %sptr = getelementptr i8, ptr %data, i64 %soff
+  call ptr @memcpy(ptr %dst, ptr %sptr, i64 %size)
+  br label %cycle
+cycle.close:
+  %joff2 = mul i64 %j, %size
+  %dst2 = getelementptr i8, ptr %data, i64 %joff2
+  call ptr @memcpy(ptr %dst2, ptr %tmp, i64 %size)
+  br label %next
+next:
+  %i2 = add i64 %i, 1
+  br label %outer
+cap:
+  call void @kat_llvm_vec_cap_len(ptr %v, i64 %size)
   ret void
 }
 
 ; Slice 47: rotate by triple reversal like C; n wraps modulo
 ; len (negative rotates the other way), right=1 mirrors.
+; Perf (2026-12-24): small-side rotate via memmove.
+; Triple reversal does ~len swaps (2x a reverse) with
+; both-ends access; when the smaller side is <= 64 KiB,
+; one sequential memmove of the rest plus two tmp copies
+; (stack tmp <= 8 KiB, registered heap tmp above that,
+; freed before return so allocLive balances) moves the
+; same bytes in order: rotateLeft/Right(1) on 100k i64
+; 9.4 -> 4.5 ms, Pair 26.0 -> 7.7 ms. No allocation runs
+; while elements are duplicated into the tmp, so no GC
+; cycle can observe the duplication. This lives out of
+; line and vec_rotate only branches to it: inlining the
+; memmove paths into vec_rotate stopped it inlining into
+; callers, %size stopped being a call-site constant, and
+; large-k triple reversal regressed 6.8 -> 17.1 ms
+; (runtime-size memcpy swaps; an out-of-line reversal
+; loop with runtime bounds does not vectorize either).
+define void @kat_llvm_vec_rotate_small(ptr %data, i64 %len, i64 %k, i64 %size) noinline {
+entry:
+  %r = sub i64 %len, %k
+  %kmin = icmp ule i64 %k, %r
+  %kb = mul i64 %k, %size
+  %rb = mul i64 %r, %size
+  %minbytes = select i1 %kmin, i64 %kb, i64 %rb
+  %stackfits = icmp ule i64 %minbytes, 8192
+  br i1 %kmin, label %left.pick, label %right.pick
+left.pick:
+  br i1 %stackfits, label %left.stack, label %left.heap
+left.stack:
+  %tmp = alloca i8, i64 %kb
+  call ptr @memcpy(ptr %tmp, ptr %data, i64 %kb)
+  %restb = mul i64 %r, %size
+  %src = getelementptr i8, ptr %data, i64 %kb
+  call ptr @memmove(ptr %data, ptr %src, i64 %restb)
+  %dst = getelementptr i8, ptr %data, i64 %restb
+  call ptr @memcpy(ptr %dst, ptr %tmp, i64 %kb)
+  ret void
+left.heap:
+  %htmp = call ptr @kat_gc_malloc(i64 %kb)
+  %hnull = icmp eq ptr %htmp, null
+  br i1 %hnull, label %oom, label %left.heap.copy
+left.heap.copy:
+  call ptr @memcpy(ptr %htmp, ptr %data, i64 %kb)
+  %hrestb = mul i64 %r, %size
+  %hsrc = getelementptr i8, ptr %data, i64 %kb
+  call ptr @memmove(ptr %data, ptr %hsrc, i64 %hrestb)
+  %hdst = getelementptr i8, ptr %data, i64 %hrestb
+  call ptr @memcpy(ptr %hdst, ptr %htmp, i64 %kb)
+  call void @kat_gc_free(ptr %htmp)
+  ret void
+right.pick:
+  br i1 %stackfits, label %right.stack, label %right.heap
+right.stack:
+  %rtmp = alloca i8, i64 %rb
+  %rkeep = mul i64 %k, %size
+  %rsrc = getelementptr i8, ptr %data, i64 %rkeep
+  call ptr @memcpy(ptr %rtmp, ptr %rsrc, i64 %rb)
+  %rdst = getelementptr i8, ptr %data, i64 %rb
+  call ptr @memmove(ptr %rdst, ptr %data, i64 %rkeep)
+  call ptr @memcpy(ptr %data, ptr %rtmp, i64 %rb)
+  ret void
+right.heap:
+  %hrtmp = call ptr @kat_gc_malloc(i64 %rb)
+  %hrnull = icmp eq ptr %hrtmp, null
+  br i1 %hrnull, label %oom, label %right.heap.copy
+right.heap.copy:
+  %hrkeep = mul i64 %k, %size
+  %hrsrc = getelementptr i8, ptr %data, i64 %hrkeep
+  call ptr @memcpy(ptr %hrtmp, ptr %hrsrc, i64 %rb)
+  %hrdst = getelementptr i8, ptr %data, i64 %rb
+  call ptr @memmove(ptr %hrdst, ptr %data, i64 %hrkeep)
+  call ptr @memcpy(ptr %data, ptr %hrtmp, i64 %rb)
+  call void @kat_gc_free(ptr %hrtmp)
+  ret void
+oom:
+  call void @kat_llvm_panic(ptr @.kat.msg.oom)
+  unreachable
+}
+
 define void @kat_llvm_vec_rotate(ptr %v, i64 %n, i64 %size, i64 %right) {
 entry:
   %tmp = alloca i8, i64 %size
@@ -12589,7 +15969,17 @@ norm:
   %kflip = sub i64 %len, %k2
   %k = select i1 %flip, i64 %kflip, i64 %k2
   %zero = icmp eq i64 %k, 0
-  br i1 %zero, label %done, label %rev1.init
+  br i1 %zero, label %done, label %pick
+pick:
+  %r = sub i64 %len, %k
+  %kmin = icmp ule i64 %k, %r
+  %minside = select i1 %kmin, i64 %k, i64 %r
+  %maxk = udiv i64 65536, %size
+  %smallside = icmp ule i64 %minside, %maxk
+  br i1 %smallside, label %small.call, label %rev1.init
+small.call:
+  call void @kat_llvm_vec_rotate_small(ptr %data, i64 %len, i64 %k, i64 %size)
+  br label %done
 rev1.init:
   %jstart1 = sub i64 %k, 1
   br label %rev1.loop
@@ -12652,6 +16042,21 @@ done:
 }
 
 ; Slice 47: Fisher-Yates like C, randomI64(0, i) per step.
+; Perf (2026-12-24): the draw is inlined specialized for
+; lo = 0 -- seed check hoisted before the loop (only when
+; len > 1, so empty/singleton shuffles still never seed,
+; exactly as before) -- and span = i + 1 <= 2^31 takes a
+; single-rand multiply-high draw, j = (r1 * span) >> 31,
+; instead of 2x rand() + urem. Measured: inlining alone
+; and mulhu alone were both ~neutral (glibc rand() at
+; ~25 ns/call is the cost), halving the rand() calls is
+; the win. Larger spans keep 2 draws + mulhu(r << 1,
+; span) (r << 1 because rand() is 31-bit, r < 2^63).
+; kat_llvm_random_i64 uses the same draw. Seed is still
+; time^pid, no deterministic sequence is promised, bias
+; < span / 2^31 on the fast path. Swap stays three
+; memcpy: element size is a call-site constant and
+; 8/16/24-byte shuffles measured identical.
 define void @kat_llvm_vec_shuffle(ptr %v, i64 %size) {
 entry:
   %tmp = alloca i8, i64 %size
@@ -12660,13 +16065,55 @@ entry:
   %lenp = getelementptr %kat.vec, ptr %v, i32 0, i32 1
   %len = load i64, ptr %lenp
   %start = sub i64 %len, 1
+  %go0 = icmp sgt i64 %start, 0
+  br i1 %go0, label %seed.check, label %done
+seed.check:
+  %seeded = load i64, ptr @kat_llvm_rand_seeded
+  %isseeded = icmp ne i64 %seeded, 0
+  br i1 %isseeded, label %loop, label %seed
+seed:
+  store i64 1, ptr @kat_llvm_rand_seeded
+  %now = call i64 @kat_llvm_now_ms()
+  %pid = call i64 @kat_llvm_pid()
+  %mix = xor i64 %now, %pid
+  %seedv = trunc i64 %mix to i32
+  call void @srand(i32 %seedv)
   br label %loop
 loop:
-  %i = phi i64 [%start, %entry], [%i2, %body]
+  %i = phi i64 [%start, %seed.check], [%start, %seed],
+    [%i2, %swap]
   %go = icmp sgt i64 %i, 0
   br i1 %go, label %body, label %done
 body:
-  %j = call i64 @kat_llvm_random_i64(i64 0, i64 %i)
+  %span = add i64 %i, 1
+  %small = icmp ule i64 %span, 2147483648
+  br i1 %small, label %draw.small, label %draw.big
+draw.small:
+  ; One 31-bit rand() is enough entropy for span <= 2^31:
+  ; j = (r1 * span) >> 31 uses the high bits, bias
+  ; < span / 2^31. glibc rand() (~25 ns, locked) was the
+  ; shuffle cost, not the divide.
+  %sr1 = call i32 @rand()
+  %sra = zext i32 %sr1 to i64
+  %sprod = mul i64 %sra, %span
+  %sj = lshr i64 %sprod, 31
+  br label %swap
+draw.big:
+  %r1 = call i32 @rand()
+  %r2 = call i32 @rand()
+  %ra = zext i32 %r1 to i64
+  %rb = zext i32 %r2 to i64
+  %rash = shl i64 %ra, 32
+  %r = or i64 %rash, %rb
+  %rsh = shl i64 %r, 1
+  %r128 = zext i64 %rsh to i128
+  %span128 = zext i64 %span to i128
+  %prod = mul i128 %r128, %span128
+  %hi128 = lshr i128 %prod, 64
+  %bj = trunc i128 %hi128 to i64
+  br label %swap
+swap:
+  %j = phi i64 [%sj, %draw.small], [%bj, %draw.big]
   %ioff = mul i64 %i, %size
   %a = getelementptr i8, ptr %data, i64 %ioff
   %joff = mul i64 %j, %size
@@ -12763,30 +16210,24 @@ oom:
   call void @kat_llvm_panic(ptr @.kat.msg.oom)
   unreachable
 copy.init:
-  store i8 0, ptr %buf
   br label %copy
 copy:
   %j = phi i64 [0, %copy.init], [%j2, %copy.body]
-  %off = phi i64 [0, %copy.init], [%off2, %copy.body]
+  %dst = phi ptr [%buf, %copy.init], [%dst2, %copy.body]
   %go2 = icmp slt i64 %j, %len
   br i1 %go2, label %copy.body, label %done
 copy.body:
   %ep2 = getelementptr ptr, ptr %data, i64 %j
   %elem2 = load ptr, ptr %ep2
-  %elen2 = call i64 @strlen(ptr %elem2)
   %first2 = icmp eq i64 %j, 0
   %sepn = select i1 %first2, i64 0, i64 %seplen
-  %dst = getelementptr i8, ptr %buf, i64 %off
   call ptr @memcpy(ptr %dst, ptr %sep, i64 %sepn)
-  %off.sep = add i64 %off, %sepn
-  %dst2 = getelementptr i8, ptr %buf, i64 %off.sep
-  call ptr @memcpy(ptr %dst2, ptr %elem2, i64 %elen2)
-  %off2 = add i64 %off.sep, %elen2
+  %dst.sep = getelementptr i8, ptr %dst, i64 %sepn
+  %dst2 = call ptr @stpcpy(ptr %dst.sep, ptr %elem2)
   %j2 = add i64 %j, 1
   br label %copy
 done:
-  %endp = getelementptr i8, ptr %buf, i64 %off
-  store i8 0, ptr %endp
+  store i8 0, ptr %dst
   ret ptr %buf
 }
 
@@ -13173,21 +16614,47 @@ seed:
   call void @srand(i32 %seedv)
   br label %draw
 draw:
+  %diff = sub i64 %hi, %lo
+  %span = add i64 %diff, 1
+  %full = icmp eq i64 %span, 0
+  br i1 %full, label %draw.big, label %span.check
+span.check:
+  %small = icmp ule i64 %span, 2147483648
+  br i1 %small, label %draw.small, label %draw.big
+draw.small:
+  ; Perf (2026-12-24): one 31-bit rand() for span
+  ; <= 2^31, m = (r1 * span) >> 31 (high bits, bias
+  ; < span / 2^31), same draw as vec_shuffle. glibc
+  ; rand() was the cost; seed is time^pid and no
+  ; deterministic sequence is promised.
+  %sr1 = call i32 @rand()
+  %sra = zext i32 %sr1 to i64
+  %sprod = mul i64 %sra, %span
+  %sm = lshr i64 %sprod, 31
+  %sv = add i64 %lo, %sm
+  ret i64 %sv
+draw.big:
   %r1 = call i32 @rand()
   %r2 = call i32 @rand()
   %a = zext i32 %r1 to i64
   %b = zext i32 %r2 to i64
   %ash = shl i64 %a, 32
   %r = or i64 %ash, %b
-  %diff = sub i64 %hi, %lo
-  %span = add i64 %diff, 1
-  %full = icmp eq i64 %span, 0
   br i1 %full, label %fullrange, label %modrange
 fullrange:
   %v = add i64 %lo, %r
   ret i64 %v
 modrange:
-  %m = urem i64 %r, %span
+  ; Lemire multiply-high instead of urem. r << 1 first:
+  ; rand() is 31-bit so r < 2^63. m = mulhu(r << 1, span)
+  ; is in [0, span) for every span >= 1, bias
+  ; < span / 2^64 (below the old modulo bias).
+  %rsh = shl i64 %r, 1
+  %r128 = zext i64 %rsh to i128
+  %span128 = zext i64 %span to i128
+  %prod = mul i128 %r128, %span128
+  %hi128 = lshr i128 %prod, 64
+  %m = trunc i128 %hi128 to i64
   %v2 = add i64 %lo, %m
   ret i64 %v2
 }
@@ -13213,28 +16680,72 @@ found:
   ret i64 %idx
 }
 
+; Perf (2026-12-24): early-mismatch startsWith. The old
+; form strlen'd the whole prefix before strncmp could
+; look at byte 0, so a 600 KB prefix differing at the
+; first byte cost a 600 KB scan to answer false. A
+; loop-free first-byte gate answers that case (and the
+; empty prefix) inline; everything else keeps the old
+; strlen+strncmp exactly, so the body stays inlinable
+; and a loop-invariant prefix length still hoists.
+; (Scalar-head and chunked variants were measured and
+; rejected: the loop blocked inlining/LICM, +18% long
+; match, +31%..3x on a 100-byte prefix; chunked
+; strnlen/strncmp +31% long match.) Semantics: true
+; iff every prefix byte matches (empty prefix true).
 define i1 @kat_llvm_starts_with(ptr %s, ptr %pre) {
 entry:
+  %pb = load i8, ptr %pre
+  %pend = icmp eq i8 %pb, 0
+  br i1 %pend, label %yes, label %gate
+gate:
+  %sb = load i8, ptr %s
+  %diff = icmp ne i8 %sb, %pb
+  br i1 %diff, label %no, label %full
+full:
   %n = call i64 @strlen(ptr %pre)
   %r = call i32 @strncmp(ptr %s, ptr %pre, i64 %n)
   %ok = icmp eq i32 %r, 0
-  ret i1 %ok
-}
-
-define i1 @kat_llvm_ends_with(ptr %s, ptr %suf) {
-entry:
-  %ls = call i64 @strlen(ptr %s)
-  %lf = call i64 @strlen(ptr %suf)
-  %longer = icmp sgt i64 %lf, %ls
-  br i1 %longer, label %no, label %cmp
+  br i1 %ok, label %yes, label %no
+yes:
+  ret i1 true
 no:
   ret i1 false
+}
+
+; Perf (2026-12-24): bounded endsWith. The old form
+; strlen'd both strings then strcmp'd the tail, so
+; endsWith(short, hugeSuffix) scanned the whole suffix
+; to answer false and endsWith(huge, "") scanned the
+; whole string to answer true. A first-byte gate
+; answers the empty suffix inline; strnlen(suf, ls + 1)
+; caps the suffix scan (a capped lf = ls + 1 still
+; proves lf > ls, and lf <= ls is exact); strncmp with
+; the known lf replaces strcmp (neither side has a NUL
+; inside lf bytes, so the compares decide identically).
+; Semantics: true iff s ends with every suffix byte
+; (empty suffix true).
+define i1 @kat_llvm_ends_with(ptr %s, ptr %suf) {
+entry:
+  %fb = load i8, ptr %suf
+  %empty = icmp eq i8 %fb, 0
+  br i1 %empty, label %yes, label %scan
+scan:
+  %ls = call i64 @strlen(ptr %s)
+  %bound = add i64 %ls, 1
+  %lf = call i64 @strnlen(ptr %suf, i64 %bound)
+  %longer = icmp sgt i64 %lf, %ls
+  br i1 %longer, label %no, label %cmp
 cmp:
   %off = sub i64 %ls, %lf
   %tail = getelementptr i8, ptr %s, i64 %off
-  %r = call i32 @strcmp(ptr %tail, ptr %suf)
+  %r = call i32 @strncmp(ptr %tail, ptr %suf, i64 %lf)
   %ok = icmp eq i32 %r, 0
-  ret i1 %ok
+  br i1 %ok, label %yes, label %no
+yes:
+  ret i1 true
+no:
+  ret i1 false
 }
 
 define i1 @kat_llvm_utf8_cont(i64 %c) {
@@ -13424,13 +16935,34 @@ enc:
   ret ptr %buf
 }
 
+; Perf (2026-12-24): bounded length scan. byteAt(big, 0)
+; strlen'd the whole string just to decide i < ls. The
+; bound is a FIXED 4096, not i + 1: a varying bound cannot
+; hoist out of a caller loop (measured: tail-index loop
+; 1.6 -> 275 ms when strnlen(s, i + 1) replaced the
+; LICM-hoisted strlen), while strnlen(s, 4096) and strlen
+; are both loop-invariant and hoist exactly as before.
+; Negative i returns 0 unscanned. i < 4096: ls' =
+; strnlen(s, 4096) is exact when ls < 4096 and 4096 > i
+; when ls >= 4096, so i >= ls' decides identically.
+; i >= 4096 keeps the full strlen (also covers INT64_MAX).
 define i64 @kat_llvm_byte_at(ptr %s, i64 %i) {
 entry:
-  %ls = call i64 @strlen(ptr %s)
   %neg = icmp slt i64 %i, 0
+  br i1 %neg, label %zero, label %bound.check
+bound.check:
+  %small = icmp slt i64 %i, 4096
+  br i1 %small, label %ls.bound, label %ls.full
+ls.bound:
+  %lsb = call i64 @strnlen(ptr %s, i64 4096)
+  br label %ls.done
+ls.full:
+  %lsf = call i64 @strlen(ptr %s)
+  br label %ls.done
+ls.done:
+  %ls = phi i64 [%lsb, %ls.bound], [%lsf, %ls.full]
   %big = icmp sge i64 %i, %ls
-  %bad = or i1 %neg, %big
-  br i1 %bad, label %zero, label %ok
+  br i1 %big, label %zero, label %ok
 zero:
   ret i64 0
 ok:
@@ -13440,46 +16972,154 @@ ok:
   ret i64 %v
 }
 
+; Perf (2026-12-24): SWAR charCount. The old loop called
+; kat_llvm_utf8_cont per byte (LLVM auto-vectorized it, so a
+; plain 8-byte SWAR loop measured 2.3x SLOWER). Continuation
+; bytes are 10xxxxxx, so in an 8-byte word the mask
+; w & ~(w << 1) & 0x8080.. has 0x80 exactly at continuation
+; bytes (bit 7 of w << 1 is the same byte's bit 6; the
+; cross-byte bit lands at bit 0 and is masked out), and the
+; word contributes 8 - popcount(mask) chars. The wide half
+; processes four independent words per iteration (ILP; LLVM
+; folds them to vpopcntq where available), then one word,
+; then a scalar tail. Semantics unchanged: any byte that is
+; not continuation-shaped counts as one char, invalid UTF-8
+; included, no allocation.
 define i64 @kat_llvm_char_count(ptr %s) {
 entry:
   %ls = call i64 @strlen(ptr %s)
-  %i = alloca i64
-  %n = alloca i64
-  store i64 0, ptr %i
-  store i64 0, ptr %n
+  %small = icmp ult i64 %ls, 32
+  br i1 %small, label %scalar, label %wide.call
+scalar:
+  %siv = phi i64 [0, %entry], [%siv.next, %scalar.body]
+  %snv = phi i64 [0, %entry], [%snv.next, %scalar.body]
+  %sgo = icmp slt i64 %siv, %ls
+  br i1 %sgo, label %scalar.body, label %scalar.done
+scalar.body:
+  %sp = getelementptr i8, ptr %s, i64 %siv
+  %sb = load i8, ptr %sp
+  %sc = zext i8 %sb to i64
+  %scm = and i64 %sc, 192
+  %scont = icmp eq i64 %scm, 128
+  %sadd = select i1 %scont, i64 0, i64 1
+  %snv.next = add i64 %snv, %sadd
+  %siv.next = add i64 %siv, 1
+  br label %scalar
+scalar.done:
+  ret i64 %snv
+wide.call:
+  %wr = call i64 @kat_llvm_char_count_wide(ptr %s, i64 %ls)
+  ret i64 %wr
+}
+
+; Wide half of charCount (len >= 32), split out so the
+; wrapper above stays small enough for LLVM to inline at
+; call sites (the fused SWAR body stopped inlining and
+; small-string calls regressed ~60%).
+define i64 @kat_llvm_char_count_wide(ptr %s, i64 %ls) {
+entry:
   br label %loop
 loop:
-  %iv = load i64, ptr %i
+  %iv = phi i64 [0, %entry], [%iv.wide, %wide], [%iv.next, %tail], [%iv.w32, %wide32]
+  %nv = phi i64 [0, %entry], [%nv.wide, %wide], [%nv.next, %tail], [%nv.w32, %wide32]
+  %remain = sub i64 %ls, %iv
+  %w32.ok = icmp sge i64 %remain, 32
+  br i1 %w32.ok, label %wide32, label %wide.check
+wide32:
+  %wp0 = getelementptr i8, ptr %s, i64 %iv
+  %wp1 = getelementptr i8, ptr %wp0, i64 8
+  %wp2 = getelementptr i8, ptr %wp0, i64 16
+  %wp3 = getelementptr i8, ptr %wp0, i64 24
+  %w0 = load i64, ptr %wp0, align 1
+  %w1 = load i64, ptr %wp1, align 1
+  %w2 = load i64, ptr %wp2, align 1
+  %w3 = load i64, ptr %wp3, align 1
+  %sh0 = shl i64 %w0, 1
+  %sh1 = shl i64 %w1, 1
+  %sh2 = shl i64 %w2, 1
+  %sh3 = shl i64 %w3, 1
+  %nsh0 = xor i64 %sh0, -1
+  %nsh1 = xor i64 %sh1, -1
+  %nsh2 = xor i64 %sh2, -1
+  %nsh3 = xor i64 %sh3, -1
+  %m00 = and i64 %w0, %nsh0
+  %m01 = and i64 %w1, %nsh1
+  %m02 = and i64 %w2, %nsh2
+  %m03 = and i64 %w3, %nsh3
+  %mask0 = and i64 %m00, -9187201950435737472
+  %mask1 = and i64 %m01, -9187201950435737472
+  %mask2 = and i64 %m02, -9187201950435737472
+  %mask3 = and i64 %m03, -9187201950435737472
+  %cont0 = call i64 @llvm.ctpop.i64(i64 %mask0)
+  %cont1 = call i64 @llvm.ctpop.i64(i64 %mask1)
+  %cont2 = call i64 @llvm.ctpop.i64(i64 %mask2)
+  %cont3 = call i64 @llvm.ctpop.i64(i64 %mask3)
+  %cs01 = add i64 %cont0, %cont1
+  %cs23 = add i64 %cont2, %cont3
+  %csum = add i64 %cs01, %cs23
+  %chars32 = sub i64 32, %csum
+  %nv.w32 = add i64 %nv, %chars32
+  %iv.w32 = add i64 %iv, 32
+  br label %loop
+wide.check:
+  %wide.ok = icmp sge i64 %remain, 8
+  br i1 %wide.ok, label %wide, label %tail.check
+wide:
+  %wp = getelementptr i8, ptr %s, i64 %iv
+  %w = load i64, ptr %wp, align 1
+  %sh = shl i64 %w, 1
+  %nsh = xor i64 %sh, -1
+  %m0 = and i64 %w, %nsh
+  %mask = and i64 %m0, -9187201950435737472
+  %conts = call i64 @llvm.ctpop.i64(i64 %mask)
+  %chars = sub i64 8, %conts
+  %nv.wide = add i64 %nv, %chars
+  %iv.wide = add i64 %iv, 8
+  br label %loop
+tail.check:
   %go = icmp slt i64 %iv, %ls
-  br i1 %go, label %body, label %done
-body:
+  br i1 %go, label %tail, label %done
+tail:
   %p = getelementptr i8, ptr %s, i64 %iv
   %b = load i8, ptr %p
   %c = zext i8 %b to i64
-  %cont = call i1 @kat_llvm_utf8_cont(i64 %c)
-  br i1 %cont, label %next, label %count
-count:
-  %nv = load i64, ptr %n
-  %nv2 = add i64 %nv, 1
-  store i64 %nv2, ptr %n
-  br label %next
-next:
-  %iv2 = add i64 %iv, 1
-  store i64 %iv2, ptr %i
+  %cm = and i64 %c, 192
+  %cont = icmp eq i64 %cm, 128
+  %add = select i1 %cont, i64 0, i64 1
+  %nv.next = add i64 %nv, %add
+  %iv.next = add i64 %iv, 1
   br label %loop
 done:
-  %r = load i64, ptr %n
-  ret i64 %r
+  ret i64 %nv
 }
 
+; Perf (2026-12-24): bounded length scan, fixed bound for
+; the same hoisting reason as byteAt above. utf8_decode
+; needs ls only for its truncation check i + n <= ls with
+; n <= 4. Negative i returns -1 unscanned. i <= 4092:
+; ls' = strnlen(s, 4096) is exact when ls < 4096 and caps
+; at 4096 >= i + 4 when ls >= 4096, where every n <= 4
+; passes truncation either way; the i >= ls' gate also
+; decides identically (ls' > i exactly when ls > i).
+; Larger i keeps the full strlen (covers INT64_MAX).
 define i64 @kat_llvm_codepoint_at(ptr %s, i64 %i) {
 entry:
   %cp = alloca i64
-  %ls = call i64 @strlen(ptr %s)
   %neg = icmp slt i64 %i, 0
+  br i1 %neg, label %invalid, label %bound.check
+bound.check:
+  %small = icmp sle i64 %i, 4092
+  br i1 %small, label %ls.bound, label %ls.full
+ls.bound:
+  %lsb = call i64 @strnlen(ptr %s, i64 4096)
+  br label %ls.done
+ls.full:
+  %lsf = call i64 @strlen(ptr %s)
+  br label %ls.done
+ls.done:
+  %ls = phi i64 [%lsb, %ls.bound], [%lsf, %ls.full]
   %big = icmp sge i64 %i, %ls
-  %bad = or i1 %neg, %big
-  br i1 %bad, label %invalid, label %decode
+  br i1 %big, label %invalid, label %decode
 invalid:
   ret i64 -1
 decode:
@@ -13491,11 +17131,36 @@ ok:
   ret i64 %r
 }
 
+; Perf (2026-12-24): bounded length scan. substring(big, 0, 12)
+; used to strlen the whole string. When len >= 0 and
+; clampedStart + len + 1 cannot overflow, strnlen(s, end + 1)
+; is enough: if the real length ls <= end it is exact, and if
+; ls > end then ls' = end + 1 leaves every later decision
+; unchanged (start < ls', room = len + 1 > len so len is not
+; clamped, and the snap-end check still reads the real byte at
+; end because end < ls). Negative len (means "to the end") and
+; overflow-risk start/len keep the full strlen.
 define ptr @kat_llvm_substring(ptr %s, i64 %start0, i64 %len0) {
 entry:
-  %ls = call i64 @strlen(ptr %s)
   %start = alloca i64
   %len = alloca i64
+  %neglen0 = icmp slt i64 %len0, 0
+  %negstart0 = icmp slt i64 %start0, 0
+  %startc = select i1 %negstart0, i64 0, i64 %start0
+  %limit = sub i64 9223372036854775806, %len0
+  %ovf = icmp sgt i64 %startc, %limit
+  %full = or i1 %neglen0, %ovf
+  br i1 %full, label %ls.full, label %ls.bound
+ls.bound:
+  %endb = add i64 %startc, %len0
+  %bound = add i64 %endb, 1
+  %lsb = call i64 @strnlen(ptr %s, i64 %bound)
+  br label %ls.done
+ls.full:
+  %lsf = call i64 @strlen(ptr %s)
+  br label %ls.done
+ls.done:
+  %ls = phi i64 [%lsb, %ls.bound], [%lsf, %ls.full]
   store i64 %start0, ptr %start
   %negstart = icmp slt i64 %start0, 0
   br i1 %negstart, label %clamp.lo, label %clamp.hi
@@ -13680,22 +17345,61 @@ entry:
   %cap = add i64 %n, 1
   %buf = call ptr @kat_gc_malloc(i64 %cap)
   call ptr @memcpy(ptr %buf, ptr %s, i64 %cap)
-  %i = alloca i64
   %cp = alloca i64
-  store i64 0, ptr %i
-  br label %loop
-loop:
-  %iv = load i64, ptr %i
+  %base = select i1 %up, i64 97, i64 65
+  %delta = select i1 %up, i64 -32, i64 32
+  %wbase = select i1 %up, i64 7016996765293437281, i64 4702111234474983745
+  %wbeyond = select i1 %up, i64 8897841259083430779, i64 6582955728264977243
+  br label %ascii
+ascii:
+  %iv = phi i64 [0, %entry], [%iv.next, %flip], [%iv.skip, %skip], [%iv.adv, %advance], [%iv.wide, %wide]
   %go = icmp slt i64 %iv, %n
-  br i1 %go, label %body, label %done
-body:
+  br i1 %go, label %wide.check, label %done
+wide.check:
+  %remain = sub i64 %n, %iv
+  %wide.ok = icmp sge i64 %remain, 8
+  br i1 %wide.ok, label %wide.load, label %ascii.body
+wide.load:
+  %wp = getelementptr i8, ptr %buf, i64 %iv
+  %w0 = load i64, ptr %wp, align 1
+  %hi.bits = and i64 %w0, -9187201950435737472
+  %any.hi = icmp ne i64 %hi.bits, 0
+  br i1 %any.hi, label %ascii.body, label %wide
+wide:
+  %w.or = or i64 %w0, -9187201950435737472
+  %ge.base = sub i64 %w.or, %wbase
+  %ge.beyond = sub i64 %w.or, %wbeyond
+  %in.hi = and i64 %ge.base, -9187201950435737472
+  %beyond.hi = and i64 %ge.beyond, -9187201950435737472
+  %not.beyond = xor i64 %beyond.hi, -9187201950435737472
+  %mask.hi = and i64 %in.hi, %not.beyond
+  %flip.mask = lshr i64 %mask.hi, 2
+  %w1 = xor i64 %w0, %flip.mask
+  store i64 %w1, ptr %wp, align 1
+  %iv.wide = add i64 %iv, 8
+  br label %ascii
+ascii.body:
+  %p = getelementptr i8, ptr %buf, i64 %iv
+  %byte = load i8, ptr %p
+  %c = zext i8 %byte to i64
+  %hi = icmp uge i64 %c, 128
+  br i1 %hi, label %slow, label %flip
+flip:
+  %diff = sub i64 %c, %base
+  %in = icmp ult i64 %diff, 26
+  %d = select i1 %in, i64 %delta, i64 0
+  %nc = add i64 %c, %d
+  %nb = trunc i64 %nc to i8
+  store i8 %nb, ptr %p
+  %iv.next = add i64 %iv, 1
+  br label %ascii
+slow:
   %w = call i64 @kat_llvm_utf8_decode(ptr %buf, i64 %n, i64 %iv, ptr %cp)
   %bad = icmp eq i64 %w, 0
   br i1 %bad, label %skip, label %map
 skip:
-  %iv2 = add i64 %iv, 1
-  store i64 %iv2, ptr %i
-  br label %loop
+  %iv.skip = add i64 %iv, 1
+  br label %ascii
 map:
   %cpv = load i64, ptr %cp
   %mapped = call i64 @kat_llvm_case_map(i64 %cpv, i1 %up)
@@ -13706,9 +17410,8 @@ rewrite:
   call i64 @kat_llvm_utf8_encode(ptr %dst, i64 %mapped)
   br label %advance
 advance:
-  %iv3 = add i64 %iv, %w
-  store i64 %iv3, ptr %i
-  br label %loop
+  %iv.adv = add i64 %iv, %w
+  br label %ascii
 done:
   ret ptr %buf
 }
@@ -13741,52 +17444,231 @@ entry:
   ret i1 %r
 }
 
+; Perf (2026-12-24): trim scans once and copies directly.
+; The old form scalar-scanned front/back calling
+; kat_llvm_is_space per byte, then kat_llvm_substring
+; rescanned (bounded strnlen) before copying -- three
+; passes over padded input. Now: inline space test
+; (c == 32 or c - 9 ule 4), phi loops, and a direct
+; alloc+memcpy of the trimmed span (both boundaries sit
+; next to ASCII space bytes or the string ends, so
+; substring's UTF-8 snap was always a no-op here).
+; Strings >= 32 bytes go to the wide half, which skips
+; all-whitespace 8-byte words (four at a time) with a
+; SWAR mask: eq-32 haszero mask OR range mask for
+; 9..13 -- y = (w|0x8080..) - 0x0909.. puts 9..13 at
+; 0x80..0x84 with no per-byte borrow, z = y ^ 0x8080..
+; puts them at 0..4, and ~((z|0x8080..) - 0x0505..)
+; marks z <= 4; AND ~w drops the >= 0x80 aliases
+; (137..141). Formula verified exhaustively per
+; position/byte/fill plus 2M biased random words.
+; The scalar wrapper stays small enough to inline.
+define i1 @kat_llvm_all_space_word(i64 %w) {
+entry:
+  %x = xor i64 %w, 2314885530818453536
+  %xa = and i64 %x, 9187201950435737471
+  %xp = add i64 %xa, 9187201950435737471
+  %xo = or i64 %xp, %x
+  %xn = xor i64 %xo, -1
+  %m32 = and i64 %xn, -9187201950435737472
+  %wo = or i64 %w, -9187201950435737472
+  %y = sub i64 %wo, 651061555542690057
+  %z = xor i64 %y, -9187201950435737472
+  %zo = or i64 %z, -9187201950435737472
+  %t = sub i64 %zo, 361700864190383365
+  %tn = xor i64 %t, -1
+  %mr0 = and i64 %tn, -9187201950435737472
+  %wn = xor i64 %w, -1
+  %mr = and i64 %mr0, %wn
+  %m = or i64 %m32, %mr
+  %ok = icmp eq i64 %m, -9187201950435737472
+  ret i1 %ok
+}
+
 define ptr @kat_llvm_trim(ptr %s) {
 entry:
-  %a = alloca i64
-  %b = alloca i64
   %ls = call i64 @strlen(ptr %s)
-  store i64 0, ptr %a
-  store i64 %ls, ptr %b
-  br label %front
+  %wide.ok = icmp sge i64 %ls, 32
+  br i1 %wide.ok, label %wide.call, label %front
+wide.call:
+  %wr = call ptr @kat_llvm_trim_wide(ptr %s, i64 %ls)
+  ret ptr %wr
 front:
-  %av = load i64, ptr %a
-  %bv = load i64, ptr %b
-  %lt = icmp slt i64 %av, %bv
-  br i1 %lt, label %front.check, label %back
-front.check:
-  %p = getelementptr i8, ptr %s, i64 %av
+  %a = phi i64 [0, %entry], [%a2, %front.step]
+  %lt = icmp slt i64 %a, %ls
+  br i1 %lt, label %front.body, label %back
+front.body:
+  %p = getelementptr i8, ptr %s, i64 %a
   %byte = load i8, ptr %p
   %c = zext i8 %byte to i64
-  %sp = call i1 @kat_llvm_is_space(i64 %c)
+  %d = sub i64 %c, 9
+  %inrange = icmp ule i64 %d, 4
+  %is32 = icmp eq i64 %c, 32
+  %sp = or i1 %inrange, %is32
   br i1 %sp, label %front.step, label %back
 front.step:
-  %av2 = add i64 %av, 1
-  store i64 %av2, ptr %a
+  %a2 = add i64 %a, 1
   br label %front
 back:
-  %bv2 = load i64, ptr %b
-  %av3 = load i64, ptr %a
-  %gt = icmp sgt i64 %bv2, %av3
-  br i1 %gt, label %back.check, label %slice
-back.check:
-  %lasti = sub i64 %bv2, 1
+  %b = phi i64 [%ls, %front], [%ls, %front.body], [%b2, %back.step]
+  %gt = icmp sgt i64 %b, %a
+  br i1 %gt, label %back.body, label %copy
+back.body:
+  %lasti = sub i64 %b, 1
   %p2 = getelementptr i8, ptr %s, i64 %lasti
   %byte2 = load i8, ptr %p2
   %c2 = zext i8 %byte2 to i64
-  %sp2 = call i1 @kat_llvm_is_space(i64 %c2)
-  br i1 %sp2, label %back.step, label %slice
+  %d2 = sub i64 %c2, 9
+  %inrange2 = icmp ule i64 %d2, 4
+  %is322 = icmp eq i64 %c2, 32
+  %sp2 = or i1 %inrange2, %is322
+  br i1 %sp2, label %back.step, label %copy
 back.step:
-  store i64 %lasti, ptr %b
+  %b2 = sub i64 %b, 1
   br label %back
-slice:
-  %av4 = load i64, ptr %a
-  %bv3 = load i64, ptr %b
-  %n = sub i64 %bv3, %av4
-  %r = call ptr @kat_llvm_substring(ptr %s, i64 %av4, i64 %n)
-  ret ptr %r
+copy:
+  %bf = phi i64 [%b, %back], [%b, %back.body]
+  %n = sub i64 %bf, %a
+  %cap = add i64 %n, 1
+  %buf = call ptr @kat_gc_malloc(i64 %cap)
+  %src = getelementptr i8, ptr %s, i64 %a
+  call ptr @memcpy(ptr %buf, ptr %src, i64 %n)
+  %endp = getelementptr i8, ptr %buf, i64 %n
+  store i8 0, ptr %endp
+  ret ptr %buf
 }
 
+define ptr @kat_llvm_trim_wide(ptr %s, i64 %ls) {
+entry:
+  br label %front32
+front32:
+  %a = phi i64 [0, %entry], [%a32, %front32.step]
+  %remain = sub i64 %ls, %a
+  %ok32 = icmp sge i64 %remain, 32
+  br i1 %ok32, label %front32.body, label %front8
+front32.body:
+  %fp0 = getelementptr i8, ptr %s, i64 %a
+  %fp1 = getelementptr i8, ptr %fp0, i64 8
+  %fp2 = getelementptr i8, ptr %fp0, i64 16
+  %fp3 = getelementptr i8, ptr %fp0, i64 24
+  %fw0 = load i64, ptr %fp0, align 1
+  %fw1 = load i64, ptr %fp1, align 1
+  %fw2 = load i64, ptr %fp2, align 1
+  %fw3 = load i64, ptr %fp3, align 1
+  %fs0 = call i1 @kat_llvm_all_space_word(i64 %fw0)
+  %fs1 = call i1 @kat_llvm_all_space_word(i64 %fw1)
+  %fs2 = call i1 @kat_llvm_all_space_word(i64 %fw2)
+  %fs3 = call i1 @kat_llvm_all_space_word(i64 %fw3)
+  %fs01 = and i1 %fs0, %fs1
+  %fs23 = and i1 %fs2, %fs3
+  %fsall = and i1 %fs01, %fs23
+  br i1 %fsall, label %front32.step, label %front8
+front32.step:
+  %a32 = add i64 %a, 32
+  br label %front32
+front8:
+  %a8 = phi i64 [%a, %front32], [%a, %front32.body], [%a8n, %front8.step]
+  %remain8 = sub i64 %ls, %a8
+  %ok8 = icmp sge i64 %remain8, 8
+  br i1 %ok8, label %front8.body, label %front
+front8.body:
+  %fp = getelementptr i8, ptr %s, i64 %a8
+  %fw = load i64, ptr %fp, align 1
+  %fsp = call i1 @kat_llvm_all_space_word(i64 %fw)
+  br i1 %fsp, label %front8.step, label %front
+front8.step:
+  %a8n = add i64 %a8, 8
+  br label %front8
+front:
+  %af = phi i64 [%a8, %front8], [%a8, %front8.body], [%afn, %front.step]
+  %lt = icmp slt i64 %af, %ls
+  br i1 %lt, label %front.body, label %back32
+front.body:
+  %p = getelementptr i8, ptr %s, i64 %af
+  %byte = load i8, ptr %p
+  %c = zext i8 %byte to i64
+  %d = sub i64 %c, 9
+  %inrange = icmp ule i64 %d, 4
+  %is32 = icmp eq i64 %c, 32
+  %sp = or i1 %inrange, %is32
+  br i1 %sp, label %front.step, label %back32
+front.step:
+  %afn = add i64 %af, 1
+  br label %front
+back32:
+  %b = phi i64 [%ls, %front], [%ls, %front.body], [%b32, %back32.step]
+  %span = sub i64 %b, %af
+  %bok32 = icmp sge i64 %span, 32
+  br i1 %bok32, label %back32.body, label %back8
+back32.body:
+  %bp0i = sub i64 %b, 32
+  %bp0 = getelementptr i8, ptr %s, i64 %bp0i
+  %bp1 = getelementptr i8, ptr %bp0, i64 8
+  %bp2 = getelementptr i8, ptr %bp0, i64 16
+  %bp3 = getelementptr i8, ptr %bp0, i64 24
+  %bw0 = load i64, ptr %bp0, align 1
+  %bw1 = load i64, ptr %bp1, align 1
+  %bw2 = load i64, ptr %bp2, align 1
+  %bw3 = load i64, ptr %bp3, align 1
+  %bs0 = call i1 @kat_llvm_all_space_word(i64 %bw0)
+  %bs1 = call i1 @kat_llvm_all_space_word(i64 %bw1)
+  %bs2 = call i1 @kat_llvm_all_space_word(i64 %bw2)
+  %bs3 = call i1 @kat_llvm_all_space_word(i64 %bw3)
+  %bs01 = and i1 %bs0, %bs1
+  %bs23 = and i1 %bs2, %bs3
+  %bsall = and i1 %bs01, %bs23
+  br i1 %bsall, label %back32.step, label %back8
+back32.step:
+  %b32 = sub i64 %b, 32
+  br label %back32
+back8:
+  %b8 = phi i64 [%b, %back32], [%b, %back32.body], [%b8n, %back8.step]
+  %span8 = sub i64 %b8, %af
+  %bok8 = icmp sge i64 %span8, 8
+  br i1 %bok8, label %back8.body, label %back
+back8.body:
+  %bpi = sub i64 %b8, 8
+  %bp = getelementptr i8, ptr %s, i64 %bpi
+  %bw = load i64, ptr %bp, align 1
+  %bsp = call i1 @kat_llvm_all_space_word(i64 %bw)
+  br i1 %bsp, label %back8.step, label %back
+back8.step:
+  %b8n = sub i64 %b8, 8
+  br label %back8
+back:
+  %bf0 = phi i64 [%b8, %back8], [%b8, %back8.body], [%bfn, %back.step]
+  %gt = icmp sgt i64 %bf0, %af
+  br i1 %gt, label %back.body, label %copy
+back.body:
+  %lasti = sub i64 %bf0, 1
+  %p2 = getelementptr i8, ptr %s, i64 %lasti
+  %byte2 = load i8, ptr %p2
+  %c2 = zext i8 %byte2 to i64
+  %d2 = sub i64 %c2, 9
+  %inrange2 = icmp ule i64 %d2, 4
+  %is322 = icmp eq i64 %c2, 32
+  %sp2 = or i1 %inrange2, %is322
+  br i1 %sp2, label %back.step, label %copy
+back.step:
+  %bfn = sub i64 %bf0, 1
+  br label %back
+copy:
+  %bf = phi i64 [%bf0, %back], [%bf0, %back.body]
+  %n = sub i64 %bf, %af
+  %cap = add i64 %n, 1
+  %buf = call ptr @kat_gc_malloc(i64 %cap)
+  %src = getelementptr i8, ptr %s, i64 %af
+  call ptr @memcpy(ptr %buf, ptr %src, i64 %n)
+  %endp = getelementptr i8, ptr %buf, i64 %n
+  store i8 0, ptr %endp
+  ret ptr %buf
+}
+
+; Perf (2026-12-24): parseI64 digit check is one sub+ule.
+; The saturation udiv is by constant 10, so the optimizer
+; already turns it into a magic multiply; a fixed-threshold
+; compare (v > 922337203685477580 / == and digit > rem)
+; measured ~19% SLOWER on 18-digit inputs and was rejected.
 define i64 @kat_llvm_parse_i64(ptr %s) {
 entry:
   %i = alloca i64
@@ -13839,12 +17721,10 @@ digits:
   %p3 = getelementptr i8, ptr %s, i64 %iv6
   %byte3 = load i8, ptr %p3
   %c3 = zext i8 %byte3 to i64
-  %ge0 = icmp sge i64 %c3, 48
-  %le9 = icmp sle i64 %c3, 57
-  %isdigit = and i1 %ge0, %le9
+  %d = sub i64 %c3, 48
+  %isdigit = icmp ule i64 %d, 9
   br i1 %isdigit, label %accum, label %finish
 accum:
-  %d = sub i64 %c3, 48
   %vv = load i64, ptr %v
   %capv2 = load i64, ptr %cap
   %capmd = sub i64 %capv2, %d
@@ -13886,8 +17766,22 @@ entry:
   ret ptr %buf
 }
 
+; Perf (2026-12-24): strstr-driven replace. The old count
+; and fill loops strncmp'd at every byte offset and copied
+; non-match bytes one by one. Both phases now jump hit to
+; hit with glibc strstr (vectorized search); fill memcpy's
+; the span between hits plus the replacement. Semantics
+; unchanged: non-overlapping left-to-right, empty/overlong
+; `from` copies, no match copies, 256MiB ceiling, one alloc.
 define ptr @kat_llvm_replace(ptr %s, ptr %from, ptr %to, ptr %file, i64 %line) {
 entry:
+  %cur = alloca ptr
+  %count = alloca i64
+  %mark = alloca ptr
+  %markc = alloca i64
+  %i = alloca i64
+  %o = alloca i64
+  %fi = alloca i64
   %ls = call i64 @strlen(ptr %s)
   %lf = call i64 @strlen(ptr %from)
   %lt = call i64 @strlen(ptr %to)
@@ -13899,32 +17793,74 @@ copy:
   %cp = call ptr @kat_llvm_copy_str(ptr %s)
   ret ptr %cp
 count.init:
-  %i = alloca i64
-  %count = alloca i64
-  store i64 0, ptr %i
+  store ptr %s, ptr %cur
   store i64 0, ptr %count
+  store ptr %s, ptr %mark
+  store i64 0, ptr %markc
   br label %count.loop
 count.loop:
-  %iv = load i64, ptr %i
-  %end = add i64 %iv, %lf
-  %go = icmp sle i64 %end, %ls
-  br i1 %go, label %count.check, label %count.done
-count.check:
-  %p = getelementptr i8, ptr %s, i64 %iv
-  %cmp = call i32 @strncmp(ptr %p, ptr %from, i64 %lf)
-  %match = icmp eq i32 %cmp, 0
-  br i1 %match, label %count.hit, label %count.step
+  %curv = load ptr, ptr %cur
+  %hit = call ptr @strstr(ptr %curv, ptr %from)
+  %miss = icmp eq ptr %hit, null
+  br i1 %miss, label %count.done, label %count.hit
 count.hit:
   %cv = load i64, ptr %count
   %cv2 = add i64 %cv, 1
   store i64 %cv2, ptr %count
+  %next = getelementptr i8, ptr %hit, i64 %lf
+  store ptr %next, ptr %cur
+  ; Dense hits make strstr call overhead dominate (measured
+  ; 9 -> 87 ms on "ab" x60k): at power-of-two hit counts
+  ; (>= 16) check the window since the last check; average
+  ; gap under 16 bytes restarts counting with the byte loop
+  ; below. Dense text triggers at 16 hits (bounded restart
+  ; cost); a sparse head turning dense is caught at the
+  ; next power of two; sparse/no-match never triggers.
+  %many = icmp sge i64 %cv2, 16
+  %m1 = sub i64 %cv2, 1
+  %powbits = and i64 %cv2, %m1
+  %ispow = icmp eq i64 %powbits, 0
+  %check = and i1 %many, %ispow
+  br i1 %check, label %count.density, label %count.loop
+count.density:
+  %markv = load ptr, ptr %mark
+  %markcv = load i64, ptr %markc
+  %hiti0 = ptrtoint ptr %hit to i64
+  %marki = ptrtoint ptr %markv to i64
+  %scanned = sub i64 %hiti0, %marki
+  %window.hits = sub i64 %cv2, %markcv
+  %dense.limit = mul i64 %window.hits, 16
+  %dense = icmp slt i64 %scanned, %dense.limit
+  br i1 %dense, label %count.byte.init, label %count.remark
+count.remark:
+  store ptr %hit, ptr %mark
+  store i64 %cv2, ptr %markc
+  br label %count.loop
+count.byte.init:
+  store i64 0, ptr %i
+  store i64 0, ptr %count
+  br label %count.byte.loop
+count.byte.loop:
+  %iv = load i64, ptr %i
+  %end = add i64 %iv, %lf
+  %go = icmp sle i64 %end, %ls
+  br i1 %go, label %count.byte.check, label %count.done
+count.byte.check:
+  %bp = getelementptr i8, ptr %s, i64 %iv
+  %cmp = call i32 @strncmp(ptr %bp, ptr %from, i64 %lf)
+  %match = icmp eq i32 %cmp, 0
+  br i1 %match, label %count.byte.hit, label %count.byte.step
+count.byte.hit:
+  %bcv = load i64, ptr %count
+  %bcv2 = add i64 %bcv, 1
+  store i64 %bcv2, ptr %count
   %iv2 = add i64 %iv, %lf
   store i64 %iv2, ptr %i
-  br label %count.loop
-count.step:
+  br label %count.byte.loop
+count.byte.step:
   %iv3 = add i64 %iv, 1
   store i64 %iv3, ptr %i
-  br label %count.loop
+  br label %count.byte.loop
 count.done:
   %countv = load i64, ptr %count
   %none = icmp eq i64 %countv, 0
@@ -13949,45 +17885,81 @@ total:
 fill.init:
   %cap = add i64 %totalv, 1
   %buf = call ptr @kat_gc_malloc(i64 %cap)
-  %o = alloca i64
-  store i64 0, ptr %i
+  store ptr %s, ptr %cur
   store i64 0, ptr %o
-  br label %fill.loop
+  %fill.limit = mul i64 %countv, 16
+  %fill.dense = icmp slt i64 %ls, %fill.limit
+  br i1 %fill.dense, label %fill.byte.init, label %fill.loop
+fill.byte.init:
+  store i64 0, ptr %fi
+  br label %fill.byte.loop
+fill.byte.loop:
+  %fiv = load i64, ptr %fi
+  %fgo = icmp slt i64 %fiv, %ls
+  br i1 %fgo, label %fill.byte.check, label %fill.byte.done
+fill.byte.check:
+  %fend = add i64 %fiv, %lf
+  %ffits = icmp sle i64 %fend, %ls
+  br i1 %ffits, label %fill.byte.cmp, label %fill.byte.one
+fill.byte.cmp:
+  %fp = getelementptr i8, ptr %s, i64 %fiv
+  %fcmp = call i32 @strncmp(ptr %fp, ptr %from, i64 %lf)
+  %fmatch = icmp eq i32 %fcmp, 0
+  br i1 %fmatch, label %fill.byte.repl, label %fill.byte.one
+fill.byte.repl:
+  %fov = load i64, ptr %o
+  %fdst = getelementptr i8, ptr %buf, i64 %fov
+  call ptr @memcpy(ptr %fdst, ptr %to, i64 %lt)
+  %fov2 = add i64 %fov, %lt
+  store i64 %fov2, ptr %o
+  %fiv2 = add i64 %fiv, %lf
+  store i64 %fiv2, ptr %fi
+  br label %fill.byte.loop
+fill.byte.one:
+  %fov3 = load i64, ptr %o
+  %fsrc = getelementptr i8, ptr %s, i64 %fiv
+  %fbyte = load i8, ptr %fsrc
+  %fdst2 = getelementptr i8, ptr %buf, i64 %fov3
+  store i8 %fbyte, ptr %fdst2
+  %fov4 = add i64 %fov3, 1
+  store i64 %fov4, ptr %o
+  %fiv3 = add i64 %fiv, 1
+  store i64 %fiv3, ptr %fi
+  br label %fill.byte.loop
+fill.byte.done:
+  %fov5 = load i64, ptr %o
+  %fendp = getelementptr i8, ptr %buf, i64 %fov5
+  store i8 0, ptr %fendp
+  ret ptr %buf
 fill.loop:
-  %iv4 = load i64, ptr %i
-  %go2 = icmp slt i64 %iv4, %ls
-  br i1 %go2, label %fill.check, label %fill.done
-fill.check:
-  %end2 = add i64 %iv4, %lf
-  %fits = icmp sle i64 %end2, %ls
-  br i1 %fits, label %fill.cmp, label %fill.byte
-fill.cmp:
-  %p2 = getelementptr i8, ptr %s, i64 %iv4
-  %cmp2 = call i32 @strncmp(ptr %p2, ptr %from, i64 %lf)
-  %match2 = icmp eq i32 %cmp2, 0
-  br i1 %match2, label %fill.repl, label %fill.byte
-fill.repl:
+  %curv2 = load ptr, ptr %cur
+  %hit2 = call ptr @strstr(ptr %curv2, ptr %from)
+  %miss2 = icmp eq ptr %hit2, null
+  br i1 %miss2, label %fill.tail, label %fill.hit
+fill.hit:
+  %hiti = ptrtoint ptr %hit2 to i64
+  %curi = ptrtoint ptr %curv2 to i64
+  %span = sub i64 %hiti, %curi
   %ov = load i64, ptr %o
   %dst = getelementptr i8, ptr %buf, i64 %ov
-  call ptr @memcpy(ptr %dst, ptr %to, i64 %lt)
-  %ov2 = add i64 %ov, %lt
-  store i64 %ov2, ptr %o
-  %iv5 = add i64 %iv4, %lf
-  store i64 %iv5, ptr %i
+  call ptr @memcpy(ptr %dst, ptr %curv2, i64 %span)
+  %ov2 = add i64 %ov, %span
+  %dst2 = getelementptr i8, ptr %buf, i64 %ov2
+  call ptr @memcpy(ptr %dst2, ptr %to, i64 %lt)
+  %ov3 = add i64 %ov2, %lt
+  store i64 %ov3, ptr %o
+  %next2 = getelementptr i8, ptr %hit2, i64 %lf
+  store ptr %next2, ptr %cur
   br label %fill.loop
-fill.byte:
-  %ov3 = load i64, ptr %o
-  %src = getelementptr i8, ptr %s, i64 %iv4
-  %byte = load i8, ptr %src
-  %dst2 = getelementptr i8, ptr %buf, i64 %ov3
-  store i8 %byte, ptr %dst2
-  %ov4 = add i64 %ov3, 1
-  store i64 %ov4, ptr %o
-  %iv6 = add i64 %iv4, 1
-  store i64 %iv6, ptr %i
-  br label %fill.loop
-fill.done:
-  %ov5 = load i64, ptr %o
+fill.tail:
+  %send = getelementptr i8, ptr %s, i64 %ls
+  %sendi = ptrtoint ptr %send to i64
+  %curi2 = ptrtoint ptr %curv2 to i64
+  %tailspan = sub i64 %sendi, %curi2
+  %ov4 = load i64, ptr %o
+  %dst3 = getelementptr i8, ptr %buf, i64 %ov4
+  call ptr @memcpy(ptr %dst3, ptr %curv2, i64 %tailspan)
+  %ov5 = add i64 %ov4, %tailspan
   %endp = getelementptr i8, ptr %buf, i64 %ov5
   store i8 0, ptr %endp
   ret ptr %buf
@@ -13995,6 +17967,7 @@ fill.done:
 
 define ptr @kat_llvm_repeat(ptr %s, i64 %n, ptr %file, i64 %line) {
 entry:
+  %filled = alloca i64
   %ls = call i64 @strlen(ptr %s)
   %nonpos = icmp sle i64 %n, 0
   %empty = icmp eq i64 %ls, 0
@@ -14015,19 +17988,21 @@ fill.init:
   %total = mul i64 %ls, %n
   %cap = add i64 %total, 1
   %buf = call ptr @kat_gc_malloc(i64 %cap)
-  %r = alloca i64
-  store i64 0, ptr %r
+  call ptr @memcpy(ptr %buf, ptr %s, i64 %ls)
+  store i64 %ls, ptr %filled
   br label %loop
 loop:
-  %rv = load i64, ptr %r
-  %go = icmp slt i64 %rv, %n
+  %fv = load i64, ptr %filled
+  %go = icmp ult i64 %fv, %total
   br i1 %go, label %body, label %done
 body:
-  %off = mul i64 %rv, %ls
-  %dst = getelementptr i8, ptr %buf, i64 %off
-  call ptr @memcpy(ptr %dst, ptr %s, i64 %ls)
-  %rv2 = add i64 %rv, 1
-  store i64 %rv2, ptr %r
+  %rem = sub i64 %total, %fv
+  %dbl = icmp ult i64 %fv, %rem
+  %chunk = select i1 %dbl, i64 %fv, i64 %rem
+  %dst = getelementptr i8, ptr %buf, i64 %fv
+  call ptr @memcpy(ptr %dst, ptr %buf, i64 %chunk)
+  %fv2 = add i64 %fv, %chunk
+  store i64 %fv2, ptr %filled
   br label %loop
 done:
   %end = getelementptr i8, ptr %buf, i64 %total
@@ -14040,6 +18015,7 @@ done:
 ; leaking every intermediate) with no ceiling.
 define ptr @kat_llvm_pad(ptr %s, i64 %width, ptr %pad, i1 %start, ptr %file, i64 %line) {
 entry:
+  %filled = alloca i64
   %len = call i64 @strlen(ptr %s)
   %lp = call i64 @strlen(ptr %pad)
   %wide = icmp sge i64 %len, %width
@@ -14066,22 +18042,24 @@ fill.init:
   %buf = call ptr @kat_gc_malloc(i64 %cap)
   %padoff = select i1 %start, i64 0, i64 %len
   %soff = select i1 %start, i64 %padbytes, i64 0
-  %i = alloca i64
-  store i64 0, ptr %i
+  %padbase = getelementptr i8, ptr %buf, i64 %padoff
+  %firstlt = icmp ult i64 %lp, %padbytes
+  %first = select i1 %firstlt, i64 %lp, i64 %padbytes
+  call ptr @memcpy(ptr %padbase, ptr %pad, i64 %first)
+  store i64 %first, ptr %filled
   br label %padloop
 padloop:
-  %iv = load i64, ptr %i
-  %go = icmp slt i64 %iv, %padbytes
+  %fv = load i64, ptr %filled
+  %go = icmp ult i64 %fv, %padbytes
   br i1 %go, label %padbody, label %paddone
 padbody:
-  %pi = srem i64 %iv, %lp
-  %src = getelementptr i8, ptr %pad, i64 %pi
-  %byte = load i8, ptr %src
-  %dstoff = add i64 %padoff, %iv
-  %dst = getelementptr i8, ptr %buf, i64 %dstoff
-  store i8 %byte, ptr %dst
-  %iv2 = add i64 %iv, 1
-  store i64 %iv2, ptr %i
+  %rem = sub i64 %padbytes, %fv
+  %dbl = icmp ult i64 %fv, %rem
+  %chunk = select i1 %dbl, i64 %fv, i64 %rem
+  %dst = getelementptr i8, ptr %padbase, i64 %fv
+  call ptr @memcpy(ptr %dst, ptr %padbase, i64 %chunk)
+  %fv2 = add i64 %fv, %chunk
+  store i64 %fv2, ptr %filled
   br label %padloop
 paddone:
   %sdst = getelementptr i8, ptr %buf, i64 %soff
@@ -14214,6 +18192,304 @@ step:
   store ptr %np2, ptr %p
   br label %loop
 }
+; Slice 92: lines() -- Rust semantics, mirroring the C
+; kat_lines_count/kat_lines_part exactly (split at \n or
+; \r\n, no final empty line, "" has zero lines).
+define i64 @kat_llvm_lines_count(ptr %s) {
+entry:
+  %b0 = load i8, ptr %s
+  %empty = icmp eq i8 %b0, 0
+  br i1 %empty, label %emptyret, label %scan.init
+emptyret:
+  ret i64 0
+scan.init:
+  %len = call i64 @strlen(ptr %s)
+  %count = alloca i64
+  %i = alloca i64
+  store i64 1, ptr %count
+  store i64 0, ptr %i
+  br label %loop
+loop:
+  %iv = load i64, ptr %i
+  %done = icmp sge i64 %iv, %len
+  br i1 %done, label %finish, label %check
+check:
+  %p = getelementptr i8, ptr %s, i64 %iv
+  %byte = load i8, ptr %p
+  %isnl = icmp eq i8 %byte, 10
+  br i1 %isnl, label %hit, label %step
+hit:
+  %cv = load i64, ptr %count
+  %cv2 = add i64 %cv, 1
+  store i64 %cv2, ptr %count
+  br label %step
+step:
+  %iv2 = add i64 %iv, 1
+  store i64 %iv2, ptr %i
+  br label %loop
+finish:
+  %lasti = sub i64 %len, 1
+  %lastp = getelementptr i8, ptr %s, i64 %lasti
+  %lastb = load i8, ptr %lastp
+  %trail = icmp eq i8 %lastb, 10
+  %cv3 = load i64, ptr %count
+  %dec = sub i64 %cv3, 1
+  %r = select i1 %trail, i64 %dec, i64 %cv3
+  ret i64 %r
+}
+
+define ptr @kat_llvm_lines_part(ptr %s, i64 %idx) {
+entry:
+  %start = alloca ptr
+  %cur = alloca i64
+  %p = alloca ptr
+  store ptr %s, ptr %start
+  store i64 0, ptr %cur
+  store ptr %s, ptr %p
+  br label %loop
+loop:
+  %pv = load ptr, ptr %p
+  %byte = load i8, ptr %pv
+  %isnl = icmp eq i8 %byte, 10
+  %atend = icmp eq i8 %byte, 0
+  %boundary = or i1 %isnl, %atend
+  br i1 %boundary, label %boundary.hit, label %step
+boundary.hit:
+  %curv = load i64, ptr %cur
+  %want = icmp eq i64 %curv, %idx
+  br i1 %want, label %slice, label %advancecheck
+slice:
+  %startv = load ptr, ptr %start
+  %pi = ptrtoint ptr %pv to i64
+  %si = ptrtoint ptr %startv to i64
+  %n0 = sub i64 %pi, %si
+  %has = icmp sgt i64 %n0, 0
+  %lasti0 = sub i64 %n0, 1
+  %lasti = select i1 %has, i64 %lasti0, i64 0
+  %lastp = getelementptr i8, ptr %startv, i64 %lasti
+  %lastb = load i8, ptr %lastp
+  %iscr = icmp eq i8 %lastb, 13
+  %strip = and i1 %isnl, %iscr
+  %strip2 = and i1 %strip, %has
+  %dec = sub i64 %n0, 1
+  %n = select i1 %strip2, i64 %dec, i64 %n0
+  %r = call ptr @kat_llvm_substring(ptr %startv, i64 0, i64 %n)
+  ret ptr %r
+advancecheck:
+  br i1 %atend, label %emptyret, label %advance
+emptyret:
+  ret ptr @.kat.str.empty
+advance:
+  %curv2 = add i64 %curv, 1
+  store i64 %curv2, ptr %cur
+  %nstart = getelementptr i8, ptr %pv, i64 1
+  store ptr %nstart, ptr %start
+  store ptr %nstart, ptr %p
+  br label %loop
+step:
+  %pv2 = load ptr, ptr %p
+  %np = getelementptr i8, ptr %pv2, i64 1
+  store ptr %np, ptr %p
+  br label %loop
+}
+; Perf loop 2026-12-24: single-pass split/lines.
+; kat_llvm_part_copy is kat_llvm_substring(%start, 0, %n)
+; with the tail length %rem passed in instead of strlen
+; of the whole remaining text per piece; the UTF-8
+; start/end snapping is replicated exactly (start snaps
+; forward over continuation bytes, end snaps back while
+; the byte at end is a continuation and end < rem).
+define ptr @kat_llvm_part_copy(ptr %start, i64 %n, i64 %rem) {
+entry:
+  %s = alloca i64
+  %e = alloca i64
+  store i64 0, ptr %s
+  store i64 %n, ptr %e
+  br label %snap.start
+snap.start:
+  %sv = load i64, ptr %s
+  %lt = icmp slt i64 %sv, %n
+  br i1 %lt, label %snap.start.check, label %snap.end
+snap.start.check:
+  %p = getelementptr i8, ptr %start, i64 %sv
+  %b = load i8, ptr %p
+  %c = zext i8 %b to i64
+  %cont = call i1 @kat_llvm_utf8_cont(i64 %c)
+  br i1 %cont, label %snap.start.step, label %snap.end
+snap.start.step:
+  %sv2 = add i64 %sv, 1
+  store i64 %sv2, ptr %s
+  br label %snap.start
+snap.end:
+  %ev = load i64, ptr %e
+  %sv3 = load i64, ptr %s
+  %gt = icmp sgt i64 %ev, %sv3
+  %inrange = icmp slt i64 %ev, %rem
+  %both = and i1 %gt, %inrange
+  br i1 %both, label %snap.end.check, label %copy
+snap.end.check:
+  %p2 = getelementptr i8, ptr %start, i64 %ev
+  %b2 = load i8, ptr %p2
+  %c2 = zext i8 %b2 to i64
+  %cont2 = call i1 @kat_llvm_utf8_cont(i64 %c2)
+  br i1 %cont2, label %snap.end.step, label %copy
+snap.end.step:
+  %ev2 = sub i64 %ev, 1
+  store i64 %ev2, ptr %e
+  br label %snap.end
+copy:
+  %sv4 = load i64, ptr %s
+  %ev3 = load i64, ptr %e
+  %len = sub i64 %ev3, %sv4
+  %cap = add i64 %len, 1
+  %buf = call ptr @kat_gc_malloc(i64 %cap)
+  %src = getelementptr i8, ptr %start, i64 %sv4
+  call ptr @memcpy(ptr %buf, ptr %src, i64 %len)
+  %dst = getelementptr i8, ptr %buf, i64 %len
+  store i8 0, ptr %dst
+  ret ptr %buf
+}
+
+; Push one str onto a Vec<str> under construction: same
+; growth (kat_llvm_vec_grow) and len-incremental store
+; as the old gen loop's vec_push_val, so capacity and
+; the GC-visible vec state match at every allocation.
+define void @kat_llvm_vec_push_str(ptr %v, ptr %elem) {
+entry:
+  %lenp = getelementptr %kat.vec, ptr %v, i32 0, i32 1
+  %len = load i64, ptr %lenp
+  %capp = getelementptr %kat.vec, ptr %v, i32 0, i32 2
+  %cap = load i64, ptr %capp
+  %room = icmp ult i64 %len, %cap
+  br i1 %room, label %store, label %grow
+grow:
+  call void @kat_llvm_vec_grow(ptr %v, i64 8)
+  br label %store
+store:
+  %datap = getelementptr %kat.vec, ptr %v, i32 0, i32 0
+  %data = load ptr, ptr %datap
+  %ep = getelementptr ptr, ptr %data, i64 %len
+  store ptr %elem, ptr %ep
+  %nl = add i64 %len, 1
+  store i64 %nl, ptr %lenp
+  ret void
+}
+
+; split(): strstr finds each non-overlapping separator
+; left to right -- the same pieces kat_split_part
+; returned, in one pass. Empty sep keeps the old
+; per-byte pieces plus the trailing "" constant.
+define void @kat_llvm_split_into(ptr %out, ptr %s, ptr %sep) {
+entry:
+  %sep0 = load i8, ptr %sep
+  %empty = icmp eq i8 %sep0, 0
+  %ls = call i64 @strlen(ptr %s)
+  %end = getelementptr i8, ptr %s, i64 %ls
+  br i1 %empty, label %empty.init, label %scan.init
+empty.init:
+  %i = alloca i64
+  store i64 0, ptr %i
+  br label %empty.loop
+empty.loop:
+  %iv = load i64, ptr %i
+  %more = icmp slt i64 %iv, %ls
+  br i1 %more, label %empty.body, label %empty.tail
+empty.body:
+  %ep = getelementptr i8, ptr %s, i64 %iv
+  %rem = sub i64 %ls, %iv
+  %part = call ptr @kat_llvm_part_copy(ptr %ep, i64 1, i64 %rem)
+  call void @kat_llvm_vec_push_str(ptr %out, ptr %part)
+  %iv2 = add i64 %iv, 1
+  store i64 %iv2, ptr %i
+  br label %empty.loop
+empty.tail:
+  call void @kat_llvm_vec_push_str(ptr %out, ptr @.kat.str.empty)
+  ret void
+scan.init:
+  %sl = call i64 @strlen(ptr %sep)
+  %start = alloca ptr
+  store ptr %s, ptr %start
+  br label %scan.loop
+scan.loop:
+  %stv = load ptr, ptr %start
+  %hit = call ptr @strstr(ptr %stv, ptr %sep)
+  %found = icmp ne ptr %hit, null
+  br i1 %found, label %scan.hit, label %scan.tail
+scan.hit:
+  %hi = ptrtoint ptr %hit to i64
+  %si = ptrtoint ptr %stv to i64
+  %ei = ptrtoint ptr %end to i64
+  %n = sub i64 %hi, %si
+  %rem2 = sub i64 %ei, %si
+  %part2 = call ptr @kat_llvm_part_copy(ptr %stv, i64 %n, i64 %rem2)
+  call void @kat_llvm_vec_push_str(ptr %out, ptr %part2)
+  %next = getelementptr i8, ptr %hit, i64 %sl
+  store ptr %next, ptr %start
+  br label %scan.loop
+scan.tail:
+  %si2 = ptrtoint ptr %stv to i64
+  %ei2 = ptrtoint ptr %end to i64
+  %n2 = sub i64 %ei2, %si2
+  %part3 = call ptr @kat_llvm_part_copy(ptr %stv, i64 %n2, i64 %n2)
+  call void @kat_llvm_vec_push_str(ptr %out, ptr %part3)
+  ret void
+}
+
+; lines(): strchr per line, \\r stripped before \\n, no
+; final empty line, "" has zero lines -- kat_lines_part
+; semantics in one pass.
+define void @kat_llvm_lines_into(ptr %out, ptr %s) {
+entry:
+  %b0 = load i8, ptr %s
+  %empty = icmp eq i8 %b0, 0
+  br i1 %empty, label %done, label %scan.init
+done:
+  ret void
+scan.init:
+  %ls = call i64 @strlen(ptr %s)
+  %end = getelementptr i8, ptr %s, i64 %ls
+  %start = alloca ptr
+  store ptr %s, ptr %start
+  br label %scan.loop
+scan.loop:
+  %stv = load ptr, ptr %start
+  %hit = call ptr @strchr(ptr %stv, i32 10)
+  %found = icmp ne ptr %hit, null
+  br i1 %found, label %scan.hit, label %scan.tail
+scan.hit:
+  %hi = ptrtoint ptr %hit to i64
+  %si = ptrtoint ptr %stv to i64
+  %ei = ptrtoint ptr %end to i64
+  %n0 = sub i64 %hi, %si
+  %has = icmp sgt i64 %n0, 0
+  %lasti0 = sub i64 %n0, 1
+  %lasti = select i1 %has, i64 %lasti0, i64 0
+  %lastp = getelementptr i8, ptr %stv, i64 %lasti
+  %lastb = load i8, ptr %lastp
+  %iscr = icmp eq i8 %lastb, 13
+  %strip = and i1 %iscr, %has
+  %dec = sub i64 %n0, 1
+  %n = select i1 %strip, i64 %dec, i64 %n0
+  %rem = sub i64 %ei, %si
+  %part = call ptr @kat_llvm_part_copy(ptr %stv, i64 %n, i64 %rem)
+  call void @kat_llvm_vec_push_str(ptr %out, ptr %part)
+  %next = getelementptr i8, ptr %hit, i64 1
+  store ptr %next, ptr %start
+  br label %scan.loop
+scan.tail:
+  %si2 = ptrtoint ptr %stv to i64
+  %ei2 = ptrtoint ptr %end to i64
+  %n2 = sub i64 %ei2, %si2
+  %more = icmp sgt i64 %n2, 0
+  br i1 %more, label %scan.last, label %done2
+scan.last:
+  %part2 = call ptr @kat_llvm_part_copy(ptr %stv, i64 %n2, i64 %n2)
+  call void @kat_llvm_vec_push_str(ptr %out, ptr %part2)
+  ret void
+done2:
+  ret void
+}
+
 ; TCP / binary buffers / fd events / processes / terminal
 ; (slice 14), mirroring the C runtime's kat_os_* exactly:
 ; fds are i64 handles (-1 on error), a buf handle is the
@@ -16489,6039 +20765,41 @@ closefd:
   ret ptr %out
 }
 ; Vec statistics dispatch (slice 18), generated from
-; llvm_stats.c -- see that file for regeneration.
-define double @kat_llvm_stat(i64 %0, ptr %1, i64 %2, double %3, ptr %4) {
-  %6 = icmp slt i64 %0, 10
-  %7 = and i64 %0, -2
-  %8 = icmp eq i64 %7, 18
-  %9 = or i1 %6, %8
-  br i1 %9, label %10, label %297
-
-10:                                               ; preds = %5
-  %11 = icmp eq i64 %0, 19
-  %12 = add i64 %0, -3
-  %13 = icmp ult i64 %12, 2
-  %14 = or i1 %11, %13
-  %15 = zext i1 %14 to i64
-  %16 = icmp sgt i64 %2, %15
-  %17 = zext i1 %16 to i64
-  store i64 %17, ptr %4, align 8
-  %18 = icmp sgt i64 %2, 0
-  switch i64 %0, label %23 [
-    i64 0, label %22
-    i64 7, label %21
-    i64 8, label %20
-    i64 9, label %19
-  ]
-
-19:                                               ; preds = %10
-  br i1 %18, label %148, label %143
-
-20:                                               ; preds = %10
-  br i1 %18, label %131, label %127
-
-21:                                               ; preds = %10
-  br i1 %18, label %49, label %42
-
-22:                                               ; preds = %10
-  br i1 %18, label %27, label %1023
-
-23:                                               ; preds = %10
-  br i1 %18, label %24, label %192
-
-24:                                               ; preds = %23
-  %25 = add i64 %0, -5
-  %26 = icmp ult i64 %25, 2
-  br label %197
-
-27:                                               ; preds = %22, %27
-  %28 = phi double [ %36, %27 ], [ 0.000000e+00, %22 ]
-  %29 = phi i64 [ %33, %27 ], [ 0, %22 ]
-  %30 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %29
-  %31 = load double, ptr %30, align 8
-  %32 = fsub double %31, %28
-  %33 = add nuw nsw i64 %29, 1
-  %34 = uitofp nneg i64 %33 to double
-  %35 = fdiv double %32, %34
-  %36 = fadd double %28, %35
-  %37 = icmp eq i64 %33, %2
-  br i1 %37, label %1023, label %27
-
-38:                                               ; preds = %112
-  %39 = icmp ne i32 %116, 0
-  %40 = icmp ne i32 %115, 0
-  %41 = icmp ne i32 %114, 0
-  br label %42
-
-42:                                               ; preds = %38, %21
-  %43 = phi i1 [ false, %21 ], [ %41, %38 ]
-  %44 = phi i1 [ false, %21 ], [ %40, %38 ]
-  %45 = phi i1 [ false, %21 ], [ %39, %38 ]
-  %46 = phi double [ 0.000000e+00, %21 ], [ %117, %38 ]
-  %47 = select i1 %44, i1 %43, i1 false
-  %48 = select i1 %45, i1 true, i1 %47
-  br i1 %48, label %120, label %122
-
-49:                                               ; preds = %21, %112
-  %50 = phi double [ %117, %112 ], [ 0.000000e+00, %21 ]
-  %51 = phi i32 [ %116, %112 ], [ 0, %21 ]
-  %52 = phi i32 [ %115, %112 ], [ 0, %21 ]
-  %53 = phi i32 [ %114, %112 ], [ 0, %21 ]
-  %54 = phi i64 [ %113, %112 ], [ 0, %21 ]
-  %55 = phi i64 [ %118, %112 ], [ 0, %21 ]
-  %56 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %55
-  %57 = load double, ptr %56, align 8
-  %58 = fcmp ult double %57, 0.000000e+00
-  br i1 %58, label %112, label %59
-
-59:                                               ; preds = %49
-  %60 = fcmp oeq double %57, 0.000000e+00
-  br i1 %60, label %112, label %61
-
-61:                                               ; preds = %59
-  %62 = fcmp ogt double %57, f0x7FEFFFFFFFFFFFFF
-  br i1 %62, label %112, label %63
-
-63:                                               ; preds = %61
-  %64 = add nsw i64 %54, 1
-  %65 = bitcast double %57 to i64
-  %66 = lshr i64 %65, 52
-  %67 = trunc nuw nsw i64 %66 to i32
-  %68 = add nsw i32 %67, -1023
-  %69 = icmp eq i32 %68, 1024
-  br i1 %69, label %106, label %70
-
-70:                                               ; preds = %63
-  %71 = icmp eq i64 %66, 0
-  %72 = fmul nnan double %57, f0x43F0000000000000
-  %73 = bitcast double %72 to i64
-  %74 = select i1 %71, i64 %73, i64 %65
-  %75 = and i64 %74, 4503599627370495
-  %76 = or disjoint i64 %75, 4607182418800017408
-  %77 = bitcast i64 %76 to double
-  %78 = fcmp ogt double %77, f0x3FF6A09E667F3BCD
-  %79 = fmul nnan double %77, 5.000000e-01
-  %80 = select i1 %78, double %79, double %77
-  %81 = fadd double %80, -1.000000e+00
-  %82 = fadd double %80, 1.000000e+00
-  %83 = fdiv double %81, %82
-  %84 = fmul double %83, %83
-  br label %96
-
-85:                                               ; preds = %96
-  %86 = lshr i64 %73, 52
-  %87 = trunc nuw nsw i64 %86 to i32
-  %88 = add nsw i32 %87, -1087
-  %89 = select i1 %71, i32 %88, i32 %68
-  %90 = zext i1 %78 to i32
-  %91 = add nsw i32 %89, %90
-  %92 = sitofp i32 %91 to double
-  %93 = fmul nnan double %92, f0x3FE62E42FEFA39EF
-  %94 = fmul double %102, 2.000000e+00
-  %95 = fadd double %93, %94
-  br label %106
-
-96:                                               ; preds = %96, %70
-  %97 = phi i32 [ 1, %70 ], [ %104, %96 ]
-  %98 = phi double [ 0.000000e+00, %70 ], [ %102, %96 ]
-  %99 = phi double [ %83, %70 ], [ %103, %96 ]
-  %100 = uitofp nneg i32 %97 to double
-  %101 = fdiv double %99, %100
-  %102 = fadd double %98, %101
-  %103 = fmul double %84, %99
-  %104 = add nuw nsw i32 %97, 2
-  %105 = icmp samesign ult i32 %97, 20
-  br i1 %105, label %96, label %85
-
-106:                                              ; preds = %63, %85
-  %107 = phi double [ %95, %85 ], [ %57, %63 ]
-  %108 = fsub double %107, %50
-  %109 = sitofp i64 %64 to double
-  %110 = fdiv double %108, %109
-  %111 = fadd double %50, %110
-  br label %112
-
-112:                                              ; preds = %61, %59, %49, %106
-  %113 = phi i64 [ %64, %106 ], [ %54, %49 ], [ %54, %59 ], [ %54, %61 ]
-  %114 = phi i32 [ %53, %106 ], [ %53, %49 ], [ %53, %59 ], [ 1, %61 ]
-  %115 = phi i32 [ %52, %106 ], [ %52, %49 ], [ 1, %59 ], [ %52, %61 ]
-  %116 = phi i32 [ %51, %106 ], [ 1, %49 ], [ %51, %59 ], [ %51, %61 ]
-  %117 = phi double [ %111, %106 ], [ %50, %49 ], [ %50, %59 ], [ %50, %61 ]
-  %118 = add nuw nsw i64 %55, 1
-  %119 = icmp eq i64 %118, %2
-  br i1 %119, label %38, label %49
-
-120:                                              ; preds = %42
-  %121 = tail call double @llvm.sqrt.f64(double -1.000000e+00)
-  br label %1023
-
-122:                                              ; preds = %42
-  %123 = select i1 %44, i1 true, i1 %43
-  %124 = select i1 %44, double 0.000000e+00, double +inf
-  br i1 %123, label %1023, label %125
-
-125:                                              ; preds = %122
-  %126 = tail call fastcc double @kat_exp(double %46)
-  br label %1023
-
-127:                                              ; preds = %131, %20
-  %128 = phi double [ 0.000000e+00, %20 ], [ %137, %131 ]
-  %129 = sitofp i64 %2 to double
-  %130 = fdiv double %129, %128
-  br label %1023
-
-131:                                              ; preds = %20, %131
-  %132 = phi double [ %137, %131 ], [ 0.000000e+00, %20 ]
-  %133 = phi i64 [ %138, %131 ], [ 0, %20 ]
-  %134 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %133
-  %135 = load double, ptr %134, align 8
-  %136 = fdiv double 1.000000e+00, %135
-  %137 = fadd double %132, %136
-  %138 = add nuw nsw i64 %133, 1
-  %139 = icmp eq i64 %138, %2
-  br i1 %139, label %127, label %131
-
-140:                                              ; preds = %175
-  %141 = icmp eq i32 %177, 0
-  %142 = icmp eq i32 %176, 0
-  br label %143
-
-143:                                              ; preds = %140, %19
-  %144 = phi i1 [ true, %19 ], [ %142, %140 ]
-  %145 = phi i1 [ true, %19 ], [ %141, %140 ]
-  %146 = phi double [ 0.000000e+00, %19 ], [ %178, %140 ]
-  %147 = phi double [ 0.000000e+00, %19 ], [ %179, %140 ]
-  br i1 %145, label %184, label %182
-
-148:                                              ; preds = %19, %175
-  %149 = phi double [ %179, %175 ], [ 0.000000e+00, %19 ]
-  %150 = phi double [ %178, %175 ], [ 0.000000e+00, %19 ]
-  %151 = phi i32 [ %177, %175 ], [ 0, %19 ]
-  %152 = phi i32 [ %176, %175 ], [ 0, %19 ]
-  %153 = phi i64 [ %180, %175 ], [ 0, %19 ]
-  %154 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %153
-  %155 = load double, ptr %154, align 8
-  %156 = fcmp olt double %155, 0.000000e+00
-  %157 = fneg double %155
-  %158 = select i1 %156, double %157, double %155
-  %159 = fcmp uno double %155, 0.000000e+00
-  br i1 %159, label %175, label %160
-
-160:                                              ; preds = %148
-  %161 = fcmp ogt double %158, f0x7FEFFFFFFFFFFFFF
-  br i1 %161, label %175, label %162
-
-162:                                              ; preds = %160
-  %163 = fcmp ogt double %158, %149
-  br i1 %163, label %164, label %169
-
-164:                                              ; preds = %162
-  %165 = fdiv double %149, %158
-  %166 = fmul double %150, %165
-  %167 = fmul double %165, %166
-  %168 = fadd double %167, 1.000000e+00
-  br label %175
-
-169:                                              ; preds = %162
-  %170 = fcmp ogt double %149, 0.000000e+00
-  br i1 %170, label %171, label %175
-
-171:                                              ; preds = %169
-  %172 = fdiv double %155, %149
-  %173 = fmul double %172, %172
-  %174 = fadd double %150, %173
-  br label %175
-
-175:                                              ; preds = %160, %148, %169, %171, %164
-  %176 = phi i32 [ %152, %169 ], [ %152, %148 ], [ %152, %164 ], [ %152, %171 ], [ 1, %160 ]
-  %177 = phi i32 [ %151, %169 ], [ 1, %148 ], [ %151, %164 ], [ %151, %171 ], [ %151, %160 ]
-  %178 = phi double [ %150, %169 ], [ %150, %148 ], [ %168, %164 ], [ %174, %171 ], [ %150, %160 ]
-  %179 = phi double [ %149, %169 ], [ %149, %148 ], [ %158, %164 ], [ %149, %171 ], [ %149, %160 ]
-  %180 = add nuw nsw i64 %153, 1
-  %181 = icmp eq i64 %180, %2
-  br i1 %181, label %140, label %148
-
-182:                                              ; preds = %143
-  %183 = tail call double @llvm.sqrt.f64(double -1.000000e+00)
-  br label %1023
-
-184:                                              ; preds = %143
-  br i1 %144, label %185, label %1023
-
-185:                                              ; preds = %184
-  %186 = fcmp oeq double %147, 0.000000e+00
-  br i1 %186, label %1023, label %187
-
-187:                                              ; preds = %185
-  %188 = sitofp i64 %2 to double
-  %189 = fdiv double %146, %188
-  %190 = tail call double @llvm.sqrt.f64(double %189)
-  %191 = fmul double %147, %190
-  br label %1023
-
-192:                                              ; preds = %239, %23
-  %193 = phi double [ 0.000000e+00, %23 ], [ %240, %239 ]
-  %194 = phi double [ 0.000000e+00, %23 ], [ %241, %239 ]
-  %195 = phi double [ 0.000000e+00, %23 ], [ %244, %239 ]
-  %196 = phi double [ 0.000000e+00, %23 ], [ %243, %239 ]
-  switch i64 %0, label %290 [
-    i64 1, label %247
-    i64 2, label %250
-    i64 3, label %254
-    i64 4, label %258
-    i64 5, label %263
-    i64 6, label %272
-    i64 18, label %280
-  ]
-
-197:                                              ; preds = %24, %239
-  %198 = phi double [ 0.000000e+00, %24 ], [ %243, %239 ]
-  %199 = phi double [ 0.000000e+00, %24 ], [ %244, %239 ]
-  %200 = phi double [ 0.000000e+00, %24 ], [ %241, %239 ]
-  %201 = phi double [ 0.000000e+00, %24 ], [ %240, %239 ]
-  %202 = phi i64 [ 0, %24 ], [ %245, %239 ]
-  %203 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %202
-  %204 = load double, ptr %203, align 8
-  %205 = fsub double %204, %198
-  %206 = add nuw nsw i64 %202, 1
-  %207 = uitofp nneg i64 %206 to double
-  %208 = fdiv double %205, %207
-  br i1 %26, label %209, label %235
-
-209:                                              ; preds = %197
-  %210 = fmul double %205, %208
-  %211 = uitofp nneg i64 %202 to double
-  %212 = fmul double %210, %211
-  %213 = fadd double %198, %208
-  %214 = fmul double %208, %212
-  %215 = fmul double %208, %214
-  %216 = fmul nnan double %211, %211
-  %217 = fsub nnan double %216, %211
-  %218 = fadd nnan double %217, 1.000000e+00
-  %219 = fmul double %218, %215
-  %220 = fmul double %208, 6.000000e+00
-  %221 = fmul double %208, %220
-  %222 = fmul double %199, %221
-  %223 = fadd double %222, %219
-  %224 = fmul double %208, 4.000000e+00
-  %225 = fmul double %200, %224
-  %226 = fsub double %223, %225
-  %227 = fadd double %201, %226
-  %228 = add nsw i64 %202, -1
-  %229 = sitofp i64 %228 to double
-  %230 = fmul double %214, %229
-  %231 = fmul double %208, 3.000000e+00
-  %232 = fmul double %199, %231
-  %233 = fsub double %230, %232
-  %234 = fadd double %200, %233
-  br label %239
-
-235:                                              ; preds = %197
-  %236 = fadd double %198, %208
-  %237 = fsub double %204, %236
-  %238 = fmul double %205, %237
-  br label %239
-
-239:                                              ; preds = %235, %209
-  %240 = phi double [ %227, %209 ], [ %201, %235 ]
-  %241 = phi double [ %234, %209 ], [ %200, %235 ]
-  %242 = phi double [ %212, %209 ], [ %238, %235 ]
-  %243 = phi double [ %213, %209 ], [ %236, %235 ]
-  %244 = fadd double %199, %242
-  %245 = add nuw nsw i64 %202, 1
-  %246 = icmp eq i64 %245, %2
-  br i1 %246, label %192, label %197
-
-247:                                              ; preds = %192
-  %248 = sitofp i64 %2 to double
-  %249 = fdiv double %195, %248
-  br label %1023
-
-250:                                              ; preds = %192
-  %251 = sitofp i64 %2 to double
-  %252 = fdiv double %195, %251
-  %253 = tail call double @llvm.sqrt.f64(double %252)
-  br label %1023
-
-254:                                              ; preds = %192
-  %255 = add nsw i64 %2, -1
-  %256 = sitofp i64 %255 to double
-  %257 = fdiv double %195, %256
-  br label %1023
-
-258:                                              ; preds = %192
-  %259 = add nsw i64 %2, -1
-  %260 = sitofp i64 %259 to double
-  %261 = fdiv double %195, %260
-  %262 = tail call double @llvm.sqrt.f64(double %261)
-  br label %1023
-
-263:                                              ; preds = %192
-  %264 = fcmp oeq double %195, 0.000000e+00
-  br i1 %264, label %1023, label %265
-
-265:                                              ; preds = %263
-  %266 = sitofp i64 %2 to double
-  %267 = tail call ninf double @llvm.sqrt.f64(double %266)
-  %268 = fmul double %267, %194
-  %269 = tail call double @llvm.sqrt.f64(double %195)
-  %270 = fmul double %195, %269
-  %271 = fdiv double %268, %270
-  br label %1023
-
-272:                                              ; preds = %192
-  %273 = fcmp oeq double %195, 0.000000e+00
-  br i1 %273, label %1023, label %274
-
-274:                                              ; preds = %272
-  %275 = sitofp i64 %2 to double
-  %276 = fmul double %193, %275
-  %277 = fmul double %195, %195
-  %278 = fdiv double %276, %277
-  %279 = fadd double %278, -3.000000e+00
-  br label %1023
-
-280:                                              ; preds = %192
-  %281 = fcmp oeq double %195, 0.000000e+00
-  br i1 %281, label %1023, label %282
-
-282:                                              ; preds = %280
-  %283 = sitofp i64 %2 to double
-  %284 = fdiv double %195, %283
-  %285 = tail call double @llvm.sqrt.f64(double %284)
-  %286 = fcmp olt double %196, 0.000000e+00
-  %287 = fneg double %196
-  %288 = select i1 %286, double %287, double %196
-  %289 = fdiv double %285, %288
-  br label %1023
-
-290:                                              ; preds = %192
-  %291 = add nsw i64 %2, -1
-  %292 = sitofp i64 %291 to double
-  %293 = fdiv double %195, %292
-  %294 = sitofp i64 %2 to double
-  %295 = fdiv double %293, %294
-  %296 = tail call double @llvm.sqrt.f64(double %295)
-  br label %1023
-
-297:                                              ; preds = %5
-  %298 = icmp sgt i64 %2, 0
-  %299 = fcmp oge double %3, 0.000000e+00
-  %300 = and i1 %298, %299
-  br i1 %300, label %301, label %308
-
-301:                                              ; preds = %297
-  %302 = and i64 %0, 9223372036854775806
-  %303 = icmp eq i64 %302, 16
-  %304 = fcmp olt double %3, 5.000000e-01
-  %305 = fcmp ole double %3, 1.000000e+00
-  %306 = select i1 %303, i1 %304, i1 %305
-  %307 = zext i1 %306 to i64
-  store i64 %307, ptr %4, align 8
-  br i1 %306, label %340, label %1023
-
-308:                                              ; preds = %297
-  store i64 0, ptr %4, align 8
-  br label %1023
-
-309:                                              ; preds = %340
-  %310 = icmp sgt i64 %2, 1
-  br i1 %310, label %311, label %338
-
-311:                                              ; preds = %309
-  %312 = lshr i64 %2, 1
-  br label %313
-
-313:                                              ; preds = %316, %311
-  %314 = phi i64 [ %317, %316 ], [ %312, %311 ]
-  %315 = icmp slt i64 %314, %2
-  br i1 %315, label %319, label %316
-
-316:                                              ; preds = %333, %313
-  %317 = lshr i64 %314, 1
-  %318 = icmp eq i64 %317, 0
-  br i1 %318, label %338, label %313
-
-319:                                              ; preds = %313, %333
-  %320 = phi i64 [ %336, %333 ], [ %314, %313 ]
-  %321 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %320
-  %322 = load double, ptr %321, align 8
-  %323 = icmp samesign ult i64 %320, %314
-  br i1 %323, label %333, label %324
-
-324:                                              ; preds = %319, %330
-  %325 = phi i64 [ %326, %330 ], [ %320, %319 ]
-  %326 = sub nsw i64 %325, %314
-  %327 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %326
-  %328 = load double, ptr %327, align 8
-  %329 = fcmp ogt double %328, %322
-  br i1 %329, label %330, label %333
-
-330:                                              ; preds = %324
-  %331 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %325
-  store double %328, ptr %331, align 8
-  %332 = icmp slt i64 %326, %314
-  br i1 %332, label %333, label %324
-
-333:                                              ; preds = %330, %324, %319
-  %334 = phi i64 [ %320, %319 ], [ %325, %324 ], [ %326, %330 ]
-  %335 = getelementptr inbounds [8 x i8], ptr %1, i64 %334
-  store double %322, ptr %335, align 8
-  %336 = add nuw nsw i64 %320, 1
-  %337 = icmp eq i64 %336, %2
-  br i1 %337, label %316, label %319
-
-338:                                              ; preds = %316, %309
-  %339 = tail call double @llvm.sqrt.f64(double -1.000000e+00)
-  switch i64 %0, label %864 [
-    i64 10, label %349
-    i64 11, label %349
-    i64 13, label %353
-    i64 14, label %391
-    i64 15, label %407
-    i64 16, label %415
-    i64 17, label %439
-    i64 24, label %467
-    i64 25, label %477
-    i64 26, label %506
-    i64 27, label %546
-    i64 28, label %546
-    i64 29, label %546
-    i64 30, label %546
-    i64 32, label %546
-    i64 31, label %800
-    i64 33, label %804
-    i64 34, label %806
-    i64 12, label %865
-    i64 20, label %865
-    i64 21, label %865
-    i64 22, label %865
-    i64 36, label %865
-    i64 38, label %865
-    i64 39, label %865
-    i64 23, label %858
-    i64 35, label %858
-    i64 37, label %858
-    i64 40, label %858
-    i64 41, label %858
-    i64 42, label %858
-    i64 43, label %859
-    i64 44, label %859
-    i64 45, label %859
-    i64 46, label %859
-    i64 47, label %860
-    i64 48, label %860
-    i64 49, label %860
-    i64 50, label %860
-    i64 51, label %860
-    i64 52, label %861
-    i64 53, label %862
-    i64 54, label %863
-  ]
-
-340:                                              ; preds = %301, %340
-  %341 = phi i32 [ %346, %340 ], [ 0, %301 ]
-  %342 = phi i64 [ %347, %340 ], [ 0, %301 ]
-  %343 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %342
-  %344 = load double, ptr %343, align 8
-  %345 = fcmp uno double %344, 0.000000e+00
-  %346 = select i1 %345, i32 1, i32 %341
-  %347 = add nuw nsw i64 %342, 1
-  %348 = icmp eq i64 %347, %2
-  br i1 %348, label %309, label %340
-
-349:                                              ; preds = %338, %338
-  %350 = icmp eq i32 %346, 0
-  br i1 %350, label %351, label %1023
-
-351:                                              ; preds = %349
-  %352 = tail call fastcc double @kat_stat_quantile(ptr %1, i64 %2, double %3)
-  br label %1023
-
-353:                                              ; preds = %338
-  %354 = load double, ptr %1, align 8
-  %355 = icmp sgt i64 %2, 1
-  br i1 %355, label %361, label %358
-
-356:                                              ; preds = %377
-  %357 = icmp sgt i64 %380, %379
-  br label %358
-
-358:                                              ; preds = %356, %353
-  %359 = phi double [ %354, %353 ], [ %378, %356 ]
-  %360 = phi i1 [ false, %353 ], [ %357, %356 ]
-  br i1 %360, label %383, label %387
-
-361:                                              ; preds = %353, %377
-  %362 = phi i64 [ %381, %377 ], [ 1, %353 ]
-  %363 = phi i64 [ %380, %377 ], [ 1, %353 ]
-  %364 = phi i64 [ %379, %377 ], [ 1, %353 ]
-  %365 = phi double [ %378, %377 ], [ %354, %353 ]
-  %366 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %362
-  %367 = load double, ptr %366, align 8
-  %368 = getelementptr i8, ptr %366, i64 -8
-  %369 = load double, ptr %368, align 8
-  %370 = fcmp oeq double %367, %369
-  br i1 %370, label %371, label %373
-
-371:                                              ; preds = %361
-  %372 = add nsw i64 %363, 1
-  br label %377
-
-373:                                              ; preds = %361
-  %374 = icmp sgt i64 %363, %364
-  %375 = select i1 %374, double %369, double %365
-  %376 = tail call i64 @llvm.smax.i64(i64 %363, i64 %364)
-  br label %377
-
-377:                                              ; preds = %371, %373
-  %378 = phi double [ %365, %371 ], [ %375, %373 ]
-  %379 = phi i64 [ %364, %371 ], [ %376, %373 ]
-  %380 = phi i64 [ %372, %371 ], [ 1, %373 ]
-  %381 = add nuw nsw i64 %362, 1
-  %382 = icmp eq i64 %381, %2
-  br i1 %382, label %356, label %361
-
-383:                                              ; preds = %358
-  %384 = getelementptr [8 x i8], ptr %1, i64 %2
-  %385 = getelementptr i8, ptr %384, i64 -8
-  %386 = load double, ptr %385, align 8
-  br label %387
-
-387:                                              ; preds = %383, %358
-  %388 = phi double [ %386, %383 ], [ %359, %358 ]
-  %389 = icmp eq i32 %346, 0
-  %390 = select i1 %389, double %388, double %339
-  br label %1023
-
-391:                                              ; preds = %338
-  %392 = tail call fastcc double @kat_stat_quantile(ptr %1, i64 %2, double 5.000000e-01)
-  br label %395
-
-393:                                              ; preds = %395
-  tail call fastcc void @kat_stat_sort(ptr %1, i64 %2)
-  %394 = icmp eq i32 %346, 0
-  br i1 %394, label %405, label %1023
-
-395:                                              ; preds = %391, %395
-  %396 = phi i64 [ %403, %395 ], [ 0, %391 ]
-  %397 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %396
-  %398 = load double, ptr %397, align 8
-  %399 = fsub double %398, %392
-  %400 = fcmp olt double %399, 0.000000e+00
-  %401 = fneg double %399
-  %402 = select i1 %400, double %401, double %399
-  store double %402, ptr %397, align 8
-  %403 = add nuw nsw i64 %396, 1
-  %404 = icmp eq i64 %403, %2
-  br i1 %404, label %393, label %395
-
-405:                                              ; preds = %393
-  %406 = tail call fastcc double @kat_stat_quantile(ptr %1, i64 %2, double 5.000000e-01)
-  br label %1023
-
-407:                                              ; preds = %338
-  %408 = icmp eq i32 %346, 0
-  br i1 %408, label %409, label %1023
-
-409:                                              ; preds = %407
-  %410 = getelementptr [8 x i8], ptr %1, i64 %2
-  %411 = getelementptr i8, ptr %410, i64 -8
-  %412 = load double, ptr %411, align 8
-  %413 = load double, ptr %1, align 8
-  %414 = fsub double %412, %413
-  br label %1023
-
-415:                                              ; preds = %338
-  %416 = uitofp nneg i64 %2 to double
-  %417 = fmul double %3, %416
-  %418 = fptosi double %417 to i64
-  %419 = sub nsw i64 %2, %418
-  %420 = icmp sgt i64 %419, %418
-  br i1 %420, label %421, label %423
-
-421:                                              ; preds = %415
-  %422 = sub i64 1, %418
-  br label %427
-
-423:                                              ; preds = %427, %415
-  %424 = phi double [ 0.000000e+00, %415 ], [ %436, %427 ]
-  %425 = icmp eq i32 %346, 0
-  %426 = select i1 %425, double %424, double %339
-  br label %1023
-
-427:                                              ; preds = %421, %427
-  %428 = phi i64 [ %437, %427 ], [ %418, %421 ]
-  %429 = phi double [ %436, %427 ], [ 0.000000e+00, %421 ]
-  %430 = getelementptr inbounds [8 x i8], ptr %1, i64 %428
-  %431 = load double, ptr %430, align 8
-  %432 = fsub double %431, %429
-  %433 = add i64 %428, %422
-  %434 = sitofp i64 %433 to double
-  %435 = fdiv double %432, %434
-  %436 = fadd double %429, %435
-  %437 = add nsw i64 %428, 1
-  %438 = icmp eq i64 %437, %419
-  br i1 %438, label %423, label %427
-
-439:                                              ; preds = %338
-  %440 = uitofp nneg i64 %2 to double
-  %441 = fmul double %3, %440
-  %442 = fptosi double %441 to i64
-  %443 = getelementptr inbounds [8 x i8], ptr %1, i64 %442
-  %444 = load double, ptr %443, align 8
-  %445 = xor i64 %442, -1
-  %446 = getelementptr [8 x i8], ptr %1, i64 %2
-  %447 = getelementptr [8 x i8], ptr %446, i64 %445
-  %448 = load double, ptr %447, align 8
-  br label %452
-
-449:                                              ; preds = %452
-  %450 = icmp eq i32 %346, 0
-  %451 = select i1 %450, double %465, double %339
-  br label %1023
-
-452:                                              ; preds = %439, %452
-  %453 = phi i64 [ %462, %452 ], [ 0, %439 ]
-  %454 = phi double [ %465, %452 ], [ 0.000000e+00, %439 ]
-  %455 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %453
-  %456 = load double, ptr %455, align 8
-  %457 = fcmp olt double %456, %444
-  %458 = fcmp ogt double %456, %448
-  %459 = select i1 %458, double %448, double %456
-  %460 = select i1 %457, double %444, double %459
-  %461 = fsub double %460, %454
-  %462 = add nuw nsw i64 %453, 1
-  %463 = uitofp nneg i64 %462 to double
-  %464 = fdiv double %461, %463
-  %465 = fadd double %454, %464
-  %466 = icmp eq i64 %462, %2
-  br i1 %466, label %449, label %452
-
-467:                                              ; preds = %338
-  %468 = icmp eq i32 %346, 0
-  br i1 %468, label %469, label %1023
-
-469:                                              ; preds = %467
-  %470 = load double, ptr %1, align 8
-  %471 = fmul double %470, 5.000000e-01
-  %472 = getelementptr [8 x i8], ptr %1, i64 %2
-  %473 = getelementptr i8, ptr %472, i64 -8
-  %474 = load double, ptr %473, align 8
-  %475 = fmul double %474, 5.000000e-01
-  %476 = fadd double %471, %475
-  br label %1023
-
-477:                                              ; preds = %338, %477
-  %478 = phi i64 [ %483, %477 ], [ 0, %338 ]
-  %479 = phi double [ %486, %477 ], [ 0.000000e+00, %338 ]
-  %480 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %478
-  %481 = load double, ptr %480, align 8
-  %482 = fsub double %481, %479
-  %483 = add nuw nsw i64 %478, 1
-  %484 = uitofp nneg i64 %483 to double
-  %485 = fdiv double %482, %484
-  %486 = fadd double %479, %485
-  %487 = icmp eq i64 %483, %2
-  br i1 %487, label %491, label %477
-
-488:                                              ; preds = %491
-  %489 = icmp eq i32 %346, 0
-  %490 = select i1 %489, double %504, double %339
-  br label %1023
-
-491:                                              ; preds = %477, %491
-  %492 = phi i64 [ %501, %491 ], [ 0, %477 ]
-  %493 = phi double [ %504, %491 ], [ 0.000000e+00, %477 ]
-  %494 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %492
-  %495 = load double, ptr %494, align 8
-  %496 = fsub double %495, %486
-  %497 = fcmp olt double %496, 0.000000e+00
-  %498 = fneg double %496
-  %499 = select i1 %497, double %498, double %496
-  %500 = fsub double %499, %493
-  %501 = add nuw nsw i64 %492, 1
-  %502 = uitofp nneg i64 %501 to double
-  %503 = fdiv double %500, %502
-  %504 = fadd double %493, %503
-  %505 = icmp eq i64 %501, %2
-  br i1 %505, label %488, label %491
-
-506:                                              ; preds = %338
-  %507 = getelementptr [8 x i8], ptr %1, i64 %2
-  %508 = getelementptr i8, ptr %507, i64 -8
-  %509 = load double, ptr %508, align 8
-  %510 = fcmp oeq double %509, 0.000000e+00
-  br label %513
-
-511:                                              ; preds = %521
-  %512 = fcmp oeq double %523, 0.000000e+00
-  br i1 %512, label %537, label %529
-
-513:                                              ; preds = %506, %521
-  %514 = phi i64 [ 0, %506 ], [ %524, %521 ]
-  %515 = phi double [ 0.000000e+00, %506 ], [ %527, %521 ]
-  %516 = phi double [ 0.000000e+00, %506 ], [ %523, %521 ]
-  br i1 %510, label %521, label %517
-
-517:                                              ; preds = %513
-  %518 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %514
-  %519 = load double, ptr %518, align 8
-  %520 = fdiv double %519, %509
-  br label %521
-
-521:                                              ; preds = %513, %517
-  %522 = phi double [ %520, %517 ], [ 0.000000e+00, %513 ]
-  %523 = fadd double %516, %522
-  %524 = add nuw nsw i64 %514, 1
-  %525 = uitofp nneg i64 %524 to double
-  %526 = fmul double %522, %525
-  %527 = fadd double %515, %526
-  %528 = icmp eq i64 %524, %2
-  br i1 %528, label %511, label %513
-
-529:                                              ; preds = %511
-  %530 = fmul double %527, 2.000000e+00
-  %531 = uitofp nneg i64 %2 to double
-  %532 = fmul double %523, %531
-  %533 = fdiv double %530, %532
-  %534 = fadd double %531, 1.000000e+00
-  %535 = fdiv double %534, %531
-  %536 = fsub double %533, %535
-  br label %537
-
-537:                                              ; preds = %511, %529
-  %538 = phi double [ %536, %529 ], [ 0.000000e+00, %511 ]
-  %539 = icmp eq i32 %346, 0
-  br i1 %539, label %540, label %1023
-
-540:                                              ; preds = %537
-  %541 = load double, ptr %1, align 8
-  %542 = fcmp olt double %541, 0.000000e+00
-  br i1 %542, label %1023, label %543
-
-543:                                              ; preds = %540
-  %544 = fcmp olt double %538, 0.000000e+00
-  %545 = select i1 %544, double 0.000000e+00, double %538
-  br label %1023
-
-546:                                              ; preds = %338, %338, %338, %338, %338
-  %547 = getelementptr [8 x i8], ptr %1, i64 %2
-  %548 = getelementptr i8, ptr %547, i64 -8
-  %549 = load double, ptr %548, align 8
-  %550 = fcmp oeq double %549, 0.000000e+00
-  br label %562
-
-551:                                              ; preds = %569
-  switch i64 %0, label %559 [
-    i64 27, label %557
-    i64 28, label %555
-    i64 29, label %552
-    i64 30, label %737
-  ]
-
-552:                                              ; preds = %551
-  %553 = fcmp oeq double %571, 0.000000e+00
-  %554 = uitofp nneg i64 %2 to double
-  br label %665
-
-555:                                              ; preds = %551
-  %556 = fcmp oeq double %571, 0.000000e+00
-  br label %596
-
-557:                                              ; preds = %551
-  %558 = fcmp oeq double %571, 0.000000e+00
-  br label %576
-
-559:                                              ; preds = %551
-  %560 = fcmp oeq double %571, 0.000000e+00
-  %561 = uitofp nneg i64 %2 to double
-  br label %773
-
-562:                                              ; preds = %546, %569
-  %563 = phi i64 [ 0, %546 ], [ %572, %569 ]
-  %564 = phi double [ 0.000000e+00, %546 ], [ %571, %569 ]
-  br i1 %550, label %569, label %565
-
-565:                                              ; preds = %562
-  %566 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %563
-  %567 = load double, ptr %566, align 8
-  %568 = fdiv double %567, %549
-  br label %569
-
-569:                                              ; preds = %562, %565
-  %570 = phi double [ %568, %565 ], [ 0.000000e+00, %562 ]
-  %571 = fadd double %564, %570
-  %572 = add nuw nsw i64 %563, 1
-  %573 = icmp eq i64 %572, %2
-  br i1 %573, label %551, label %562
-
-574:                                              ; preds = %585
-  %575 = icmp eq i32 %346, 0
-  br i1 %575, label %590, label %1023
-
-576:                                              ; preds = %557, %585
-  %577 = phi i64 [ 0, %557 ], [ %588, %585 ]
-  %578 = phi double [ 0.000000e+00, %557 ], [ %587, %585 ]
-  br i1 %558, label %585, label %579
-
-579:                                              ; preds = %576
-  %580 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %577
-  %581 = load double, ptr %580, align 8
-  %582 = fdiv double %581, %549
-  %583 = fdiv double %582, %571
-  %584 = fmul double %583, %583
-  br label %585
-
-585:                                              ; preds = %576, %579
-  %586 = phi double [ %584, %579 ], [ 0.000000e+00, %576 ]
-  %587 = fadd double %578, %586
-  %588 = add nuw nsw i64 %577, 1
-  %589 = icmp eq i64 %588, %2
-  br i1 %589, label %574, label %576
-
-590:                                              ; preds = %574
-  %591 = load double, ptr %1, align 8
-  %592 = fcmp olt double %591, 0.000000e+00
-  br i1 %592, label %1023, label %593
-
-593:                                              ; preds = %590
-  br label %1023
-
-594:                                              ; preds = %653
-  %595 = icmp eq i32 %346, 0
-  br i1 %595, label %657, label %1023
-
-596:                                              ; preds = %555, %653
-  %597 = phi i64 [ 0, %555 ], [ %655, %653 ]
-  %598 = phi double [ 0.000000e+00, %555 ], [ %654, %653 ]
-  br i1 %556, label %604, label %599
-
-599:                                              ; preds = %596
-  %600 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %597
-  %601 = load double, ptr %600, align 8
-  %602 = fdiv double %601, %549
-  %603 = fdiv double %602, %571
-  br label %604
-
-604:                                              ; preds = %596, %599
-  %605 = phi double [ %603, %599 ], [ 0.000000e+00, %596 ]
-  %606 = fcmp ogt double %605, 0.000000e+00
-  br i1 %606, label %607, label %653
-
-607:                                              ; preds = %604
-  %608 = bitcast double %605 to i64
-  %609 = lshr i64 %608, 52
-  %610 = trunc nuw nsw i64 %609 to i32
-  %611 = add nsw i32 %610, -1023
-  %612 = icmp eq i32 %611, 1024
-  br i1 %612, label %649, label %613
-
-613:                                              ; preds = %607
-  %614 = icmp eq i64 %609, 0
-  %615 = fmul nnan double %605, f0x43F0000000000000
-  %616 = bitcast double %615 to i64
-  %617 = select i1 %614, i64 %616, i64 %608
-  %618 = and i64 %617, 4503599627370495
-  %619 = or disjoint i64 %618, 4607182418800017408
-  %620 = bitcast i64 %619 to double
-  %621 = fcmp ogt double %620, f0x3FF6A09E667F3BCD
-  %622 = fmul nnan double %620, 5.000000e-01
-  %623 = select i1 %621, double %622, double %620
-  %624 = fadd double %623, -1.000000e+00
-  %625 = fadd double %623, 1.000000e+00
-  %626 = fdiv double %624, %625
-  %627 = fmul double %626, %626
-  br label %639
-
-628:                                              ; preds = %639
-  %629 = lshr i64 %616, 52
-  %630 = trunc nuw nsw i64 %629 to i32
-  %631 = add nsw i32 %630, -1087
-  %632 = select i1 %614, i32 %631, i32 %611
-  %633 = zext i1 %621 to i32
-  %634 = add nsw i32 %632, %633
-  %635 = sitofp i32 %634 to double
-  %636 = fmul nnan double %635, f0x3FE62E42FEFA39EF
-  %637 = fmul double %645, 2.000000e+00
-  %638 = fadd double %636, %637
-  br label %649
-
-639:                                              ; preds = %639, %613
-  %640 = phi i32 [ 1, %613 ], [ %647, %639 ]
-  %641 = phi double [ 0.000000e+00, %613 ], [ %645, %639 ]
-  %642 = phi double [ %626, %613 ], [ %646, %639 ]
-  %643 = uitofp nneg i32 %640 to double
-  %644 = fdiv double %642, %643
-  %645 = fadd double %641, %644
-  %646 = fmul double %627, %642
-  %647 = add nuw nsw i32 %640, 2
-  %648 = icmp samesign ult i32 %640, 20
-  br i1 %648, label %639, label %628
-
-649:                                              ; preds = %607, %628
-  %650 = phi double [ %605, %607 ], [ %638, %628 ]
-  %651 = fmul double %605, %650
-  %652 = fsub double %598, %651
-  br label %653
-
-653:                                              ; preds = %649, %604
-  %654 = phi double [ %652, %649 ], [ %598, %604 ]
-  %655 = add nuw nsw i64 %597, 1
-  %656 = icmp eq i64 %655, %2
-  br i1 %656, label %594, label %596
-
-657:                                              ; preds = %594
-  %658 = load double, ptr %1, align 8
-  %659 = fcmp olt double %658, 0.000000e+00
-  %660 = fcmp uno double %571, 0.000000e+00
-  %661 = select i1 %659, i1 true, i1 %660
-  br i1 %661, label %1023, label %662
-
-662:                                              ; preds = %657
-  br label %1023
-
-663:                                              ; preds = %723
-  %664 = icmp eq i32 %346, 0
-  br i1 %664, label %727, label %1023
-
-665:                                              ; preds = %552, %723
-  %666 = phi i64 [ 0, %552 ], [ %725, %723 ]
-  %667 = phi double [ 0.000000e+00, %552 ], [ %724, %723 ]
-  br i1 %553, label %674, label %668
-
-668:                                              ; preds = %665
-  %669 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %666
-  %670 = load double, ptr %669, align 8
-  %671 = fdiv double %670, %549
-  %672 = fmul double %671, %554
-  %673 = fdiv double %672, %571
-  br label %674
-
-674:                                              ; preds = %665, %668
-  %675 = phi double [ %673, %668 ], [ 0.000000e+00, %665 ]
-  %676 = fcmp ogt double %675, 0.000000e+00
-  br i1 %676, label %677, label %723
-
-677:                                              ; preds = %674
-  %678 = bitcast double %675 to i64
-  %679 = lshr i64 %678, 52
-  %680 = trunc nuw nsw i64 %679 to i32
-  %681 = add nsw i32 %680, -1023
-  %682 = icmp eq i32 %681, 1024
-  br i1 %682, label %719, label %683
-
-683:                                              ; preds = %677
-  %684 = icmp eq i64 %679, 0
-  %685 = fmul nnan double %675, f0x43F0000000000000
-  %686 = bitcast double %685 to i64
-  %687 = select i1 %684, i64 %686, i64 %678
-  %688 = and i64 %687, 4503599627370495
-  %689 = or disjoint i64 %688, 4607182418800017408
-  %690 = bitcast i64 %689 to double
-  %691 = fcmp ogt double %690, f0x3FF6A09E667F3BCD
-  %692 = fmul nnan double %690, 5.000000e-01
-  %693 = select i1 %691, double %692, double %690
-  %694 = fadd double %693, -1.000000e+00
-  %695 = fadd double %693, 1.000000e+00
-  %696 = fdiv double %694, %695
-  %697 = fmul double %696, %696
-  br label %709
-
-698:                                              ; preds = %709
-  %699 = lshr i64 %686, 52
-  %700 = trunc nuw nsw i64 %699 to i32
-  %701 = add nsw i32 %700, -1087
-  %702 = select i1 %684, i32 %701, i32 %681
-  %703 = zext i1 %691 to i32
-  %704 = add nsw i32 %702, %703
-  %705 = sitofp i32 %704 to double
-  %706 = fmul nnan double %705, f0x3FE62E42FEFA39EF
-  %707 = fmul double %715, 2.000000e+00
-  %708 = fadd double %706, %707
-  br label %719
-
-709:                                              ; preds = %709, %683
-  %710 = phi i32 [ 1, %683 ], [ %717, %709 ]
-  %711 = phi double [ 0.000000e+00, %683 ], [ %715, %709 ]
-  %712 = phi double [ %696, %683 ], [ %716, %709 ]
-  %713 = uitofp nneg i32 %710 to double
-  %714 = fdiv double %712, %713
-  %715 = fadd double %711, %714
-  %716 = fmul double %697, %712
-  %717 = add nuw nsw i32 %710, 2
-  %718 = icmp samesign ult i32 %710, 20
-  br i1 %718, label %709, label %698
-
-719:                                              ; preds = %677, %698
-  %720 = phi double [ %675, %677 ], [ %708, %698 ]
-  %721 = fmul double %675, %720
-  %722 = fadd double %667, %721
-  br label %723
-
-723:                                              ; preds = %719, %674
-  %724 = phi double [ %722, %719 ], [ %667, %674 ]
-  %725 = add nuw nsw i64 %666, 1
-  %726 = icmp eq i64 %725, %2
-  br i1 %726, label %663, label %665
-
-727:                                              ; preds = %663
-  %728 = load double, ptr %1, align 8
-  %729 = fcmp olt double %728, 0.000000e+00
-  %730 = fcmp uno double %571, 0.000000e+00
-  %731 = select i1 %729, i1 true, i1 %730
-  br i1 %731, label %1023, label %732
-
-732:                                              ; preds = %727
-  %733 = fcmp olt double %724, 0.000000e+00
-  %734 = uitofp nneg i64 %2 to double
-  %735 = fdiv double %724, %734
-  %736 = select i1 %733, double 0.000000e+00, double %735
-  br label %1023
-
-737:                                              ; preds = %551
-  %738 = uitofp nneg i64 %2 to double
-  %739 = fdiv double %571, %738
-  %740 = fcmp oeq double %549, 0.000000e+00
-  br label %743
-
-741:                                              ; preds = %750
-  %742 = icmp eq i32 %346, 0
-  br i1 %742, label %759, label %1023
-
-743:                                              ; preds = %737, %750
-  %744 = phi i64 [ 0, %737 ], [ %757, %750 ]
-  %745 = phi double [ 0.000000e+00, %737 ], [ %756, %750 ]
-  br i1 %740, label %750, label %746
-
-746:                                              ; preds = %743
-  %747 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %744
-  %748 = load double, ptr %747, align 8
-  %749 = fdiv double %748, %549
-  br label %750
-
-750:                                              ; preds = %743, %746
-  %751 = phi double [ %749, %746 ], [ 0.000000e+00, %743 ]
-  %752 = fsub double %751, %739
-  %753 = fcmp olt double %752, 0.000000e+00
-  %754 = fneg double %752
-  %755 = select i1 %753, double %754, double %752
-  %756 = fadd double %745, %755
-  %757 = add nuw nsw i64 %744, 1
-  %758 = icmp eq i64 %757, %2
-  br i1 %758, label %741, label %743
-
-759:                                              ; preds = %741
-  %760 = load double, ptr %1, align 8
-  %761 = fcmp olt double %760, 0.000000e+00
-  %762 = fcmp uno double %571, 0.000000e+00
-  %763 = select i1 %761, i1 true, i1 %762
-  br i1 %763, label %1023, label %764
-
-764:                                              ; preds = %759
-  %765 = fcmp oeq double %571, 0.000000e+00
-  %766 = fmul double %756, 5.000000e-01
-  %767 = fdiv double %766, %571
-  %768 = select i1 %765, double 0.000000e+00, double %767
-  br label %1023
-
-769:                                              ; preds = %783
-  %770 = uitofp nneg i64 %2 to double
-  %771 = fdiv double %785, %770
-  %772 = icmp eq i32 %346, 0
-  br i1 %772, label %788, label %1023
-
-773:                                              ; preds = %559, %783
-  %774 = phi i64 [ 0, %559 ], [ %786, %783 ]
-  %775 = phi double [ 0.000000e+00, %559 ], [ %785, %783 ]
-  br i1 %560, label %783, label %776
-
-776:                                              ; preds = %773
-  %777 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %774
-  %778 = load double, ptr %777, align 8
-  %779 = fdiv double %778, %549
-  %780 = fmul double %779, %561
-  %781 = fdiv double %780, %571
-  %782 = tail call double @llvm.sqrt.f64(double %781)
-  br label %783
-
-783:                                              ; preds = %773, %776
-  %784 = phi double [ %782, %776 ], [ 0.000000e+00, %773 ]
-  %785 = fadd double %775, %784
-  %786 = add nuw nsw i64 %774, 1
-  %787 = icmp eq i64 %786, %2
-  br i1 %787, label %769, label %773
-
-788:                                              ; preds = %769
-  %789 = load double, ptr %1, align 8
-  %790 = fcmp olt double %789, 0.000000e+00
-  %791 = fcmp uno double %571, 0.000000e+00
-  %792 = select i1 %790, i1 true, i1 %791
-  br i1 %792, label %1023, label %793
-
-793:                                              ; preds = %788
-  %794 = fcmp oeq double %571, 0.000000e+00
-  br i1 %794, label %1023, label %795
-
-795:                                              ; preds = %793
-  %796 = fmul double %771, %771
-  %797 = fsub double 1.000000e+00, %796
-  %798 = fcmp olt double %797, 0.000000e+00
-  %799 = select i1 %798, double 0.000000e+00, double %797
-  br label %1023
-
-800:                                              ; preds = %338
-  %801 = udiv i64 %2, 10
-  %802 = shl nuw nsw i64 %2, 1
-  %803 = udiv i64 %802, 5
-  br label %808
-
-804:                                              ; preds = %338
-  %805 = udiv i64 %2, 5
-  br label %808
-
-806:                                              ; preds = %338
-  %807 = udiv i64 %2, 10
-  br label %808
-
-808:                                              ; preds = %804, %806, %800
-  %809 = phi i64 [ %801, %800 ], [ %805, %804 ], [ %807, %806 ]
-  %810 = phi i64 [ %803, %800 ], [ %805, %804 ], [ %807, %806 ]
-  %811 = getelementptr [8 x i8], ptr %1, i64 %2
-  %812 = getelementptr i8, ptr %811, i64 -8
-  %813 = load double, ptr %812, align 8
-  %814 = fcmp oeq double %813, 0.000000e+00
-  %815 = tail call i64 @llvm.umax.i64(i64 %810, i64 1)
-  br label %816
-
-816:                                              ; preds = %823, %808
-  %817 = phi i64 [ 0, %808 ], [ %826, %823 ]
-  %818 = phi double [ 0.000000e+00, %808 ], [ %825, %823 ]
-  br i1 %814, label %823, label %819
-
-819:                                              ; preds = %816
-  %820 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %817
-  %821 = load double, ptr %820, align 8
-  %822 = fdiv double %821, %813
-  br label %823
-
-823:                                              ; preds = %819, %816
-  %824 = phi double [ %822, %819 ], [ 0.000000e+00, %816 ]
-  %825 = fadd double %818, %824
-  %826 = add nuw nsw i64 %817, 1
-  %827 = icmp eq i64 %826, %815
-  br i1 %827, label %828, label %816
-
-828:                                              ; preds = %823
-  %829 = tail call i64 @llvm.smax.i64(i64 %809, i64 1)
-  %830 = sub nsw i64 %2, %829
-  br label %831
-
-831:                                              ; preds = %838, %828
-  %832 = phi i64 [ %830, %828 ], [ %841, %838 ]
-  %833 = phi double [ 0.000000e+00, %828 ], [ %840, %838 ]
-  br i1 %814, label %838, label %834
-
-834:                                              ; preds = %831
-  %835 = getelementptr inbounds [8 x i8], ptr %1, i64 %832
-  %836 = load double, ptr %835, align 8
-  %837 = fdiv double %836, %813
-  br label %838
-
-838:                                              ; preds = %834, %831
-  %839 = phi double [ %837, %834 ], [ 0.000000e+00, %831 ]
-  %840 = fadd double %833, %839
-  %841 = add nsw i64 %832, 1
-  %842 = icmp slt i64 %841, %2
-  br i1 %842, label %831, label %843
-
-843:                                              ; preds = %838
-  %844 = icmp eq i32 %346, 0
-  br i1 %844, label %845, label %1023
-
-845:                                              ; preds = %843
-  %846 = load double, ptr %1, align 8
-  %847 = fcmp olt double %846, 0.000000e+00
-  %848 = fcmp uno double %825, 0.000000e+00
-  %849 = select i1 %847, i1 true, i1 %848
-  %850 = fcmp uno double %840, 0.000000e+00
-  %851 = select i1 %849, i1 true, i1 %850
-  br i1 %851, label %1023, label %852
-
-852:                                              ; preds = %845
-  %853 = fcmp oeq double %825, 0.000000e+00
-  br i1 %853, label %854, label %856
-
-854:                                              ; preds = %852
-  %855 = fcmp oeq double %840, 0.000000e+00
-  br i1 %855, label %1023, label %926
-
-856:                                              ; preds = %852
-  %857 = fdiv double %840, %825
-  br label %1023
-
-858:                                              ; preds = %338, %338, %338, %338, %338, %338
-  br label %865
-
-859:                                              ; preds = %338, %338, %338, %338
-  br label %865
-
-860:                                              ; preds = %338, %338, %338, %338, %338
-  br label %865
-
-861:                                              ; preds = %338
-  br label %865
-
-862:                                              ; preds = %338
-  br label %865
-
-863:                                              ; preds = %338
-  br label %865
-
-864:                                              ; preds = %338
-  br label %865
-
-865:                                              ; preds = %338, %338, %338, %338, %338, %338, %338, %864, %863, %862, %861, %860, %859, %858
-  %866 = phi double [ f0x3FBC71C71C71C71C, %864 ], [ f0x3FC2492492492492, %863 ], [ 1.000000e-01, %858 ], [ 2.000000e-01, %859 ], [ 5.000000e-02, %860 ], [ 1.250000e-01, %861 ], [ f0x3FC5555555555555, %862 ], [ 2.500000e-01, %338 ], [ 2.500000e-01, %338 ], [ 2.500000e-01, %338 ], [ 2.500000e-01, %338 ], [ 2.500000e-01, %338 ], [ 2.500000e-01, %338 ], [ 2.500000e-01, %338 ]
-  %867 = phi double [ f0x3FEC71C71C71C71C, %864 ], [ f0x3FEB6DB6DB6DB6DB, %863 ], [ 9.000000e-01, %858 ], [ 8.000000e-01, %859 ], [ f0x3FEE666666666666, %860 ], [ 8.750000e-01, %861 ], [ f0x3FEAAAAAAAAAAAAB, %862 ], [ 7.500000e-01, %338 ], [ 7.500000e-01, %338 ], [ 7.500000e-01, %338 ], [ 7.500000e-01, %338 ], [ 7.500000e-01, %338 ], [ 7.500000e-01, %338 ], [ 7.500000e-01, %338 ]
-  %868 = add nsw i64 %0, -35
-  %869 = icmp ult i64 %868, 2
-  %870 = icmp sgt i64 %0, 50
-  %871 = or i1 %870, %869
-  %872 = add nsw i64 %2, -1
-  br i1 %871, label %873, label %929
-
-873:                                              ; preds = %865
-  %874 = getelementptr inbounds nuw [8 x i8], ptr %1, i64 %872
-  %875 = load double, ptr %874, align 8
-  %876 = uitofp nneg i64 %872 to double
-  %877 = fmul nnan double %867, %876
-  %878 = fptosi double %877 to i64
-  %879 = fcmp oeq double %875, 0.000000e+00
-  br i1 %879, label %896, label %880
-
-880:                                              ; preds = %873
-  %881 = fmul nnan double %866, %876
-  %882 = fptosi double %881 to i64
-  %883 = getelementptr inbounds [8 x i8], ptr %1, i64 %882
-  %884 = load double, ptr %883, align 8
-  %885 = sitofp i64 %882 to double
-  %886 = fsub nnan double %881, %885
-  %887 = add nsw i64 %882, 1
-  %888 = icmp slt i64 %887, %2
-  %889 = zext i1 %888 to i64
-  %890 = getelementptr [8 x i8], ptr %883, i64 %889
-  %891 = load double, ptr %890, align 8
-  %892 = fsub double %891, %884
-  %893 = fmul double %886, %892
-  %894 = fadd double %884, %893
-  %895 = fdiv double %894, %875
-  br label %896
-
-896:                                              ; preds = %880, %873
-  %897 = phi double [ %895, %880 ], [ 0.000000e+00, %873 ]
-  br i1 %879, label %912, label %898
-
-898:                                              ; preds = %896
-  %899 = getelementptr inbounds [8 x i8], ptr %1, i64 %878
-  %900 = load double, ptr %899, align 8
-  %901 = sitofp i64 %878 to double
-  %902 = fsub nnan double %877, %901
-  %903 = add nsw i64 %878, 1
-  %904 = icmp slt i64 %903, %2
-  %905 = zext i1 %904 to i64
-  %906 = getelementptr [8 x i8], ptr %899, i64 %905
-  %907 = load double, ptr %906, align 8
-  %908 = fsub double %907, %900
-  %909 = fmul double %902, %908
-  %910 = fadd double %900, %909
-  %911 = fdiv double %910, %875
-  br label %912
-
-912:                                              ; preds = %898, %896
-  %913 = phi double [ %911, %898 ], [ 0.000000e+00, %896 ]
-  %914 = icmp eq i32 %346, 0
-  br i1 %914, label %915, label %1023
-
-915:                                              ; preds = %912
-  %916 = load double, ptr %1, align 8
-  %917 = fcmp olt double %916, 0.000000e+00
-  %918 = fcmp uno double %897, 0.000000e+00
-  %919 = select i1 %917, i1 true, i1 %918
-  %920 = fcmp uno double %913, 0.000000e+00
-  %921 = select i1 %919, i1 true, i1 %920
-  br i1 %921, label %1023, label %922
-
-922:                                              ; preds = %915
-  %923 = fcmp oeq double %897, 0.000000e+00
-  br i1 %923, label %924, label %927
-
-924:                                              ; preds = %922
-  %925 = fcmp oeq double %913, 0.000000e+00
-  br i1 %925, label %1023, label %926
-
-926:                                              ; preds = %854, %924
-  br label %1023
-
-927:                                              ; preds = %922
-  %928 = fdiv double %913, %897
-  br label %1023
-
-929:                                              ; preds = %865
-  %930 = uitofp nneg i64 %872 to double
-  %931 = fmul nnan double %866, %930
-  %932 = fptosi double %931 to i64
-  %933 = sitofp i64 %932 to double
-  %934 = fsub double %931, %933
-  %935 = fcmp oeq double %934, 0.000000e+00
-  br i1 %935, label %936, label %939
-
-936:                                              ; preds = %929
-  %937 = getelementptr inbounds [8 x i8], ptr %1, i64 %932
-  %938 = load double, ptr %937, align 8
-  br label %951
-
-939:                                              ; preds = %929
-  %940 = add nsw i64 %932, 1
-  %941 = icmp slt i64 %940, %2
-  %942 = select i1 %941, i64 %940, i64 %932
-  %943 = getelementptr inbounds [8 x i8], ptr %1, i64 %932
-  %944 = load double, ptr %943, align 8
-  %945 = fsub nnan double 1.000000e+00, %934
-  %946 = fmul double %945, %944
-  %947 = getelementptr inbounds [8 x i8], ptr %1, i64 %942
-  %948 = load double, ptr %947, align 8
-  %949 = fmul double %934, %948
-  %950 = fadd double %946, %949
-  br label %951
-
-951:                                              ; preds = %936, %939
-  %952 = phi double [ %938, %936 ], [ %950, %939 ]
-  %953 = fmul nnan double %867, %930
-  %954 = fptosi double %953 to i64
-  %955 = sitofp i64 %954 to double
-  %956 = fsub double %953, %955
-  %957 = fcmp oeq double %956, 0.000000e+00
-  br i1 %957, label %958, label %961
-
-958:                                              ; preds = %951
-  %959 = getelementptr inbounds [8 x i8], ptr %1, i64 %954
-  %960 = load double, ptr %959, align 8
-  br label %973
-
-961:                                              ; preds = %951
-  %962 = add nsw i64 %954, 1
-  %963 = icmp slt i64 %962, %2
-  %964 = select i1 %963, i64 %962, i64 %954
-  %965 = getelementptr inbounds [8 x i8], ptr %1, i64 %954
-  %966 = load double, ptr %965, align 8
-  %967 = fsub nnan double 1.000000e+00, %956
-  %968 = fmul double %967, %966
-  %969 = getelementptr inbounds [8 x i8], ptr %1, i64 %964
-  %970 = load double, ptr %969, align 8
-  %971 = fmul double %956, %970
-  %972 = fadd double %968, %971
-  br label %973
-
-973:                                              ; preds = %958, %961
-  %974 = phi double [ %960, %958 ], [ %972, %961 ]
-  switch i64 %0, label %1010 [
-    i64 12, label %975
-    i64 37, label %975
-    i64 46, label %975
-    i64 47, label %975
-    i64 20, label %979
-    i64 42, label %979
-    i64 43, label %979
-    i64 50, label %979
-    i64 39, label %985
-    i64 41, label %985
-    i64 44, label %985
-    i64 48, label %985
-    i64 38, label %991
-    i64 40, label %991
-    i64 45, label %991
-    i64 49, label %991
-    i64 21, label %1001
-  ]
-
-975:                                              ; preds = %973, %973, %973, %973
-  %976 = icmp eq i32 %346, 0
-  %977 = fsub double %974, %952
-  %978 = select i1 %976, double %977, double %339
-  br label %1023
-
-979:                                              ; preds = %973, %973, %973, %973
-  %980 = icmp eq i32 %346, 0
-  %981 = fmul double %952, 5.000000e-01
-  %982 = fmul double %974, 5.000000e-01
-  %983 = fadd double %981, %982
-  %984 = select i1 %980, double %983, double %339
-  br label %1023
-
-985:                                              ; preds = %973, %973, %973, %973
-  %986 = icmp eq i32 %346, 0
-  %987 = fmul double %974, 5.000000e-01
-  %988 = fmul double %952, 5.000000e-01
-  %989 = fsub double %987, %988
-  %990 = select i1 %986, double %989, double %339
-  br label %1023
-
-991:                                              ; preds = %973, %973, %973, %973
-  %992 = icmp eq i32 %346, 0
-  %993 = fadd double %952, %974
-  %994 = fcmp oeq double %993, 0.000000e+00
-  %995 = select i1 %992, i1 %994, i1 false
-  br i1 %995, label %996, label %997
-
-996:                                              ; preds = %991
-  store i64 0, ptr %4, align 8
-  br label %997
-
-997:                                              ; preds = %996, %991
-  %998 = fsub double %974, %952
-  %999 = fdiv double %998, %993
-  %1000 = select i1 %992, double %999, double %339
-  br label %1023
-
-1001:                                             ; preds = %973
-  %1002 = icmp eq i32 %346, 0
-  br i1 %1002, label %1003, label %1023
-
-1003:                                             ; preds = %1001
-  %1004 = tail call fastcc double @kat_stat_quantile(ptr %1, i64 %2, double 5.000000e-01)
-  %1005 = fmul double %952, 2.500000e-01
-  %1006 = fmul double %1004, 5.000000e-01
-  %1007 = fadd double %1005, %1006
-  %1008 = fmul double %974, 2.500000e-01
-  %1009 = fadd double %1008, %1007
-  br label %1023
-
-1010:                                             ; preds = %973
-  %1011 = tail call fastcc double @kat_stat_quantile(ptr %1, i64 %2, double 5.000000e-01)
-  %1012 = icmp eq i32 %346, 0
-  %1013 = fcmp oeq double %974, %952
-  %1014 = select i1 %1012, i1 %1013, i1 false
-  br i1 %1014, label %1015, label %1016
-
-1015:                                             ; preds = %1010
-  store i64 0, ptr %4, align 8
-  br label %1016
-
-1016:                                             ; preds = %1015, %1010
-  br i1 %1012, label %1017, label %1023
-
-1017:                                             ; preds = %1016
-  %1018 = fsub double %974, %1011
-  %1019 = fsub double %1011, %952
-  %1020 = fsub double %1018, %1019
-  %1021 = fsub double %974, %952
-  %1022 = fdiv double %1020, %1021
-  br label %1023
-
-1023:                                             ; preds = %27, %22, %122, %927, %926, %924, %915, %912, %184, %308, %301, %1017, %1016, %1003, %1001, %997, %985, %979, %975, %854, %856, %845, %843, %574, %590, %593, %594, %657, %662, %663, %727, %732, %741, %759, %764, %769, %788, %795, %793, %543, %540, %537, %469, %467, %409, %407, %405, %393, %351, %349, %488, %449, %423, %387, %127, %125, %120, %185, %187, %182, %282, %280, %274, %272, %265, %263, %290, %258, %254, %250, %247
-  %1024 = phi double [ 0.000000e+00, %280 ], [ 0.000000e+00, %185 ], [ %339, %915 ], [ %130, %127 ], [ %126, %125 ], [ %121, %120 ], [ %124, %122 ], [ %339, %1016 ], [ %183, %182 ], [ %339, %912 ], [ %191, %187 ], [ %296, %290 ], [ %249, %247 ], [ %253, %250 ], [ %257, %254 ], [ %262, %258 ], [ 0.000000e+00, %272 ], [ 0.000000e+00, %263 ], [ %271, %265 ], [ %279, %274 ], [ %289, %282 ], [ 0.000000e+00, %301 ], [ 0.000000e+00, %308 ], [ %339, %843 ], [ %339, %769 ], [ %390, %387 ], [ %339, %349 ], [ %339, %393 ], [ %426, %423 ], [ %451, %449 ], [ %339, %407 ], [ %490, %488 ], [ %339, %467 ], [ %339, %537 ], [ %352, %351 ], [ %406, %405 ], [ %414, %409 ], [ %476, %469 ], [ %545, %543 ], [ %339, %540 ], [ %339, %741 ], [ %339, %574 ], [ %339, %594 ], [ %339, %663 ], [ %587, %593 ], [ %339, %590 ], [ %654, %662 ], [ %339, %657 ], [ %736, %732 ], [ %339, %727 ], [ %768, %764 ], [ %339, %759 ], [ 0.000000e+00, %793 ], [ %799, %795 ], [ %339, %788 ], [ 0.000000e+00, %854 ], [ %857, %856 ], [ 0.000000e+00, %22 ], [ %339, %845 ], [ +inf, %184 ], [ %339, %1001 ], [ %978, %975 ], [ %984, %979 ], [ %990, %985 ], [ %1000, %997 ], [ %1009, %1003 ], [ %1022, %1017 ], [ 0.000000e+00, %924 ], [ %928, %927 ], [ +inf, %926 ], [ %36, %27 ]
-  ret double %1024
-}
-
-define internal fastcc double @kat_exp(double %0) {
-  %2 = fcmp uno double %0, 0.000000e+00
-  br i1 %2, label %45, label %3
-
-3:                                                ; preds = %1
-  %4 = fcmp ogt double %0, f0x40862E42FEFA39EF
-  br i1 %4, label %45, label %5
-
-5:                                                ; preds = %3
-  %6 = fcmp olt double %0, f0xC0874910D52D3051
-  br i1 %6, label %45, label %7
-
-7:                                                ; preds = %5
-  %8 = fmul nnan double %0, f0x3FF71547652B82FE
-  %9 = fcmp oge double %8, 0.000000e+00
-  %10 = select i1 %9, double 5.000000e-01, double -5.000000e-01
-  %11 = fadd double %8, %10
-  %12 = fptosi double %11 to i64
-  %13 = sitofp i64 %12 to double
-  %14 = fmul nnan double %13, f0x3FE62E42FEE00000
-  %15 = fsub nnan double %0, %14
-  %16 = fmul nnan double %13, f0x3DEA39EF35793C76
-  %17 = fsub double %15, %16
-  br label %20
-
-18:                                               ; preds = %20
-  %19 = icmp sgt i64 %12, 1023
-  br i1 %19, label %30, label %33
-
-20:                                               ; preds = %7, %20
-  %21 = phi double [ 1.000000e+00, %7 ], [ %27, %20 ]
-  %22 = phi double [ 1.000000e+00, %7 ], [ %26, %20 ]
-  %23 = phi i32 [ 1, %7 ], [ %28, %20 ]
-  %24 = uitofp nneg i32 %23 to double
-  %25 = fdiv double %17, %24
-  %26 = fmul double %22, %25
-  %27 = fadd double %21, %26
-  %28 = add nuw nsw i32 %23, 1
-  %29 = icmp eq i32 %28, 14
-  br i1 %29, label %18, label %20
-
-30:                                               ; preds = %18
-  %31 = fmul double %27, f0x7FE0000000000000
-  %32 = fmul double %31, 2.000000e+00
-  br label %45
-
-33:                                               ; preds = %18
-  %34 = icmp slt i64 %12, -1022
-  %35 = shl i64 %12, 52
-  br i1 %34, label %36, label %41
-
-36:                                               ; preds = %33
-  %37 = add i64 %35, 9209861237972664320
-  %38 = bitcast i64 %37 to double
-  %39 = fmul double %27, %38
-  %40 = fmul double %39, f0x0010000000000000
-  br label %45
-
-41:                                               ; preds = %33
-  %42 = add i64 %35, 4607182418800017408
-  %43 = bitcast i64 %42 to double
-  %44 = fmul double %27, %43
-  br label %45
-
-45:                                               ; preds = %30, %36, %41, %5, %3, %1
-  %46 = phi double [ 0.000000e+00, %5 ], [ %0, %1 ], [ +inf, %3 ], [ %32, %30 ], [ %40, %36 ], [ %44, %41 ]
-  ret double %46
-}
-
-define internal fastcc void @kat_stat_sort(ptr %0, i64 %1) {
-  %3 = icmp sgt i64 %1, 1
-  br i1 %3, label %4, label %9
-
-4:                                                ; preds = %2
-  %5 = lshr i64 %1, 1
-  br label %6
-
-6:                                                ; preds = %4, %10
-  %7 = phi i64 [ %11, %10 ], [ %5, %4 ]
-  %8 = icmp slt i64 %7, %1
-  br i1 %8, label %13, label %10
-
-9:                                                ; preds = %10, %2
-  ret void
-
-10:                                               ; preds = %27, %6
-  %11 = lshr i64 %7, 1
-  %12 = icmp eq i64 %11, 0
-  br i1 %12, label %9, label %6
-
-13:                                               ; preds = %6, %27
-  %14 = phi i64 [ %30, %27 ], [ %7, %6 ]
-  %15 = getelementptr inbounds nuw [8 x i8], ptr %0, i64 %14
-  %16 = load double, ptr %15, align 8
-  %17 = icmp samesign ult i64 %14, %7
-  br i1 %17, label %27, label %18
-
-18:                                               ; preds = %13, %24
-  %19 = phi i64 [ %20, %24 ], [ %14, %13 ]
-  %20 = sub nsw i64 %19, %7
-  %21 = getelementptr inbounds nuw [8 x i8], ptr %0, i64 %20
-  %22 = load double, ptr %21, align 8
-  %23 = fcmp ogt double %22, %16
-  br i1 %23, label %24, label %27
-
-24:                                               ; preds = %18
-  %25 = getelementptr inbounds nuw [8 x i8], ptr %0, i64 %19
-  store double %22, ptr %25, align 8
-  %26 = icmp slt i64 %20, %7
-  br i1 %26, label %27, label %18
-
-27:                                               ; preds = %18, %24, %13
-  %28 = phi i64 [ %14, %13 ], [ %19, %18 ], [ %20, %24 ]
-  %29 = getelementptr inbounds [8 x i8], ptr %0, i64 %28
-  store double %16, ptr %29, align 8
-  %30 = add nuw nsw i64 %14, 1
-  %31 = icmp eq i64 %30, %1
-  br i1 %31, label %10, label %13
-}
-
-define internal fastcc double @kat_stat_quantile(ptr %0, i64 %1, double %2) {
-  %4 = add nsw i64 %1, -1
-  %5 = sitofp i64 %4 to double
-  %6 = fmul double %2, %5
-  %7 = fptosi double %6 to i64
-  %8 = sitofp i64 %7 to double
-  %9 = fsub double %6, %8
-  %10 = fcmp oeq double %9, 0.000000e+00
-  br i1 %10, label %11, label %14
-
-11:                                               ; preds = %3
-  %12 = getelementptr inbounds [8 x i8], ptr %0, i64 %7
-  %13 = load double, ptr %12, align 8
-  br label %26
-
-14:                                               ; preds = %3
-  %15 = add nsw i64 %7, 1
-  %16 = icmp slt i64 %15, %1
-  %17 = select i1 %16, i64 %15, i64 %7
-  %18 = getelementptr inbounds [8 x i8], ptr %0, i64 %7
-  %19 = load double, ptr %18, align 8
-  %20 = fsub double 1.000000e+00, %9
-  %21 = fmul double %20, %19
-  %22 = getelementptr inbounds [8 x i8], ptr %0, i64 %17
-  %23 = load double, ptr %22, align 8
-  %24 = fmul double %9, %23
-  %25 = fadd double %21, %24
-  br label %26
-
-26:                                               ; preds = %14, %11
-  %27 = phi double [ %13, %11 ], [ %25, %14 ]
-  ret double %27
-}
-
-
-declare i64 @llvm.smax.i64(i64, i64)
-
-declare i64 @llvm.umax.i64(i64, i64)
-declare ptr @llvm.frameaddress.p0(i32)
-
-; Conservative GC + alloc tracking (slice 19, thread-safe
-; stop-the-world collection slice 23), generated from
-; llvm_gc.c -- see that file for regeneration and the
-; root/thread/strict semantics.
-%struct.KatGcThread = type { ptr, i64, i32, i32, ptr, ptr, [1024 x i8], [1 x %struct.__jmp_buf_tag], %union.sem_t, %union.sem_t }
-%struct.__jmp_buf_tag = type { [8 x i64], i32, %struct.__sigset_t }
-%struct.__sigset_t = type { [16 x i64] }
-%union.sem_t = type { i64, [24 x i8] }
-%union.pthread_mutex_t = type { %struct.__pthread_mutex_s }
-%struct.__pthread_mutex_s = type { i32, i32, i32, i32, i32, i16, i16, %struct.__pthread_internal_list }
-%struct.__pthread_internal_list = type { ptr, ptr }
-%union.pthread_cond_t = type { %struct.__pthread_cond_s }
-%struct.__pthread_cond_s = type { %union.__atomic_wide_counter, %union.__atomic_wide_counter, [2 x i32], [2 x i32], i32, i32, [2 x i32] }
-%union.__atomic_wide_counter = type { i64 }
-%struct.sigaction = type { %union.anon, %struct.__sigset_t, i32, ptr }
-%union.anon = type { ptr }
-%union.pthread_attr_t = type { i64, [48 x i8] }
-%struct.timespec = type { i64, i64 }
-
-@kat_gc_stack_top = internal unnamed_addr global ptr null, align 8
-@kat_gc_strict = internal unnamed_addr global i64 0, align 8
-@.kat.gc.str.stress = private unnamed_addr constant [14 x i8] c"KAT_GC_STRESS\00", align 1
-@kat_gc_stress = internal unnamed_addr global i1 false, align 8
-@.kat.gc.str.threshold = private unnamed_addr constant [17 x i8] c"KAT_GC_THRESHOLD\00", align 1
-@kat_gc_thresh_n = internal unnamed_addr global i64 512, align 8
-@kat_gc_thresh_fixed = internal unnamed_addr global i1 false, align 8
-@kat_gc_tls_key = internal global i32 0, align 4
-@kat_gc_tls_ready = internal unnamed_addr global i1 false, align 4
-@kat_gc_main_thread = internal global %struct.KatGcThread zeroinitializer, align 8
-@kat_gc_threads_list = internal unnamed_addr global ptr null, align 8
-@kat_gc_multi = internal unnamed_addr global i32 0, align 4
-@kat_gc_reg_mu = internal global %union.pthread_mutex_t zeroinitializer, align 8
-@kat_gc_reg_cond = internal global %union.pthread_cond_t zeroinitializer, align 8
-@kat_gc_collecting = internal unnamed_addr global i1 false, align 8
-@kat_gc_since_n = internal unnamed_addr global i64 0, align 8
-@kat_gc_since_bytes = internal unnamed_addr global i64 0, align 8
-@kat_gc_thresh_bytes = internal unnamed_addr global i64 262144, align 8
-@kat_gc_fl = internal unnamed_addr global [64 x ptr] zeroinitializer, align 16
-@kat_gc_fl_bytes = internal unnamed_addr global i64 0, align 8
-@kat_gc_live_n = internal unnamed_addr global i64 0, align 8
-@kat_gc_live_bytes = internal unnamed_addr global i64 0, align 8
-@kat_gc_drops_n = internal unnamed_addr global i64 0, align 8
-@kat_gc_collections_n = internal unnamed_addr global i64 0, align 8
-@kat_gc_pause_max = internal unnamed_addr global double 0.000000e+00, align 8
-@kat_gc_pause_total = internal unnamed_addr global double 0.000000e+00, align 8
-@kat_fd_mu = internal global %union.pthread_mutex_t zeroinitializer, align 8
-@kat_fd_n = internal unnamed_addr global i64 0, align 8
-@kat_fd_tombs = internal unnamed_addr global i64 0, align 8
-@kat_fd_cap = internal unnamed_addr global i64 0, align 8
-@kat_fd_slots = internal unnamed_addr global ptr null, align 8
-@kat_child_mu = internal global %union.pthread_mutex_t zeroinitializer, align 8
-@kat_child_n = internal unnamed_addr global i64 0, align 8
-@kat_child_tombs = internal unnamed_addr global i64 0, align 8
-@kat_child_cap = internal unnamed_addr global i64 0, align 8
-@kat_child_slots = internal unnamed_addr global ptr null, align 8
-@kat_gc_collect_mu = internal global %union.pthread_mutex_t zeroinitializer, align 8
-@kat_gc_mu = internal global %union.pthread_mutex_t zeroinitializer, align 8
-@kat_gc_collect_impl.sorted = internal unnamed_addr global ptr null, align 8
-@kat_gc_collect_impl.work = internal unnamed_addr global ptr null, align 8
-@kat_gc_collect_impl.sizes = internal unnamed_addr global ptr null, align 8
-@kat_gc_collect_impl.scratch_cap = internal unnamed_addr global i64 0, align 8
-@kat_gc_sort_aux_cap = internal unnamed_addr global i64 0, align 8
-@kat_gc_sort_aux = internal unnamed_addr global ptr null, align 8
-@kat_gc_epoch = internal unnamed_addr global i64 0, align 8
-@kat_gc_cap = internal unnamed_addr global i64 0, align 8
-@kat_gc_slots = internal unnamed_addr global ptr null, align 8
-@kat_gc_tombs = internal unnamed_addr global i64 0, align 8
-@kat_gc_slab_no_recycle = internal unnamed_addr global i1 false, align 8
-@kat_gc_sort_live.counts = internal unnamed_addr global [65536 x i32] zeroinitializer, align 16
-@kat_gc_slab_bytes = internal unnamed_addr global i64 0, align 8
-@kat_gc_slabs_n = internal unnamed_addr global i64 0, align 8
-@kat_gc_slabs = internal unnamed_addr global ptr null, align 8
-@kat_gc_slab_cur = internal unnamed_addr global i64 -1, align 8
-@kat_gc_slabs_cap = internal unnamed_addr global i64 0, align 8
-@kat_gc_drops_cap = internal unnamed_addr global i64 0, align 8
-@kat_gc_drops = internal unnamed_addr global ptr null, align 8
-@kat_gc_drops_tombs = internal unnamed_addr global i64 0, align 8
-
-define void @kat_gc_init(ptr %0, i64 %1) noinline {
-  %3 = alloca %struct.__sigset_t, align 8
-  %4 = alloca %struct.sigaction, align 8
-  store ptr %0, ptr @kat_gc_stack_top, align 8
-  store i64 %1, ptr @kat_gc_strict, align 8
-  %5 = tail call ptr @getenv(ptr @.kat.gc.str.stress)
-  %6 = icmp eq ptr %5, null
-  br i1 %6, label %11, label %7
-
-7:                                                ; preds = %2
-  %8 = load i8, ptr %5, align 1
-  %9 = icmp eq i8 %8, 49
-  br i1 %9, label %10, label %11
-
-10:                                               ; preds = %7
-  store i1 true, ptr @kat_gc_stress, align 8
-  br label %11
-
-11:                                               ; preds = %10, %7, %2
-  %12 = tail call ptr @getenv(ptr @.kat.gc.str.threshold)
-  %13 = icmp eq ptr %12, null
-  br i1 %13, label %37, label %14
-
-14:                                               ; preds = %11
-  %15 = load i8, ptr %12, align 1
-  %16 = icmp eq i8 %15, 0
-  br i1 %16, label %37, label %17
-
-17:                                               ; preds = %14
-  %18 = load i8, ptr %12, align 1
-  %19 = add i8 %18, -48
-  %20 = icmp ult i8 %19, 10
-  br i1 %20, label %24, label %21
-
-21:                                               ; preds = %24, %17
-  %22 = phi i64 [ 0, %17 ], [ %31, %24 ]
-  %23 = icmp sgt i64 %22, 0
-  br i1 %23, label %36, label %37
-
-24:                                               ; preds = %17, %24
-  %25 = phi i8 [ %33, %24 ], [ %18, %17 ]
-  %26 = phi i64 [ %31, %24 ], [ 0, %17 ]
-  %27 = phi ptr [ %32, %24 ], [ %12, %17 ]
-  %28 = mul nsw i64 %26, 10
-  %29 = add nsw i8 %25, -48
-  %30 = zext nneg i8 %29 to i64
-  %31 = add nsw i64 %28, %30
-  %32 = getelementptr inbounds nuw i8, ptr %27, i64 1
-  %33 = load i8, ptr %32, align 1
-  %34 = add i8 %33, -48
-  %35 = icmp ult i8 %34, 10
-  br i1 %35, label %24, label %21
-
-36:                                               ; preds = %21
-  store i64 %22, ptr @kat_gc_thresh_n, align 8
-  store i1 true, ptr @kat_gc_thresh_fixed, align 8
-  br label %37
-
-37:                                               ; preds = %21, %36, %14, %11
-  %38 = tail call i32 @pthread_key_create(ptr @kat_gc_tls_key, ptr null)
-  %39 = icmp eq i32 %38, 0
-  br i1 %39, label %40, label %41
-
-40:                                               ; preds = %37
-  store i1 true, ptr @kat_gc_tls_ready, align 4
-  br label %41
-
-41:                                               ; preds = %40, %37
-  tail call void @llvm.memset.p0.i64(ptr align 8 dereferenceable(1328) @kat_gc_main_thread, i8 0, i64 1328, i1 false)
-  %42 = tail call i64 @pthread_self()
-  store i64 %42, ptr getelementptr inbounds nuw (i8, ptr @kat_gc_main_thread, i64 8), align 8
-  store i32 1, ptr getelementptr inbounds nuw (i8, ptr @kat_gc_main_thread, i64 16), align 8
-  store ptr %0, ptr getelementptr inbounds nuw (i8, ptr @kat_gc_main_thread, i64 24), align 8
-  %43 = tail call i32 @sem_init(ptr getelementptr inbounds nuw (i8, ptr @kat_gc_main_thread, i64 1264), i32 0, i32 0)
-  %44 = tail call i32 @sem_init(ptr getelementptr inbounds nuw (i8, ptr @kat_gc_main_thread, i64 1296), i32 0, i32 0)
-  %45 = load ptr, ptr @kat_gc_threads_list, align 8
-  store ptr %45, ptr @kat_gc_main_thread, align 8
-  store ptr @kat_gc_main_thread, ptr @kat_gc_threads_list, align 8
-  %46 = load i1, ptr @kat_gc_tls_ready, align 4
-  br i1 %46, label %47, label %50
-
-47:                                               ; preds = %41
-  %48 = load i32, ptr @kat_gc_tls_key, align 4
-  %49 = tail call i32 @pthread_setspecific(i32 %48, ptr @kat_gc_main_thread)
-  br label %50
-
-50:                                               ; preds = %47, %41
-  %51 = icmp eq i64 %1, 0
-  br i1 %51, label %52, label %60
-
-52:                                               ; preds = %50
-  call void @llvm.memset.p0.i64(ptr align 8 dereferenceable(152) %4, i8 0, i64 152, i1 false)
-  store ptr @kat_gc_stop_handler, ptr %4, align 8
-  %53 = getelementptr inbounds nuw i8, ptr %4, i64 136
-  store i32 268435460, ptr %53, align 8
-  %54 = getelementptr inbounds nuw i8, ptr %4, i64 8
-  %55 = call i32 @sigemptyset(ptr %54)
-  %56 = call i32 @sigaction(i32 10, ptr %4, ptr null)
-  %57 = call i32 @sigemptyset(ptr %3)
-  %58 = call i32 @sigaddset(ptr %3, i32 10)
-  %59 = call i32 @pthread_sigmask(i32 1, ptr %3, ptr null)
-  br label %60
-
-60:                                               ; preds = %52, %50
-  %61 = call i32 @pthread_atfork(ptr @kat_gc_atfork_prepare, ptr @kat_gc_atfork_parent, ptr @kat_gc_atfork_child)
-  ret void
-}
-
-
-
-
-declare i32 @pthread_key_create(ptr noundef, ptr noundef)
-
-declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)
-
-declare i64 @pthread_self()
-
-declare i32 @sem_init(ptr noundef, i32 noundef, i32 noundef)
-
-declare i32 @pthread_setspecific(i32 noundef, ptr noundef)
-
-define internal void @kat_gc_stop_handler(i32 %0, ptr %1, ptr %2) {
-  %4 = load i1, ptr @kat_gc_tls_ready, align 4
-  br i1 %4, label %5, label %8
-
-5:                                                ; preds = %3
-  %6 = load i32, ptr @kat_gc_tls_key, align 4
-  %7 = tail call ptr @pthread_getspecific(i32 %6)
-  br label %8
-
-8:                                                ; preds = %3, %5
-  %9 = phi ptr [ %7, %5 ], [ null, %3 ]
-  %10 = icmp ne ptr %9, null
-  %11 = load i1, ptr @kat_gc_collecting, align 8
-  %12 = select i1 %10, i1 %11, i1 false
-  br i1 %12, label %13, label %37
-
-13:                                               ; preds = %8
-  %14 = getelementptr inbounds nuw i8, ptr %9, i64 16
-  %15 = load i32, ptr %14, align 8
-  %16 = icmp eq i32 %15, 4
-  br i1 %16, label %37, label %17
-
-17:                                               ; preds = %13
-  %18 = getelementptr inbounds nuw i8, ptr %2, i64 40
-  %19 = getelementptr inbounds nuw i8, ptr %2, i64 160
-  %20 = load i64, ptr %19, align 8
-  %21 = inttoptr i64 %20 to ptr
-  %22 = getelementptr inbounds nuw i8, ptr %9, i64 32
-  store ptr %21, ptr %22, align 8
-  %23 = getelementptr inbounds nuw i8, ptr %9, i64 40
-  br label %30
-
-24:                                               ; preds = %30
-  %25 = getelementptr inbounds nuw i8, ptr %9, i64 20
-  store atomic i32 1, ptr %25 seq_cst, align 4
-  %26 = getelementptr inbounds nuw i8, ptr %9, i64 1264
-  %27 = tail call i32 @sem_post(ptr %26)
-  %28 = getelementptr inbounds nuw i8, ptr %9, i64 1296
-  %29 = tail call i32 @sem_wait(ptr %28)
-  store atomic i32 0, ptr %25 seq_cst, align 4
-  br label %37
-
-30:                                               ; preds = %17, %30
-  %31 = phi i64 [ 0, %17 ], [ %35, %30 ]
-  %32 = getelementptr inbounds nuw i8, ptr %18, i64 %31
-  %33 = load i8, ptr %32, align 1
-  %34 = getelementptr inbounds nuw i8, ptr %23, i64 %31
-  store i8 %33, ptr %34, align 1
-  %35 = add nuw nsw i64 %31, 1
-  %36 = icmp eq i64 %35, 184
-  br i1 %36, label %24, label %30
-
-37:                                               ; preds = %8, %13, %24
-  ret void
-}
-
-declare i32 @sigemptyset(ptr noundef)
-
-declare i32 @sigaction(i32 noundef, ptr noundef, ptr noundef)
-
-declare i32 @pthread_atfork(ptr noundef, ptr noundef, ptr noundef)
-
-define internal void @kat_gc_atfork_prepare() {
-  %1 = tail call i32 @pthread_mutex_lock(ptr @kat_gc_collect_mu)
-  %2 = tail call i32 @pthread_mutex_lock(ptr @kat_gc_mu)
-  %3 = tail call i32 @pthread_mutex_lock(ptr @kat_gc_reg_mu)
-  ret void
-}
-
-define internal void @kat_gc_atfork_parent() {
-  %1 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_reg_mu)
-  %2 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_mu)
-  %3 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_collect_mu)
-  ret void
-}
-
-define internal void @kat_gc_atfork_child() {
-  %1 = load i1, ptr @kat_gc_tls_ready, align 4
-  br i1 %1, label %2, label %5
-
-2:                                                ; preds = %0
-  %3 = load i32, ptr @kat_gc_tls_key, align 4
-  %4 = tail call ptr @pthread_getspecific(i32 %3)
-  br label %5
-
-5:                                                ; preds = %0, %2
-  %6 = phi ptr [ %4, %2 ], [ null, %0 ]
-  %7 = tail call i32 @pthread_mutex_init(ptr @kat_child_mu, ptr null)
-  %8 = load ptr, ptr @kat_child_slots, align 8
-  tail call void @free(ptr %8)
-  store ptr null, ptr @kat_child_slots, align 8
-  store i64 0, ptr @kat_child_cap, align 8
-  store i64 0, ptr @kat_child_n, align 8
-  store i64 0, ptr @kat_child_tombs, align 8
-  %9 = tail call i32 @pthread_mutex_init(ptr @kat_gc_collect_mu, ptr null)
-  %10 = tail call i32 @pthread_mutex_init(ptr @kat_gc_mu, ptr null)
-  %11 = tail call i32 @pthread_mutex_init(ptr @kat_gc_reg_mu, ptr null)
-  %12 = tail call i32 @pthread_cond_init(ptr @kat_gc_reg_cond, ptr null)
-  store i1 false, ptr @kat_gc_collecting, align 8
-  store i32 0, ptr @kat_gc_multi, align 4
-  %13 = icmp eq ptr %6, null
-  br i1 %13, label %23, label %14
-
-14:                                               ; preds = %5
-  store ptr null, ptr %6, align 8
-  %15 = getelementptr inbounds nuw i8, ptr %6, i64 16
-  store i32 1, ptr %15, align 8
-  %16 = getelementptr inbounds nuw i8, ptr %6, i64 20
-  store i32 0, ptr %16, align 4
-  %17 = getelementptr inbounds nuw i8, ptr %6, i64 1264
-  %18 = tail call i32 @sem_init(ptr %17, i32 0, i32 0)
-  %19 = getelementptr inbounds nuw i8, ptr %6, i64 1296
-  %20 = tail call i32 @sem_init(ptr %19, i32 0, i32 0)
-  store ptr %6, ptr @kat_gc_threads_list, align 8
-  %21 = getelementptr inbounds nuw i8, ptr %6, i64 24
-  %22 = load ptr, ptr %21, align 8
-  store ptr %22, ptr @kat_gc_stack_top, align 8
-  br label %24
-
-23:                                               ; preds = %5
-  store ptr null, ptr @kat_gc_threads_list, align 8
-  br label %24
-
-24:                                               ; preds = %23, %14
-  ret void
-}
-
-define ptr @kat_gc_thread_enter() {
-  store atomic i32 1, ptr @kat_gc_multi seq_cst, align 4
-  %1 = tail call dereferenceable_or_null(1328) ptr @malloc(i64 1328)
-  %2 = icmp eq ptr %1, null
-  br i1 %2, label %11, label %3
-
-3:                                                ; preds = %0
-  %4 = getelementptr inbounds nuw i8, ptr %1, i64 1264
-  tail call void @llvm.memset.p0.i64(ptr align 8 dereferenceable(1328) %1, i8 0, i64 1328, i1 false)
-  %5 = tail call i32 @sem_init(ptr %4, i32 0, i32 0)
-  %6 = getelementptr inbounds nuw i8, ptr %1, i64 1296
-  %7 = tail call i32 @sem_init(ptr %6, i32 0, i32 0)
-  %8 = tail call i32 @pthread_mutex_lock(ptr @kat_gc_reg_mu)
-  %9 = load ptr, ptr @kat_gc_threads_list, align 8
-  store ptr %9, ptr %1, align 8
-  store ptr %1, ptr @kat_gc_threads_list, align 8
-  %10 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_reg_mu)
-  br label %11
-
-11:                                               ; preds = %0, %3
-  %12 = phi ptr [ %1, %3 ], [ null, %0 ]
-  ret ptr %12
-}
-
-
-
-
-define void @kat_gc_thread_register(ptr %0) noinline {
-  %2 = alloca %struct.__sigset_t, align 8
-  %3 = alloca %union.pthread_attr_t, align 8
-  %4 = alloca ptr, align 8
-  %5 = alloca i64, align 8
-  %6 = icmp eq ptr %0, null
-  br i1 %6, label %41, label %7
-
-7:                                                ; preds = %1
-  %8 = tail call i64 @pthread_self()
-  %9 = getelementptr inbounds nuw i8, ptr %0, i64 8
-  store i64 %8, ptr %9, align 8
-  %10 = call i32 @pthread_getattr_np(i64 %8, ptr %3)
-  %11 = icmp eq i32 %10, 0
-  br i1 %11, label %12, label %24
-
-12:                                               ; preds = %7
-  store ptr null, ptr %4, align 8
-  store i64 0, ptr %5, align 8
-  %13 = call i32 @pthread_attr_getstack(ptr %3, ptr %4, ptr %5)
-  %14 = icmp eq i32 %13, 0
-  %15 = load ptr, ptr %4, align 8
-  %16 = icmp ne ptr %15, null
-  %17 = select i1 %14, i1 %16, i1 false
-  br i1 %17, label %18, label %22
-
-18:                                               ; preds = %12
-  %19 = load i64, ptr %5, align 8
-  %20 = getelementptr inbounds nuw i8, ptr %15, i64 %19
-  %21 = getelementptr inbounds nuw i8, ptr %0, i64 24
-  store ptr %20, ptr %21, align 8
-  br label %22
-
-22:                                               ; preds = %18, %12
-  %23 = call i32 @pthread_attr_destroy(ptr %3)
-  br label %24
-
-24:                                               ; preds = %22, %7
-  %25 = load i1, ptr @kat_gc_tls_ready, align 4
-  br i1 %25, label %26, label %29
-
-26:                                               ; preds = %24
-  %27 = load i32, ptr @kat_gc_tls_key, align 4
-  %28 = call i32 @pthread_setspecific(i32 %27, ptr %0)
-  br label %29
-
-29:                                               ; preds = %26, %24
-  %30 = load i64, ptr @kat_gc_strict, align 8
-  %31 = icmp eq i64 %30, 0
-  br i1 %31, label %32, label %36
-
-32:                                               ; preds = %29
-  %33 = call i32 @sigemptyset(ptr %2)
-  %34 = call i32 @sigaddset(ptr %2, i32 10)
-  %35 = call i32 @pthread_sigmask(i32 1, ptr %2, ptr null)
-  br label %36
-
-36:                                               ; preds = %32, %29
-  %37 = call i32 @pthread_mutex_lock(ptr @kat_gc_reg_mu)
-  %38 = getelementptr inbounds nuw i8, ptr %0, i64 16
-  store i32 1, ptr %38, align 8
-  %39 = call i32 @pthread_cond_broadcast(ptr @kat_gc_reg_cond)
-  %40 = call i32 @pthread_mutex_unlock(ptr @kat_gc_reg_mu)
-  br label %41
-
-41:                                               ; preds = %1, %36
-  ret void
-}
-
-declare i32 @pthread_getattr_np(i64 noundef, ptr noundef)
-
-declare i32 @pthread_attr_getstack(ptr noundef, ptr noundef, ptr noundef)
-
-declare i32 @pthread_attr_destroy(ptr noundef)
-
-
-define void @kat_gc_thread_exit() {
-  %1 = load i1, ptr @kat_gc_tls_ready, align 4
-  br i1 %1, label %2, label %5
-
-2:                                                ; preds = %0
-  %3 = load i32, ptr @kat_gc_tls_key, align 4
-  %4 = tail call ptr @pthread_getspecific(i32 %3)
-  br label %5
-
-5:                                                ; preds = %0, %2
-  %6 = phi ptr [ %4, %2 ], [ null, %0 ]
-  %7 = icmp eq ptr %6, null
-  %8 = icmp eq ptr %6, @kat_gc_main_thread
-  %9 = or i1 %7, %8
-  br i1 %9, label %48, label %10
-
-10:                                               ; preds = %5
-  %11 = tail call i32 @pthread_mutex_lock(ptr @kat_gc_reg_mu)
-  %12 = load i1, ptr @kat_gc_collecting, align 8
-  br i1 %12, label %13, label %27
-
-13:                                               ; preds = %10
-  %14 = getelementptr inbounds nuw i8, ptr %6, i64 16
-  store i32 3, ptr %14, align 8
-  %15 = load i1, ptr @kat_gc_collecting, align 8
-  br i1 %15, label %20, label %16
-
-16:                                               ; preds = %20, %13
-  %17 = getelementptr inbounds nuw i8, ptr %6, i64 20
-  %18 = load atomic i32, ptr %17 seq_cst, align 4
-  %19 = icmp eq i32 %18, 0
-  br i1 %19, label %27, label %23
-
-20:                                               ; preds = %13, %20
-  %21 = tail call i32 @pthread_cond_wait(ptr @kat_gc_reg_cond, ptr @kat_gc_reg_mu)
-  %22 = load i1, ptr @kat_gc_collecting, align 8
-  br i1 %22, label %20, label %16
-
-23:                                               ; preds = %16, %23
-  %24 = tail call i32 @sched_yield()
-  %25 = load atomic i32, ptr %17 seq_cst, align 4
-  %26 = icmp eq i32 %25, 0
-  br i1 %26, label %27, label %23
-
-27:                                               ; preds = %23, %16, %10
-  br label %28
-
-28:                                               ; preds = %27, %28
-  %29 = phi ptr [ %30, %28 ], [ @kat_gc_threads_list, %27 ]
-  %30 = load ptr, ptr %29, align 8
-  %31 = icmp eq ptr %30, null
-  %32 = icmp eq ptr %30, %6
-  %33 = or i1 %31, %32
-  br i1 %33, label %34, label %28
-
-34:                                               ; preds = %28
-  br i1 %31, label %37, label %35
-
-35:                                               ; preds = %34
-  %36 = load ptr, ptr %6, align 8
-  store ptr %36, ptr %29, align 8
-  br label %37
-
-37:                                               ; preds = %35, %34
-  %38 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_reg_mu)
-  %39 = load i1, ptr @kat_gc_tls_ready, align 4
-  br i1 %39, label %40, label %43
-
-40:                                               ; preds = %37
-  %41 = load i32, ptr @kat_gc_tls_key, align 4
-  %42 = tail call i32 @pthread_setspecific(i32 %41, ptr null)
-  br label %43
-
-43:                                               ; preds = %40, %37
-  %44 = getelementptr inbounds nuw i8, ptr %6, i64 1264
-  %45 = tail call i32 @sem_destroy(ptr %44)
-  %46 = getelementptr inbounds nuw i8, ptr %6, i64 1296
-  %47 = tail call i32 @sem_destroy(ptr %46)
-  tail call void @free(ptr %6)
-  br label %48
-
-48:                                               ; preds = %5, %43
-  ret void
-}
-
-
-declare i32 @sched_yield()
-
-declare i32 @sem_destroy(ptr noundef)
-
-
-define i64 @kat_gc_collect() noinline {
-  %1 = tail call fastcc i64 @kat_gc_collect_impl(i64 1)
-  ret i64 %1
-}
-
-define internal fastcc i64 @kat_gc_collect_impl(i64 %0) unnamed_addr noinline {
-  %2 = alloca %struct.timespec, align 8
-  %3 = alloca %struct.timespec, align 8
-  %4 = alloca %struct.timespec, align 8
-  %5 = alloca [64 x ptr], align 16
-  %6 = alloca i32, align 4
-  %7 = alloca i64, align 8
-  %8 = alloca [1 x %struct.__jmp_buf_tag], align 16
-  %9 = alloca i8, align 1
-  %10 = load i64, ptr @kat_gc_strict, align 8
-  %11 = icmp eq i64 %10, 0
-  br i1 %11, label %12, label %537
-
-12:                                               ; preds = %1
-  %13 = load i1, ptr @kat_gc_tls_ready, align 4
-  br i1 %13, label %14, label %17
-
-14:                                               ; preds = %12
-  %15 = load i32, ptr @kat_gc_tls_key, align 4
-  %16 = call ptr @pthread_getspecific(i32 %15)
-  br label %17
-
-17:                                               ; preds = %12, %14
-  %18 = phi ptr [ %16, %14 ], [ null, %12 ]
-  %19 = icmp eq ptr %18, null
-  br i1 %19, label %24, label %20
-
-20:                                               ; preds = %17
-  %21 = getelementptr inbounds nuw i8, ptr %18, i64 16
-  %22 = load i32, ptr %21, align 8
-  %23 = icmp eq i32 %22, 4
-  br i1 %23, label %537, label %24
-
-24:                                               ; preds = %20, %17
-  %25 = call i32 @pthread_mutex_trylock(ptr @kat_gc_collect_mu)
-  %26 = icmp eq i32 %25, 0
-  br i1 %26, label %34, label %27
-
-27:                                               ; preds = %24
-  %28 = icmp eq i64 %0, 0
-  br label %29
-
-29:                                               ; preds = %27, %30
-  call fastcc void @kat_gc_park_self()
-  br i1 %28, label %537, label %30
-
-30:                                               ; preds = %29
-  %31 = call i32 @sched_yield()
-  %32 = call i32 @pthread_mutex_trylock(ptr @kat_gc_collect_mu)
-  %33 = icmp eq i32 %32, 0
-  br i1 %33, label %34, label %29
-
-34:                                               ; preds = %30, %24
-  %35 = call i32 @clock_gettime(i32 1, ptr %3)
-  %36 = load i64, ptr %3, align 8
-  %37 = sitofp i64 %36 to double
-  %38 = getelementptr inbounds nuw i8, ptr %3, i64 8
-  %39 = load i64, ptr %38, align 8
-  %40 = sitofp i64 %39 to double
-  %41 = fdiv double %40, 1.000000e+06
-  %42 = call double @llvm.fmuladd.f64(double %37, double 1.000000e+03, double %41)
-  %43 = call i32 @pthread_mutex_lock(ptr @kat_gc_reg_mu)
-  store i1 true, ptr @kat_gc_collecting, align 8
-  br i1 %19, label %46, label %44
-
-44:                                               ; preds = %34
-  %45 = getelementptr inbounds nuw i8, ptr %18, i64 16
-  store i32 4, ptr %45, align 8
-  br label %46
-
-46:                                               ; preds = %44, %34
-  %47 = call i32 @pthread_mutex_unlock(ptr @kat_gc_reg_mu)
-  %48 = getelementptr inbounds nuw i8, ptr %4, i64 8
-  %49 = call i32 @pthread_mutex_lock(ptr @kat_gc_mu)
-  %50 = call i32 @pthread_mutex_lock(ptr @kat_gc_reg_mu)
-  %51 = load ptr, ptr @kat_gc_threads_list, align 8
-  %52 = icmp eq ptr %51, null
-  br i1 %52, label %89, label %55
-
-53:                                               ; preds = %55
-  %54 = icmp eq i32 %61, 0
-  br i1 %54, label %89, label %67
-
-55:                                               ; preds = %46, %64
-  %56 = phi ptr [ %65, %64 ], [ %51, %46 ]
-  %57 = phi i32 [ %66, %64 ], [ 0, %46 ]
-  %58 = getelementptr inbounds nuw i8, ptr %56, i64 16
-  %59 = load i32, ptr %58, align 8
-  %60 = icmp eq i32 %59, 0
-  %61 = select i1 %60, i32 1, i32 %57
-  %62 = load ptr, ptr %56, align 8
-  %63 = icmp eq ptr %62, null
-  br i1 %63, label %53, label %64
-
-64:                                               ; preds = %55, %83
-  %65 = phi ptr [ %62, %55 ], [ %87, %83 ]
-  %66 = phi i32 [ %61, %55 ], [ 0, %83 ]
-  br label %55
-
-67:                                               ; preds = %53
-  %68 = call i32 @pthread_mutex_unlock(ptr @kat_gc_reg_mu)
-  %69 = call i32 @pthread_mutex_unlock(ptr @kat_gc_mu)
-  %70 = call i32 @pthread_mutex_lock(ptr @kat_gc_reg_mu)
-  %71 = load i1, ptr @kat_gc_collecting, align 8
-  br i1 %71, label %72, label %83
-
-72:                                               ; preds = %67
-  %73 = call i32 @clock_gettime(i32 0, ptr %4)
-  %74 = load i64, ptr %48, align 8
-  %75 = add nsw i64 %74, 5000000
-  store i64 %75, ptr %48, align 8
-  %76 = icmp sgt i64 %74, 994999999
-  br i1 %76, label %77, label %81
-
-77:                                               ; preds = %72
-  %78 = load i64, ptr %4, align 8
-  %79 = add nsw i64 %78, 1
-  store i64 %79, ptr %4, align 8
-  %80 = add nsw i64 %74, -995000000
-  store i64 %80, ptr %48, align 8
-  br label %81
-
-81:                                               ; preds = %77, %72
-  %82 = call i32 @pthread_cond_timedwait(ptr @kat_gc_reg_cond, ptr @kat_gc_reg_mu, ptr %4)
-  br label %83
-
-83:                                               ; preds = %81, %67
-  %84 = call i32 @pthread_mutex_unlock(ptr @kat_gc_reg_mu)
-  %85 = call i32 @pthread_mutex_lock(ptr @kat_gc_mu)
-  %86 = call i32 @pthread_mutex_lock(ptr @kat_gc_reg_mu)
-  %87 = load ptr, ptr @kat_gc_threads_list, align 8
-  %88 = icmp eq ptr %87, null
-  br i1 %88, label %89, label %64
-
-89:                                               ; preds = %53, %83, %46
-  %90 = load ptr, ptr @kat_gc_threads_list, align 8
-  %91 = icmp eq ptr %90, null
-  br i1 %91, label %146, label %92
-
-92:                                               ; preds = %89, %140
-  %93 = phi ptr [ %144, %140 ], [ %90, %89 ]
-  %94 = phi i32 [ %143, %140 ], [ 0, %89 ]
-  %95 = phi i32 [ %142, %140 ], [ 64, %89 ]
-  %96 = phi ptr [ %141, %140 ], [ null, %89 ]
-  %97 = icmp eq ptr %93, %18
-  br i1 %97, label %140, label %98
-
-98:                                               ; preds = %92
-  %99 = getelementptr inbounds nuw i8, ptr %93, i64 16
-  %100 = load i32, ptr %99, align 8
-  %101 = icmp eq i32 %100, 2
-  br i1 %101, label %140, label %102
-
-102:                                              ; preds = %98
-  %103 = getelementptr inbounds nuw i8, ptr %93, i64 8
-  %104 = load i64, ptr %103, align 8
-  %105 = call i32 @pthread_kill(i64 %104, i32 10)
-  %106 = icmp eq i32 %105, 3
-  br i1 %106, label %107, label %116
-
-107:                                              ; preds = %102, %107
-  %108 = phi ptr [ %109, %107 ], [ @kat_gc_threads_list, %102 ]
-  %109 = load ptr, ptr %108, align 8
-  %110 = icmp eq ptr %109, null
-  %111 = icmp eq ptr %109, %93
-  %112 = or i1 %110, %111
-  br i1 %112, label %113, label %107
-
-113:                                              ; preds = %107
-  br i1 %110, label %140, label %114
-
-114:                                              ; preds = %113
-  %115 = load ptr, ptr %93, align 8
-  store ptr %115, ptr %108, align 8
-  br label %140
-
-116:                                              ; preds = %102
-  %117 = icmp eq i32 %94, %95
-  br i1 %117, label %118, label %132
-
-118:                                              ; preds = %116
-  %119 = shl nsw i32 %95, 1
-  %120 = sext i32 %119 to i64
-  %121 = shl nsw i64 %120, 3
-  %122 = call ptr @malloc(i64 %121)
-  %123 = icmp eq ptr %122, null
-  br i1 %123, label %129, label %124
-
-124:                                              ; preds = %118
-  %125 = icmp eq ptr %96, null
-  %126 = select i1 %125, ptr %5, ptr %96
-  %127 = sext i32 %94 to i64
-  %128 = shl nsw i64 %127, 3
-  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %122, ptr align 8 %126, i64 %128, i1 false)
-  call void @free(ptr %96)
-  br label %129
-
-129:                                              ; preds = %118, %124
-  %130 = phi ptr [ %122, %124 ], [ %96, %118 ]
-  %131 = phi i32 [ %119, %124 ], [ %95, %118 ]
-  br i1 %123, label %146, label %132
-
-132:                                              ; preds = %129, %116
-  %133 = phi ptr [ %130, %129 ], [ %96, %116 ]
-  %134 = phi i32 [ %131, %129 ], [ %95, %116 ]
-  %135 = icmp eq ptr %133, null
-  %136 = select i1 %135, ptr %5, ptr %133
-  %137 = add nsw i32 %94, 1
-  %138 = sext i32 %94 to i64
-  %139 = getelementptr inbounds [8 x i8], ptr %136, i64 %138
-  store ptr %93, ptr %139, align 8
-  br label %140
-
-140:                                              ; preds = %113, %114, %92, %98, %132
-  %141 = phi ptr [ %96, %92 ], [ %96, %98 ], [ %133, %132 ], [ %96, %114 ], [ %96, %113 ]
-  %142 = phi i32 [ %95, %92 ], [ %95, %98 ], [ %134, %132 ], [ %95, %114 ], [ %95, %113 ]
-  %143 = phi i32 [ %94, %92 ], [ %94, %98 ], [ %137, %132 ], [ %94, %114 ], [ %94, %113 ]
-  %144 = load ptr, ptr %93, align 8
-  %145 = icmp eq ptr %144, null
-  br i1 %145, label %146, label %92
-
-146:                                              ; preds = %129, %140, %89
-  %147 = phi i32 [ 0, %89 ], [ %94, %129 ], [ %143, %140 ]
-  %148 = phi ptr [ null, %89 ], [ %130, %129 ], [ %141, %140 ]
-  %149 = icmp eq ptr %148, null
-  %150 = select i1 %149, ptr %5, ptr %148
-  %151 = icmp sgt i32 %147, 0
-  br i1 %151, label %152, label %154
-
-152:                                              ; preds = %146
-  %153 = zext nneg i32 %147 to i64
-  br label %161
-
-154:                                              ; preds = %161, %146
-  %155 = load i64, ptr @kat_gc_live_n, align 8
-  %156 = load i64, ptr @kat_gc_collect_impl.scratch_cap, align 8
-  %157 = icmp slt i64 %156, %155
-  %158 = load i64, ptr @kat_gc_sort_aux_cap, align 8
-  %159 = icmp slt i64 %158, %155
-  %160 = select i1 %157, i1 true, i1 %159
-  br i1 %160, label %169, label %204
-
-161:                                              ; preds = %152, %161
-  %162 = phi i64 [ 0, %152 ], [ %167, %161 ]
-  %163 = getelementptr inbounds nuw [8 x i8], ptr %150, i64 %162
-  %164 = load ptr, ptr %163, align 8
-  %165 = getelementptr inbounds nuw i8, ptr %164, i64 1264
-  %166 = call i32 @sem_wait(ptr %165)
-  %167 = add nuw nsw i64 %162, 1
-  %168 = icmp eq i64 %167, %153
-  br i1 %168, label %154, label %161
-
-169:                                              ; preds = %154
-  %170 = icmp eq i64 %156, 0
-  %171 = select i1 %170, i64 1024, i64 %156
-  br label %172
-
-172:                                              ; preds = %172, %169
-  %173 = phi i64 [ %171, %169 ], [ %175, %172 ]
-  %174 = icmp slt i64 %173, %155
-  %175 = shl nsw i64 %173, 1
-  br i1 %174, label %172, label %176
-
-176:                                              ; preds = %172
-  %177 = load ptr, ptr @kat_gc_collect_impl.sorted, align 8
-  %178 = shl i64 %173, 3
-  %179 = call ptr @realloc(ptr %177, i64 %178)
-  %180 = icmp ne ptr %179, null
-  br i1 %180, label %181, label %184
-
-181:                                              ; preds = %176
-  store ptr %179, ptr @kat_gc_collect_impl.sorted, align 8
-  %182 = load ptr, ptr @kat_gc_collect_impl.work, align 8
-  %183 = call ptr @realloc(ptr %182, i64 %178)
-  br label %184
-
-184:                                              ; preds = %176, %181
-  %185 = phi ptr [ %183, %181 ], [ null, %176 ]
-  %186 = icmp ne ptr %185, null
-  br i1 %186, label %187, label %190
-
-187:                                              ; preds = %184
-  store ptr %185, ptr @kat_gc_collect_impl.work, align 8
-  %188 = load ptr, ptr @kat_gc_collect_impl.sizes, align 8
-  %189 = call ptr @realloc(ptr %188, i64 %178)
-  br label %190
-
-190:                                              ; preds = %184, %187
-  %191 = phi ptr [ %189, %187 ], [ null, %184 ]
-  %192 = icmp ne ptr %191, null
-  br i1 %192, label %193, label %196
-
-193:                                              ; preds = %190
-  store ptr %191, ptr @kat_gc_collect_impl.sizes, align 8
-  %194 = load ptr, ptr @kat_gc_sort_aux, align 8
-  %195 = call ptr @realloc(ptr %194, i64 %178)
-  br label %196
-
-196:                                              ; preds = %190, %193
-  %197 = phi ptr [ %195, %193 ], [ null, %190 ]
-  %198 = icmp eq ptr %197, null
-  br i1 %198, label %200, label %199
-
-199:                                              ; preds = %196
-  store ptr %197, ptr @kat_gc_sort_aux, align 8
-  store i64 %173, ptr @kat_gc_sort_aux_cap, align 8
-  br label %200
-
-200:                                              ; preds = %199, %196
-  %201 = and i1 %180, %186
-  %202 = and i1 %201, %192
-  br i1 %202, label %203, label %204
-
-203:                                              ; preds = %200
-  store i64 %173, ptr @kat_gc_collect_impl.scratch_cap, align 8
-  br label %204
-
-204:                                              ; preds = %200, %203, %154
-  %205 = load ptr, ptr @kat_gc_collect_impl.sorted, align 8
-  %206 = icmp eq ptr %205, null
-  %207 = load ptr, ptr @kat_gc_collect_impl.work, align 8
-  %208 = icmp eq ptr %207, null
-  %209 = select i1 %206, i1 true, i1 %208
-  %210 = load ptr, ptr @kat_gc_collect_impl.sizes, align 8
-  %211 = icmp eq ptr %210, null
-  %212 = select i1 %209, i1 true, i1 %211
-  %213 = load i64, ptr @kat_gc_collect_impl.scratch_cap, align 8
-  %214 = icmp slt i64 %213, %155
-  %215 = select i1 %212, i1 true, i1 %214
-  br i1 %215, label %499, label %216
-
-216:                                              ; preds = %204
-  %217 = load i64, ptr @kat_gc_epoch, align 8
-  %218 = add nsw i64 %217, 1
-  store i64 %218, ptr @kat_gc_epoch, align 8
-  %219 = load i64, ptr @kat_gc_cap, align 8
-  %220 = icmp sgt i64 %219, 0
-  br i1 %220, label %221, label %223
-
-221:                                              ; preds = %216
-  %222 = load ptr, ptr @kat_gc_slots, align 8
-  br label %230
-
-223:                                              ; preds = %249, %216
-  %224 = phi i64 [ -1, %216 ], [ %251, %249 ]
-  %225 = phi i64 [ 0, %216 ], [ %252, %249 ]
-  %226 = icmp eq i64 %155, 0
-  %227 = select i1 %226, i64 0, i64 %224
-  store i32 0, ptr %6, align 4
-  store i64 0, ptr %7, align 8
-  call void @llvm.memset.p0.i64(ptr align 16 dereferenceable(200) %8, i8 0, i64 200, i1 false)
-  %228 = call i32 @_setjmp(ptr %8)
-  %229 = icmp eq i32 %228, 0
-  br i1 %229, label %255, label %260
-
-230:                                              ; preds = %221, %249
-  %231 = phi i64 [ 0, %221 ], [ %253, %249 ]
-  %232 = phi i64 [ 0, %221 ], [ %252, %249 ]
-  %233 = phi i64 [ -1, %221 ], [ %251, %249 ]
-  %234 = phi i64 [ 0, %221 ], [ %250, %249 ]
-  %235 = getelementptr inbounds nuw [8 x i8], ptr %222, i64 %231
-  %236 = load ptr, ptr %235, align 8
-  %237 = icmp ult ptr %236, inttoptr (i64 2 to ptr)
-  br i1 %237, label %249, label %238
-
-238:                                              ; preds = %230
-  %239 = ptrtoint ptr %236 to i64
-  %240 = load i64, ptr %236, align 8
-  %241 = getelementptr inbounds [8 x i8], ptr %210, i64 %234
-  store i64 %240, ptr %241, align 8
-  %242 = add nsw i64 %234, 1
-  %243 = getelementptr inbounds [8 x i8], ptr %205, i64 %234
-  store ptr %236, ptr %243, align 8
-  %244 = add i64 %239, 16
-  %245 = call i64 @llvm.umin.i64(i64 %244, i64 %233)
-  %246 = load i64, ptr %236, align 8
-  %247 = add i64 %246, %244
-  %248 = call i64 @llvm.umax.i64(i64 %247, i64 %232)
-  br label %249
-
-249:                                              ; preds = %230, %238
-  %250 = phi i64 [ %242, %238 ], [ %234, %230 ]
-  %251 = phi i64 [ %245, %238 ], [ %233, %230 ]
-  %252 = phi i64 [ %248, %238 ], [ %232, %230 ]
-  %253 = add nuw nsw i64 %231, 1
-  %254 = icmp eq i64 %253, %219
-  br i1 %254, label %223, label %230
-
-255:                                              ; preds = %223
-  %256 = getelementptr inbounds nuw i8, ptr %8, i64 200
-  %257 = load ptr, ptr @kat_gc_collect_impl.sorted, align 8
-  %258 = load ptr, ptr @kat_gc_collect_impl.sizes, align 8
-  %259 = load ptr, ptr @kat_gc_collect_impl.work, align 8
-  call fastcc void @kat_gc_scan(ptr %8, ptr %256, ptr %257, ptr %258, i64 %155, ptr %259, ptr %7, i64 %227, i64 %225, ptr %6)
-  br label %260
-
-260:                                              ; preds = %255, %223
-  store volatile i8 0, ptr %9, align 1
-  br i1 %19, label %265, label %261
-
-261:                                              ; preds = %260
-  %262 = getelementptr inbounds nuw i8, ptr %18, i64 24
-  %263 = load ptr, ptr %262, align 8
-  %264 = icmp eq ptr %263, null
-  br i1 %264, label %265, label %267
-
-265:                                              ; preds = %261, %260
-  %266 = load ptr, ptr @kat_gc_stack_top, align 8
-  br label %267
-
-267:                                              ; preds = %261, %265
-  %268 = phi ptr [ %266, %265 ], [ %263, %261 ]
-  %269 = icmp ugt ptr %268, %9
-  %270 = ptrtoint ptr %9 to i64
-  %271 = ptrtoint ptr %268 to i64
-  %272 = sub i64 %271, %270
-  %273 = icmp ult i64 %272, 67108865
-  %274 = and i1 %269, %273
-  br i1 %274, label %275, label %279
-
-275:                                              ; preds = %267
-  %276 = load ptr, ptr @kat_gc_collect_impl.sorted, align 8
-  %277 = load ptr, ptr @kat_gc_collect_impl.sizes, align 8
-  %278 = load ptr, ptr @kat_gc_collect_impl.work, align 8
-  call fastcc void @kat_gc_scan(ptr %9, ptr %268, ptr %276, ptr %277, i64 %155, ptr %278, ptr %7, i64 %227, i64 %225, ptr %6)
-  br label %279
-
-279:                                              ; preds = %275, %267
-  %280 = load ptr, ptr @kat_gc_threads_list, align 8
-  %281 = icmp eq ptr %280, null
-  br i1 %281, label %282, label %285
-
-282:                                              ; preds = %314, %279
-  %283 = load i64, ptr %7, align 8
-  %284 = icmp sgt i64 %283, 0
-  br i1 %284, label %336, label %317
-
-285:                                              ; preds = %279, %314
-  %286 = phi ptr [ %315, %314 ], [ %280, %279 ]
-  %287 = icmp eq ptr %286, %18
-  br i1 %287, label %314, label %288
-
-288:                                              ; preds = %285
-  %289 = load ptr, ptr @kat_gc_collect_impl.sorted, align 8
-  %290 = load ptr, ptr @kat_gc_collect_impl.sizes, align 8
-  %291 = load ptr, ptr @kat_gc_collect_impl.work, align 8
-  %292 = getelementptr inbounds nuw i8, ptr %286, i64 16
-  %293 = load i32, ptr %292, align 8
-  %294 = icmp eq i32 %293, 2
-  %295 = select i1 %294, i64 1064, i64 40
-  %296 = select i1 %294, i64 1264, i64 1064
-  %297 = getelementptr inbounds nuw i8, ptr %286, i64 %295
-  %298 = getelementptr inbounds nuw i8, ptr %286, i64 %296
-  call fastcc void @kat_gc_scan(ptr %297, ptr %298, ptr %289, ptr %290, i64 %155, ptr %291, ptr %7, i64 %227, i64 %225, ptr %6)
-  %299 = getelementptr inbounds nuw i8, ptr %286, i64 32
-  %300 = load ptr, ptr %299, align 8
-  %301 = ptrtoint ptr %300 to i64
-  %302 = getelementptr inbounds nuw i8, ptr %286, i64 24
-  %303 = load ptr, ptr %302, align 8
-  %304 = ptrtoint ptr %303 to i64
-  %305 = icmp ne ptr %300, null
-  %306 = icmp ult ptr %300, %303
-  %307 = select i1 %305, i1 %306, i1 false
-  %308 = sub i64 %304, %301
-  %309 = icmp ult i64 %308, 67108865
-  %310 = select i1 %307, i1 %309, i1 false
-  br i1 %310, label %311, label %314
-
-311:                                              ; preds = %288
-  %312 = add i64 %301, -128
-  %313 = inttoptr i64 %312 to ptr
-  call fastcc void @kat_gc_scan(ptr %313, ptr %303, ptr %289, ptr %290, i64 %155, ptr %291, ptr %7, i64 %227, i64 %225, ptr %6)
-  br label %314
-
-314:                                              ; preds = %311, %288, %285
-  %315 = load ptr, ptr %286, align 8
-  %316 = icmp eq ptr %315, null
-  br i1 %316, label %282, label %285
-
-317:                                              ; preds = %336, %282
-  %318 = load i64, ptr @kat_gc_cap, align 8
-  %319 = icmp sgt i64 %318, 0
-  br i1 %319, label %320, label %349
-
-320:                                              ; preds = %317
-  %321 = load i64, ptr @kat_gc_fl_bytes, align 8
-  %322 = load i64, ptr @kat_gc_drops_tombs, align 8
-  %323 = load i64, ptr @kat_gc_drops_n, align 8
-  %324 = load i64, ptr @kat_gc_live_bytes, align 8
-  %325 = load i64, ptr @kat_gc_live_n, align 8
-  %326 = load i64, ptr @kat_gc_tombs, align 8
-  %327 = load ptr, ptr @kat_gc_slots, align 8
-  %328 = load i64, ptr @kat_gc_epoch, align 8
-  %329 = load i64, ptr @kat_gc_drops_cap, align 8
-  %330 = add nsw i64 %329, -1
-  %331 = icmp sgt i64 %329, 0
-  %332 = load ptr, ptr @kat_gc_drops, align 8
-  %333 = load i64, ptr @kat_gc_slabs_n, align 8
-  %334 = icmp sgt i64 %333, 0
-  %335 = load ptr, ptr @kat_gc_slabs, align 8
-  br label %353
-
-336:                                              ; preds = %282, %336
-  %337 = phi i64 [ %346, %336 ], [ 0, %282 ]
-  %338 = load ptr, ptr @kat_gc_collect_impl.work, align 8
-  %339 = getelementptr inbounds nuw [8 x i8], ptr %338, i64 %337
-  %340 = load ptr, ptr %339, align 8
-  %341 = getelementptr inbounds nuw i8, ptr %340, i64 16
-  %342 = load i64, ptr %340, align 8
-  %343 = getelementptr inbounds i8, ptr %341, i64 %342
-  %344 = load ptr, ptr @kat_gc_collect_impl.sorted, align 8
-  %345 = load ptr, ptr @kat_gc_collect_impl.sizes, align 8
-  call fastcc void @kat_gc_scan(ptr %341, ptr %343, ptr %344, ptr %345, i64 %155, ptr %338, ptr %7, i64 %227, i64 %225, ptr %6)
-  %346 = add nuw nsw i64 %337, 1
-  %347 = load i64, ptr %7, align 8
-  %348 = icmp slt i64 %346, %347
-  br i1 %348, label %336, label %317
-
-349:                                              ; preds = %457, %317
-  %350 = phi i64 [ 0, %317 ], [ %464, %457 ]
-  %351 = phi i64 [ 0, %317 ], [ %465, %457 ]
-  store i64 0, ptr @kat_gc_since_n, align 8
-  store i64 0, ptr @kat_gc_since_bytes, align 8
-  %352 = icmp eq i64 %350, 0
-  br i1 %352, label %469, label %468
-
-353:                                              ; preds = %320, %457
-  %354 = phi i64 [ 0, %320 ], [ %466, %457 ]
-  %355 = phi i64 [ 0, %320 ], [ %465, %457 ]
-  %356 = phi i64 [ 0, %320 ], [ %464, %457 ]
-  %357 = phi i64 [ %326, %320 ], [ %463, %457 ]
-  %358 = phi i64 [ %325, %320 ], [ %462, %457 ]
-  %359 = phi i64 [ %324, %320 ], [ %461, %457 ]
-  %360 = phi i64 [ %323, %320 ], [ %460, %457 ]
-  %361 = phi i64 [ %322, %320 ], [ %459, %457 ]
-  %362 = phi i64 [ %321, %320 ], [ %458, %457 ]
-  %363 = getelementptr inbounds nuw [8 x i8], ptr %327, i64 %354
-  %364 = load ptr, ptr %363, align 8
-  %365 = ptrtoint ptr %364 to i64
-  %366 = icmp ult ptr %364, inttoptr (i64 2 to ptr)
-  br i1 %366, label %457, label %367
-
-367:                                              ; preds = %353
-  %368 = getelementptr inbounds nuw i8, ptr %364, i64 8
-  %369 = load i64, ptr %368, align 8
-  %370 = icmp eq i64 %369, %328
-  br i1 %370, label %457, label %371
-
-371:                                              ; preds = %367
-  store ptr inttoptr (i64 1 to ptr), ptr %363, align 8
-  %372 = add nsw i64 %357, 1
-  store i64 %372, ptr @kat_gc_tombs, align 8
-  %373 = add nsw i64 %358, -1
-  store i64 %373, ptr @kat_gc_live_n, align 8
-  %374 = load i64, ptr %364, align 8
-  %375 = sub nsw i64 %359, %374
-  store i64 %375, ptr @kat_gc_live_bytes, align 8
-  %376 = add nsw i64 %356, 1
-  %377 = add nsw i64 %374, %355
-  %378 = icmp eq i64 %360, 0
-  br i1 %378, label %416, label %379
-
-379:                                              ; preds = %371
-  %380 = getelementptr inbounds nuw i8, ptr %364, i64 16
-  br i1 %331, label %381, label %416
-
-381:                                              ; preds = %379
-  %382 = ptrtoint ptr %380 to i64
-  %383 = lshr i64 %382, 4
-  %384 = mul i64 %383, -7046029254386353131
-  %385 = lshr i64 %384, 32
-  %386 = and i64 %330, %385
-  br label %387
-
-387:                                              ; preds = %406, %381
-  %388 = phi i64 [ %361, %381 ], [ %407, %406 ]
-  %389 = phi i64 [ %360, %381 ], [ %408, %406 ]
-  %390 = phi i64 [ %386, %381 ], [ %412, %406 ]
-  %391 = phi i64 [ 0, %381 ], [ %413, %406 ]
-  %392 = phi i64 [ %360, %381 ], [ %410, %406 ]
-  %393 = phi i64 [ %361, %381 ], [ %409, %406 ]
-  %394 = getelementptr inbounds nuw [16 x i8], ptr %332, i64 %390
-  %395 = load ptr, ptr %394, align 8
-  %396 = icmp eq ptr %395, null
-  br i1 %396, label %406, label %397
-
-397:                                              ; preds = %387
-  %398 = icmp eq ptr %395, %380
-  br i1 %398, label %399, label %403
-
-399:                                              ; preds = %397
-  %400 = getelementptr inbounds nuw i8, ptr %394, i64 8
-  store ptr inttoptr (i64 1 to ptr), ptr %394, align 8
-  store ptr null, ptr %400, align 8
-  %401 = add nsw i64 %392, -1
-  store i64 %401, ptr @kat_gc_drops_n, align 8
-  %402 = add nsw i64 %393, 1
-  store i64 %402, ptr @kat_gc_drops_tombs, align 8
-  br label %406
-
-403:                                              ; preds = %397
-  %404 = add i64 %390, 1
-  %405 = and i64 %404, %330
-  br label %406
-
-406:                                              ; preds = %403, %399, %387
-  %407 = phi i64 [ %402, %399 ], [ %388, %403 ], [ %388, %387 ]
-  %408 = phi i64 [ %401, %399 ], [ %389, %403 ], [ %389, %387 ]
-  %409 = phi i64 [ %402, %399 ], [ %393, %403 ], [ %393, %387 ]
-  %410 = phi i64 [ %401, %399 ], [ %392, %403 ], [ %392, %387 ]
-  %411 = phi i1 [ true, %399 ], [ false, %403 ], [ true, %387 ]
-  %412 = phi i64 [ %390, %399 ], [ %405, %403 ], [ %390, %387 ]
-  %413 = add nuw nsw i64 %391, 1
-  %414 = icmp eq i64 %413, %329
-  %415 = select i1 %411, i1 true, i1 %414
-  br i1 %415, label %416, label %387
-
-416:                                              ; preds = %406, %379, %371
-  %417 = phi i64 [ %361, %371 ], [ %361, %379 ], [ %407, %406 ]
-  %418 = phi i64 [ 0, %371 ], [ %360, %379 ], [ %408, %406 ]
-  %419 = icmp sgt i64 %374, 1008
-  br i1 %419, label %425, label %420
-
-420:                                              ; preds = %416
-  %421 = call i64 @llvm.smax.i64(i64 %374, i64 1)
-  %422 = add nuw nsw i64 %421, 15
-  %423 = lshr i64 %422, 4
-  %424 = trunc nuw nsw i64 %423 to i32
-  br label %425
-
-425:                                              ; preds = %420, %416
-  %426 = phi i32 [ %424, %420 ], [ -1, %416 ]
-  %427 = icmp slt i32 %426, 0
-  br i1 %427, label %434, label %428
-
-428:                                              ; preds = %425
-  %429 = add nuw nsw i32 %426, 1
-  %430 = zext nneg i32 %429 to i64
-  %431 = shl nuw nsw i64 %430, 4
-  %432 = add nsw i64 %362, %431
-  %433 = icmp sgt i64 %432, 1048576
-  br i1 %433, label %434, label %452
-
-434:                                              ; preds = %428, %425
-  br i1 %334, label %438, label %451
-
-435:                                              ; preds = %438
-  %436 = add nuw nsw i64 %440, 1
-  %437 = icmp eq i64 %436, %333
-  br i1 %437, label %447, label %438
-
-438:                                              ; preds = %434, %435
-  %439 = phi i64 [ %446, %435 ], [ undef, %434 ]
-  %440 = phi i64 [ %436, %435 ], [ 0, %434 ]
-  %441 = getelementptr inbounds nuw [24 x i8], ptr %335, i64 %440
-  %442 = load ptr, ptr %441, align 8
-  %443 = ptrtoint ptr %442 to i64
-  %444 = sub i64 %365, %443
-  %445 = icmp ugt i64 %444, 65535
-  %446 = select i1 %445, i64 %439, i64 %440
-  br i1 %445, label %435, label %447
-
-447:                                              ; preds = %438, %435
-  %448 = phi i64 [ %446, %438 ], [ -1, %435 ]
-  %449 = icmp sgt i64 %448, -1
-  br i1 %449, label %450, label %451
-
-450:                                              ; preds = %447
-  store i1 false, ptr @kat_gc_slab_no_recycle, align 8
-  br label %457
-
-451:                                              ; preds = %447, %434
-  call void @free(ptr %364)
-  br label %457
-
-452:                                              ; preds = %428
-  %453 = zext nneg i32 %426 to i64
-  %454 = getelementptr inbounds nuw [8 x i8], ptr @kat_gc_fl, i64 %453
-  %455 = load ptr, ptr %454, align 8
-  %456 = ptrtoint ptr %455 to i64
-  store i64 %456, ptr %364, align 8
-  store ptr %364, ptr %454, align 8
-  store i64 %432, ptr @kat_gc_fl_bytes, align 8
-  br label %457
-
-457:                                              ; preds = %452, %451, %450, %367, %353
-  %458 = phi i64 [ %362, %353 ], [ %362, %367 ], [ %362, %450 ], [ %362, %451 ], [ %432, %452 ]
-  %459 = phi i64 [ %361, %353 ], [ %361, %367 ], [ %417, %450 ], [ %417, %451 ], [ %417, %452 ]
-  %460 = phi i64 [ %360, %353 ], [ %360, %367 ], [ %418, %450 ], [ %418, %451 ], [ %418, %452 ]
-  %461 = phi i64 [ %359, %353 ], [ %359, %367 ], [ %375, %450 ], [ %375, %451 ], [ %375, %452 ]
-  %462 = phi i64 [ %358, %353 ], [ %358, %367 ], [ %373, %450 ], [ %373, %451 ], [ %373, %452 ]
-  %463 = phi i64 [ %357, %353 ], [ %357, %367 ], [ %372, %450 ], [ %372, %451 ], [ %372, %452 ]
-  %464 = phi i64 [ %356, %353 ], [ %356, %367 ], [ %376, %450 ], [ %376, %451 ], [ %376, %452 ]
-  %465 = phi i64 [ %355, %353 ], [ %355, %367 ], [ %377, %450 ], [ %377, %451 ], [ %377, %452 ]
-  %466 = add nuw nsw i64 %354, 1
-  %467 = icmp eq i64 %466, %318
-  br i1 %467, label %349, label %353
-
-468:                                              ; preds = %349
-  store i1 false, ptr @kat_gc_slab_no_recycle, align 8
-  br label %469
-
-469:                                              ; preds = %468, %349
-  %470 = load i1, ptr @kat_gc_thresh_fixed, align 8
-  br i1 %470, label %476, label %471
-
-471:                                              ; preds = %469
-  %472 = load i64, ptr @kat_gc_live_n, align 8
-  %473 = shl nsw i64 %472, 1
-  %474 = call i64 @llvm.smax.i64(i64 %473, i64 512)
-  %475 = call i64 @llvm.umin.i64(i64 %474, i64 1048576)
-  store i64 %475, ptr @kat_gc_thresh_n, align 8
-  br label %476
-
-476:                                              ; preds = %471, %469
-  %477 = load i64, ptr @kat_gc_live_bytes, align 8
-  %478 = shl nsw i64 %477, 1
-  %479 = call i64 @llvm.smax.i64(i64 %478, i64 262144)
-  %480 = call i64 @llvm.umin.i64(i64 %479, i64 67108864)
-  store i64 %480, ptr @kat_gc_thresh_bytes, align 8
-  %481 = icmp sgt i64 %351, 4194303
-  %482 = shl nsw i64 %477, 2
-  %483 = icmp slt i64 %482, %351
-  %484 = select i1 %481, i1 %483, i1 false
-  br i1 %484, label %485, label %498
-
-485:                                              ; preds = %476
-  %486 = load i64, ptr @kat_gc_collect_impl.scratch_cap, align 8
-  %487 = icmp sgt i64 %486, 16383
-  br i1 %487, label %488, label %497
-
-488:                                              ; preds = %485
-  %489 = load i64, ptr @kat_gc_live_n, align 8
-  %490 = shl nsw i64 %489, 3
-  %491 = icmp slt i64 %490, %486
-  br i1 %491, label %492, label %497
-
-492:                                              ; preds = %488
-  %493 = load ptr, ptr @kat_gc_collect_impl.sorted, align 8
-  call void @free(ptr %493)
-  %494 = load ptr, ptr @kat_gc_collect_impl.work, align 8
-  call void @free(ptr %494)
-  %495 = load ptr, ptr @kat_gc_collect_impl.sizes, align 8
-  call void @free(ptr %495)
-  %496 = load ptr, ptr @kat_gc_sort_aux, align 8
-  call void @free(ptr %496)
-  store ptr null, ptr @kat_gc_collect_impl.sorted, align 8
-  store ptr null, ptr @kat_gc_collect_impl.work, align 8
-  store ptr null, ptr @kat_gc_collect_impl.sizes, align 8
-  store ptr null, ptr @kat_gc_sort_aux, align 8
-  store i64 0, ptr @kat_gc_collect_impl.scratch_cap, align 8
-  store i64 0, ptr @kat_gc_sort_aux_cap, align 8
-  br label %497
-
-497:                                              ; preds = %492, %488, %485
-  call fastcc void @kat_gc_trim_heap()
-  br label %498
-
-498:                                              ; preds = %497, %476
-  br label %499
-
-499:                                              ; preds = %498, %204
-  %500 = phi i64 [ %350, %498 ], [ 0, %204 ]
-  %501 = icmp sgt i32 %147, 0
-  br i1 %501, label %502, label %504
-
-502:                                              ; preds = %499
-  %503 = zext nneg i32 %147 to i64
-  br label %505
-
-504:                                              ; preds = %505, %499
-  call void @free(ptr %148)
-  store i1 false, ptr @kat_gc_collecting, align 8
-  br i1 %19, label %515, label %513
-
-505:                                              ; preds = %502, %505
-  %506 = phi i64 [ 0, %502 ], [ %511, %505 ]
-  %507 = getelementptr inbounds nuw [8 x i8], ptr %150, i64 %506
-  %508 = load ptr, ptr %507, align 8
-  %509 = getelementptr inbounds nuw i8, ptr %508, i64 1296
-  %510 = call i32 @sem_post(ptr %509)
-  %511 = add nuw nsw i64 %506, 1
-  %512 = icmp eq i64 %511, %503
-  br i1 %512, label %504, label %505
-
-513:                                              ; preds = %504
-  %514 = getelementptr inbounds nuw i8, ptr %18, i64 16
-  store i32 1, ptr %514, align 8
-  br label %515
-
-515:                                              ; preds = %513, %504
-  %516 = call i32 @pthread_cond_broadcast(ptr @kat_gc_reg_cond)
-  %517 = call i32 @pthread_mutex_unlock(ptr @kat_gc_reg_mu)
-  %518 = call i32 @pthread_mutex_unlock(ptr @kat_gc_mu)
-  %519 = call i32 @pthread_mutex_unlock(ptr @kat_gc_collect_mu)
-  %520 = call i32 @clock_gettime(i32 1, ptr %2)
-  %521 = load i64, ptr %2, align 8
-  %522 = sitofp i64 %521 to double
-  %523 = getelementptr inbounds nuw i8, ptr %2, i64 8
-  %524 = load i64, ptr %523, align 8
-  %525 = sitofp i64 %524 to double
-  %526 = fdiv double %525, 1.000000e+06
-  %527 = call double @llvm.fmuladd.f64(double %522, double 1.000000e+03, double %526)
-  %528 = fsub double %527, %42
-  %529 = load i64, ptr @kat_gc_collections_n, align 8
-  %530 = add nsw i64 %529, 1
-  store i64 %530, ptr @kat_gc_collections_n, align 8
-  %531 = load double, ptr @kat_gc_pause_total, align 8
-  %532 = fadd double %531, %528
-  store double %532, ptr @kat_gc_pause_total, align 8
-  %533 = load double, ptr @kat_gc_pause_max, align 8
-  %534 = fcmp ogt double %528, %533
-  br i1 %534, label %535, label %536
-
-535:                                              ; preds = %515
-  store double %528, ptr @kat_gc_pause_max, align 8
-  br label %536
-
-536:                                              ; preds = %535, %515
-  br label %537
-
-537:                                              ; preds = %29, %536, %20, %1
-  %538 = phi i64 [ 0, %1 ], [ 0, %20 ], [ %500, %536 ], [ 0, %29 ]
-  ret i64 %538
-}
-
-define ptr @kat_gc_malloc(i64 %0) {
-  %2 = icmp slt i64 %0, 0
-  br i1 %2, label %230, label %3
-
-3:                                                ; preds = %1
-  %4 = load i64, ptr @kat_gc_strict, align 8
-  %5 = icmp eq i64 %4, 0
-  br i1 %5, label %6, label %18
-
-6:                                                ; preds = %3
-  %7 = load i1, ptr @kat_gc_stress, align 8
-  br i1 %7, label %16, label %8
-
-8:                                                ; preds = %6
-  %9 = load i64, ptr @kat_gc_since_n, align 8
-  %10 = load i64, ptr @kat_gc_thresh_n, align 8
-  %11 = icmp slt i64 %9, %10
-  br i1 %11, label %12, label %16
-
-12:                                               ; preds = %8
-  %13 = load i64, ptr @kat_gc_since_bytes, align 8
-  %14 = load i64, ptr @kat_gc_thresh_bytes, align 8
-  %15 = icmp slt i64 %13, %14
-  br i1 %15, label %18, label %16
-
-16:                                               ; preds = %12, %8, %6
-  %17 = tail call fastcc i64 @kat_gc_collect_impl(i64 0)
-  br label %18
-
-18:                                               ; preds = %16, %12, %3
-  %19 = icmp sgt i64 %0, 1008
-  br i1 %19, label %25, label %20
-
-20:                                               ; preds = %18
-  %21 = tail call i64 @llvm.smax.i64(i64 %0, i64 1)
-  %22 = add nuw nsw i64 %21, 15
-  %23 = lshr i64 %22, 4
-  %24 = trunc nuw nsw i64 %23 to i32
-  br label %25
-
-25:                                               ; preds = %18, %20
-  %26 = phi i32 [ %24, %20 ], [ -1, %18 ]
-  %27 = icmp sgt i32 %26, -1
-  br i1 %27, label %28, label %134
-
-28:                                               ; preds = %25
-  %29 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %30 = icmp eq i32 %29, 0
-  br i1 %30, label %33, label %31
-
-31:                                               ; preds = %28
-  %32 = tail call i32 @pthread_mutex_lock(ptr @kat_gc_mu)
-  br label %33
-
-33:                                               ; preds = %28, %31
-  %34 = zext nneg i32 %26 to i64
-  %35 = getelementptr inbounds nuw [8 x i8], ptr @kat_gc_fl, i64 %34
-  %36 = load ptr, ptr %35, align 8
-  %37 = icmp eq ptr %36, null
-  br i1 %37, label %46, label %38
-
-38:                                               ; preds = %33
-  %39 = load i64, ptr %36, align 8
-  %40 = inttoptr i64 %39 to ptr
-  store ptr %40, ptr %35, align 8
-  %41 = add nuw nsw i32 %26, 1
-  %42 = zext nneg i32 %41 to i64
-  %43 = shl nuw nsw i64 %42, 4
-  %44 = load i64, ptr @kat_gc_fl_bytes, align 8
-  %45 = sub nsw i64 %44, %43
-  store i64 %45, ptr @kat_gc_fl_bytes, align 8
-  br label %134
-
-46:                                               ; preds = %33
-  %47 = add nuw nsw i32 %26, 1
-  %48 = zext nneg i32 %47 to i64
-  %49 = shl nuw nsw i64 %48, 4
-  %50 = load i64, ptr @kat_gc_slab_cur, align 8
-  %51 = icmp sgt i64 %50, -1
-  %52 = load i64, ptr @kat_gc_slabs_n, align 8
-  %53 = icmp slt i64 %50, %52
-  %54 = select i1 %51, i1 %53, i1 false
-  br i1 %54, label %55, label %62
-
-55:                                               ; preds = %46
-  %56 = load ptr, ptr @kat_gc_slabs, align 8
-  %57 = getelementptr inbounds nuw [24 x i8], ptr %56, i64 %50
-  %58 = getelementptr inbounds nuw i8, ptr %57, i64 8
-  %59 = load i64, ptr %58, align 8
-  %60 = add nsw i64 %59, %49
-  %61 = icmp sgt i64 %60, 65536
-  br i1 %61, label %62, label %117
-
-62:                                               ; preds = %55, %46
-  %63 = load i1, ptr @kat_gc_slab_no_recycle, align 8
-  %64 = icmp sgt i64 %52, 0
-  %65 = load ptr, ptr @kat_gc_slabs, align 8
-  %66 = load i64, ptr @kat_gc_slab_bytes, align 8
-  %67 = icmp slt i64 %66, 8323073
-  br label %68
-
-68:                                               ; preds = %88, %62
-  %69 = phi i64 [ -1, %62 ], [ %84, %88 ]
-  %70 = phi i32 [ 0, %62 ], [ %89, %88 ]
-  %71 = phi i1 [ %63, %62 ], [ true, %88 ]
-  br i1 %64, label %72, label %83
-
-72:                                               ; preds = %68, %80
-  %73 = phi i64 [ %81, %80 ], [ 0, %68 ]
-  %74 = getelementptr inbounds nuw [24 x i8], ptr %65, i64 %73
-  %75 = getelementptr inbounds nuw i8, ptr %74, i64 16
-  %76 = load i64, ptr %75, align 8
-  %77 = icmp eq i64 %76, 0
-  br i1 %77, label %80, label %78
-
-78:                                               ; preds = %72
-  %79 = getelementptr inbounds nuw i8, ptr %74, i64 8
-  tail call void @llvm.memset.p0.i64(ptr align 8 dereferenceable(16) %79, i8 0, i64 16, i1 false)
-  br label %83
-
-80:                                               ; preds = %72
-  %81 = add nuw nsw i64 %73, 1
-  %82 = icmp eq i64 %81, %52
-  br i1 %82, label %83, label %72
-
-83:                                               ; preds = %80, %78, %68
-  %84 = phi i64 [ %73, %78 ], [ %69, %68 ], [ %69, %80 ]
-  %85 = icmp sgt i64 %84, -1
-  %86 = select i1 %85, i1 true, i1 %67
-  %87 = select i1 %86, i1 true, i1 %71
-  br i1 %87, label %91, label %88
-
-88:                                               ; preds = %83
-  tail call fastcc void @kat_gc_slab_audit()
-  store i1 true, ptr @kat_gc_slab_no_recycle, align 8
-  %89 = add nuw nsw i32 %70, 1
-  %90 = icmp eq i32 %70, 0
-  br i1 %90, label %68, label %91
-
-91:                                               ; preds = %88, %83
-  %92 = icmp slt i64 %84, 0
-  br i1 %92, label %93, label %115
-
-93:                                               ; preds = %91
-  %94 = icmp sgt i64 %66, 8323072
-  br i1 %94, label %126, label %95
-
-95:                                               ; preds = %93
-  %96 = load i64, ptr @kat_gc_slabs_cap, align 8
-  %97 = icmp eq i64 %52, %96
-  br i1 %97, label %98, label %106
-
-98:                                               ; preds = %95
-  %99 = icmp eq i64 %96, 0
-  %100 = shl nsw i64 %96, 1
-  %101 = select i1 %99, i64 16, i64 %100
-  %102 = mul i64 %101, 24
-  %103 = tail call ptr @realloc(ptr %65, i64 %102)
-  %104 = icmp eq ptr %103, null
-  br i1 %104, label %126, label %105
-
-105:                                              ; preds = %98
-  store ptr %103, ptr @kat_gc_slabs, align 8
-  store i64 %101, ptr @kat_gc_slabs_cap, align 8
-  br label %106
-
-106:                                              ; preds = %105, %95
-  %107 = tail call dereferenceable_or_null(65536) ptr @malloc(i64 65536)
-  %108 = icmp eq ptr %107, null
-  br i1 %108, label %126, label %109
-
-109:                                              ; preds = %106
-  %110 = add nsw i64 %52, 1
-  store i64 %110, ptr @kat_gc_slabs_n, align 8
-  %111 = load ptr, ptr @kat_gc_slabs, align 8
-  %112 = getelementptr inbounds [24 x i8], ptr %111, i64 %52
-  store ptr %107, ptr %112, align 8
-  %113 = getelementptr inbounds nuw i8, ptr %112, i64 8
-  %114 = add nsw i64 %66, 65536
-  tail call void @llvm.memset.p0.i64(ptr align 8 dereferenceable(16) %113, i8 0, i64 16, i1 false)
-  store i64 %114, ptr @kat_gc_slab_bytes, align 8
-  br label %115
-
-115:                                              ; preds = %109, %91
-  %116 = phi i64 [ %52, %109 ], [ %84, %91 ]
-  store i64 %116, ptr @kat_gc_slab_cur, align 8
-  br label %117
-
-117:                                              ; preds = %115, %55
-  %118 = phi i64 [ %116, %115 ], [ %50, %55 ]
-  %119 = load ptr, ptr @kat_gc_slabs, align 8
-  %120 = getelementptr inbounds [24 x i8], ptr %119, i64 %118
-  %121 = load ptr, ptr %120, align 8
-  %122 = getelementptr inbounds nuw i8, ptr %120, i64 8
-  %123 = load i64, ptr %122, align 8
-  %124 = getelementptr inbounds i8, ptr %121, i64 %123
-  %125 = add nsw i64 %123, %49
-  store i64 %125, ptr %122, align 8
-  br label %126
-
-126:                                              ; preds = %93, %98, %106, %117
-  %127 = phi ptr [ null, %106 ], [ %124, %117 ], [ null, %98 ], [ null, %93 ]
-  %128 = icmp eq ptr %127, null
-  br i1 %128, label %129, label %134
-
-129:                                              ; preds = %126
-  %130 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %131 = icmp eq i32 %130, 0
-  br i1 %131, label %134, label %132
-
-132:                                              ; preds = %129
-  %133 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_mu)
-  br label %134
-
-134:                                              ; preds = %132, %129, %38, %126, %25
-  %135 = phi ptr [ %36, %38 ], [ %127, %126 ], [ null, %25 ], [ null, %129 ], [ null, %132 ]
-  %136 = phi i1 [ false, %38 ], [ false, %126 ], [ true, %25 ], [ true, %129 ], [ true, %132 ]
-  %137 = icmp eq ptr %135, null
-  br i1 %137, label %138, label %150
-
-138:                                              ; preds = %134
-  br i1 %27, label %139, label %143
-
-139:                                              ; preds = %138
-  %140 = add nuw nsw i32 %26, 1
-  %141 = zext nneg i32 %140 to i64
-  %142 = shl nuw nsw i64 %141, 4
-  br label %146
-
-143:                                              ; preds = %138
-  %144 = tail call i64 @llvm.umax.i64(i64 %0, i64 1)
-  %145 = add nuw i64 %144, 16
-  br label %146
-
-146:                                              ; preds = %143, %139
-  %147 = phi i64 [ %142, %139 ], [ %145, %143 ]
-  %148 = tail call ptr @malloc(i64 %147)
-  %149 = icmp eq ptr %148, null
-  br i1 %149, label %230, label %150
-
-150:                                              ; preds = %146, %134
-  %151 = phi ptr [ %135, %134 ], [ %148, %146 ]
-  store i64 %0, ptr %151, align 8
-  %152 = load i64, ptr @kat_gc_strict, align 8
-  %153 = icmp ne i64 %152, 0
-  %154 = zext i1 %153 to i64
-  %155 = getelementptr inbounds nuw i8, ptr %151, i64 8
-  store i64 %154, ptr %155, align 8
-  br i1 %136, label %156, label %161
-
-156:                                              ; preds = %150
-  %157 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %158 = icmp eq i32 %157, 0
-  br i1 %158, label %161, label %159
-
-159:                                              ; preds = %156
-  %160 = tail call i32 @pthread_mutex_lock(ptr @kat_gc_mu)
-  br label %161
-
-161:                                              ; preds = %159, %156, %150
-  %162 = tail call fastcc i32 @kat_gc_insert(ptr %151)
-  %163 = icmp eq i32 %162, 0
-  br i1 %163, label %164, label %215
-
-164:                                              ; preds = %161
-  %165 = load i64, ptr %151, align 8
-  %166 = icmp sgt i64 %165, 1008
-  br i1 %166, label %172, label %167
-
-167:                                              ; preds = %164
-  %168 = tail call i64 @llvm.smax.i64(i64 %165, i64 1)
-  %169 = add nuw nsw i64 %168, 15
-  %170 = lshr i64 %169, 4
-  %171 = trunc nuw nsw i64 %170 to i32
-  br label %172
-
-172:                                              ; preds = %167, %164
-  %173 = phi i32 [ %171, %167 ], [ -1, %164 ]
-  %174 = icmp slt i32 %173, 0
-  br i1 %174, label %182, label %175
-
-175:                                              ; preds = %172
-  %176 = load i64, ptr @kat_gc_fl_bytes, align 8
-  %177 = add nuw nsw i32 %173, 1
-  %178 = zext nneg i32 %177 to i64
-  %179 = shl nuw nsw i64 %178, 4
-  %180 = add nsw i64 %176, %179
-  %181 = icmp sgt i64 %180, 1048576
-  br i1 %181, label %182, label %205
-
-182:                                              ; preds = %175, %172
-  %183 = ptrtoint ptr %151 to i64
-  %184 = load i64, ptr @kat_gc_slabs_n, align 8
-  %185 = icmp sgt i64 %184, 0
-  br i1 %185, label %186, label %204
-
-186:                                              ; preds = %182
-  %187 = load ptr, ptr @kat_gc_slabs, align 8
-  br label %191
-
-188:                                              ; preds = %191
-  %189 = add nuw nsw i64 %193, 1
-  %190 = icmp eq i64 %189, %184
-  br i1 %190, label %200, label %191
-
-191:                                              ; preds = %188, %186
-  %192 = phi i64 [ undef, %186 ], [ %199, %188 ]
-  %193 = phi i64 [ 0, %186 ], [ %189, %188 ]
-  %194 = getelementptr inbounds nuw [24 x i8], ptr %187, i64 %193
-  %195 = load ptr, ptr %194, align 8
-  %196 = ptrtoint ptr %195 to i64
-  %197 = sub i64 %183, %196
-  %198 = icmp ugt i64 %197, 65535
-  %199 = select i1 %198, i64 %192, i64 %193
-  br i1 %198, label %188, label %200
-
-200:                                              ; preds = %191, %188
-  %201 = phi i64 [ %199, %191 ], [ -1, %188 ]
-  %202 = icmp sgt i64 %201, -1
-  br i1 %202, label %203, label %204
-
-203:                                              ; preds = %200
-  store i1 false, ptr @kat_gc_slab_no_recycle, align 8
-  br label %210
-
-204:                                              ; preds = %200, %182
-  tail call void @free(ptr %151)
-  br label %210
-
-205:                                              ; preds = %175
-  %206 = zext nneg i32 %173 to i64
-  %207 = getelementptr inbounds nuw [8 x i8], ptr @kat_gc_fl, i64 %206
-  %208 = load ptr, ptr %207, align 8
-  %209 = ptrtoint ptr %208 to i64
-  store i64 %209, ptr %151, align 8
-  store ptr %151, ptr %207, align 8
-  store i64 %180, ptr @kat_gc_fl_bytes, align 8
-  br label %210
-
-210:                                              ; preds = %203, %204, %205
-  %211 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %212 = icmp eq i32 %211, 0
-  br i1 %212, label %230, label %213
-
-213:                                              ; preds = %210
-  %214 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_mu)
-  br label %230
-
-215:                                              ; preds = %161
-  %216 = load i64, ptr @kat_gc_live_n, align 8
-  %217 = add nsw i64 %216, 1
-  store i64 %217, ptr @kat_gc_live_n, align 8
-  %218 = load i64, ptr @kat_gc_live_bytes, align 8
-  %219 = add nsw i64 %218, %0
-  store i64 %219, ptr @kat_gc_live_bytes, align 8
-  %220 = load i64, ptr @kat_gc_since_n, align 8
-  %221 = add nsw i64 %220, 1
-  store i64 %221, ptr @kat_gc_since_n, align 8
-  %222 = load i64, ptr @kat_gc_since_bytes, align 8
-  %223 = add nsw i64 %222, %0
-  store i64 %223, ptr @kat_gc_since_bytes, align 8
-  %224 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %225 = icmp eq i32 %224, 0
-  br i1 %225, label %228, label %226
-
-226:                                              ; preds = %215
-  %227 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_mu)
-  br label %228
-
-228:                                              ; preds = %215, %226
-  %229 = getelementptr inbounds nuw i8, ptr %151, i64 16
-  br label %230
-
-230:                                              ; preds = %213, %210, %228, %146, %1
-  %231 = phi ptr [ null, %1 ], [ %229, %228 ], [ null, %146 ], [ null, %210 ], [ null, %213 ]
-  ret ptr %231
-}
-
-define internal fastcc i32 @kat_gc_insert(ptr %0) unnamed_addr {
-  %2 = load i64, ptr @kat_gc_live_n, align 8
-  %3 = load i64, ptr @kat_gc_tombs, align 8
-  %4 = add nsw i64 %3, %2
-  %5 = mul i64 %4, 10
-  %6 = add i64 %5, 10
-  %7 = load i64, ptr @kat_gc_cap, align 8
-  %8 = mul nsw i64 %7, 7
-  %9 = icmp sgt i64 %6, %8
-  br i1 %9, label %10, label %52
-
-10:                                               ; preds = %1
-  %11 = icmp eq i64 %7, 0
-  %12 = shl nsw i64 %7, 1
-  %13 = select i1 %11, i64 1024, i64 %12
-  br i1 %11, label %19, label %14
-
-14:                                               ; preds = %10
-  %15 = mul nsw i64 %2, 10
-  %16 = mul nsw i64 %7, 3
-  %17 = icmp sgt i64 %15, %16
-  %18 = select i1 %17, i64 %13, i64 %7
-  br label %19
-
-19:                                               ; preds = %14, %10
-  %20 = phi i64 [ %13, %10 ], [ %18, %14 ]
-  %21 = tail call ptr @calloc(i64 %20, i64 8)
-  %22 = icmp eq ptr %21, null
-  br i1 %22, label %52, label %23
-
-23:                                               ; preds = %19
-  %24 = icmp sgt i64 %7, 0
-  br i1 %24, label %25, label %28
-
-25:                                               ; preds = %23
-  %26 = load ptr, ptr @kat_gc_slots, align 8
-  %27 = add nsw i64 %20, -1
-  br label %30
-
-28:                                               ; preds = %49, %23
-  %29 = load ptr, ptr @kat_gc_slots, align 8
-  tail call void @free(ptr %29)
-  store ptr %21, ptr @kat_gc_slots, align 8
-  store i64 %20, ptr @kat_gc_cap, align 8
-  store i64 0, ptr @kat_gc_tombs, align 8
-  br label %52
-
-30:                                               ; preds = %49, %25
-  %31 = phi i64 [ 0, %25 ], [ %50, %49 ]
-  %32 = getelementptr inbounds nuw [8 x i8], ptr %26, i64 %31
-  %33 = load ptr, ptr %32, align 8
-  %34 = icmp ult ptr %33, inttoptr (i64 2 to ptr)
-  br i1 %34, label %49, label %35
-
-35:                                               ; preds = %30
-  %36 = ptrtoint ptr %33 to i64
-  %37 = lshr i64 %36, 4
-  %38 = mul i64 %37, -7046029254386353131
-  %39 = lshr i64 %38, 32
-  br label %40
-
-40:                                               ; preds = %40, %35
-  %41 = phi i64 [ %39, %35 ], [ %46, %40 ]
-  %42 = and i64 %41, %27
-  %43 = getelementptr inbounds nuw [8 x i8], ptr %21, i64 %42
-  %44 = load ptr, ptr %43, align 8
-  %45 = icmp eq ptr %44, null
-  %46 = add i64 %42, 1
-  br i1 %45, label %47, label %40
-
-47:                                               ; preds = %40
-  %48 = getelementptr inbounds nuw [8 x i8], ptr %21, i64 %42
-  store ptr %33, ptr %48, align 8
-  br label %49
-
-49:                                               ; preds = %47, %30
-  %50 = add nuw nsw i64 %31, 1
-  %51 = icmp eq i64 %50, %7
-  br i1 %51, label %28, label %30
-
-52:                                               ; preds = %28, %19, %1
-  %53 = load i64, ptr @kat_gc_cap, align 8
-  %54 = icmp eq i64 %53, 0
-  br i1 %54, label %88, label %55
-
-55:                                               ; preds = %52
-  %56 = add nsw i64 %53, -1
-  %57 = icmp sgt i64 %53, 0
-  br i1 %57, label %58, label %88
-
-58:                                               ; preds = %55
-  %59 = load i64, ptr @kat_gc_tombs, align 8
-  %60 = ptrtoint ptr %0 to i64
-  %61 = lshr i64 %60, 4
-  %62 = mul i64 %61, -7046029254386353131
-  %63 = lshr i64 %62, 32
-  %64 = and i64 %56, %63
-  %65 = load ptr, ptr @kat_gc_slots, align 8
-  br label %69
-
-66:                                               ; preds = %85
-  %67 = add nuw nsw i64 %70, 1
-  %68 = icmp eq i64 %67, %53
-  br i1 %68, label %88, label %69
-
-69:                                               ; preds = %58, %66
-  %70 = phi i64 [ 0, %58 ], [ %67, %66 ]
-  %71 = phi i64 [ %64, %58 ], [ %87, %66 ]
-  %72 = phi i64 [ %59, %58 ], [ %86, %66 ]
-  %73 = getelementptr inbounds nuw [8 x i8], ptr %65, i64 %71
-  %74 = load ptr, ptr %73, align 8
-  %75 = icmp ult ptr %74, inttoptr (i64 2 to ptr)
-  br i1 %75, label %76, label %82
-
-76:                                               ; preds = %69
-  %77 = icmp eq ptr %74, inttoptr (i64 1 to ptr)
-  br i1 %77, label %78, label %80
-
-78:                                               ; preds = %76
-  %79 = add nsw i64 %72, -1
-  store i64 %79, ptr @kat_gc_tombs, align 8
-  br label %80
-
-80:                                               ; preds = %78, %76
-  %81 = phi i64 [ %79, %78 ], [ %72, %76 ]
-  store ptr %0, ptr %73, align 8
-  br label %85
-
-82:                                               ; preds = %69
-  %83 = add i64 %71, 1
-  %84 = and i64 %83, %56
-  br label %85
-
-85:                                               ; preds = %82, %80
-  %86 = phi i64 [ %81, %80 ], [ %72, %82 ]
-  %87 = phi i64 [ %71, %80 ], [ %84, %82 ]
-  br i1 %75, label %88, label %66
-
-88:                                               ; preds = %85, %66, %55, %52
-  %89 = phi i32 [ 0, %52 ], [ 0, %55 ], [ 0, %66 ], [ 1, %85 ]
-  ret i32 %89
-}
-
-define void @kat_gc_free(ptr %0) {
-  tail call fastcc void @kat_gc_release(ptr %0)
-  ret void
-}
-
-define internal fastcc void @kat_gc_release(ptr %0) unnamed_addr {
-  %2 = icmp ne ptr %0, null
-  %3 = load i64, ptr @kat_gc_strict, align 8
-  %4 = icmp ne i64 %3, 0
-  %5 = select i1 %2, i1 %4, i1 false
-  br i1 %5, label %6, label %122
-
-6:                                                ; preds = %1
-  %7 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %8 = icmp eq i32 %7, 0
-  br i1 %8, label %11, label %9
-
-9:                                                ; preds = %6
-  %10 = tail call i32 @pthread_mutex_lock(ptr @kat_gc_mu)
-  br label %11
-
-11:                                               ; preds = %6, %9
-  %12 = load i64, ptr @kat_gc_cap, align 8
-  %13 = icmp eq i64 %12, 0
-  br i1 %13, label %46, label %14
-
-14:                                               ; preds = %11
-  %15 = getelementptr inbounds i8, ptr %0, i64 -16
-  %16 = add nsw i64 %12, -1
-  %17 = icmp sgt i64 %12, 0
-  br i1 %17, label %18, label %46
-
-18:                                               ; preds = %14
-  %19 = ptrtoint ptr %15 to i64
-  %20 = lshr i64 %19, 4
-  %21 = mul i64 %20, -7046029254386353131
-  %22 = lshr i64 %21, 32
-  %23 = and i64 %16, %22
-  %24 = load ptr, ptr @kat_gc_slots, align 8
-  br label %28
-
-25:                                               ; preds = %41
-  %26 = add nuw nsw i64 %31, 1
-  %27 = icmp eq i64 %26, %12
-  br i1 %27, label %46, label %28
-
-28:                                               ; preds = %25, %18
-  %29 = phi i64 [ undef, %18 ], [ %42, %25 ]
-  %30 = phi ptr [ undef, %18 ], [ %45, %25 ]
-  %31 = phi i64 [ 0, %18 ], [ %26, %25 ]
-  %32 = phi i64 [ %23, %18 ], [ %43, %25 ]
-  %33 = getelementptr inbounds nuw [8 x i8], ptr %24, i64 %32
-  %34 = load ptr, ptr %33, align 8
-  %35 = icmp eq ptr %34, null
-  br i1 %35, label %41, label %36
-
-36:                                               ; preds = %28
-  %37 = icmp eq ptr %34, %15
-  br i1 %37, label %41, label %38
-
-38:                                               ; preds = %36
-  %39 = add i64 %32, 1
-  %40 = and i64 %39, %16
-  br label %41
-
-41:                                               ; preds = %36, %38, %28
-  %42 = phi i64 [ %29, %28 ], [ %29, %38 ], [ %32, %36 ]
-  %43 = phi i64 [ %32, %28 ], [ %40, %38 ], [ %32, %36 ]
-  %44 = phi i1 [ false, %28 ], [ true, %38 ], [ false, %36 ]
-  %45 = phi ptr [ null, %28 ], [ %30, %38 ], [ %34, %36 ]
-  br i1 %44, label %25, label %46
-
-46:                                               ; preds = %25, %41, %11, %14
-  %47 = phi i64 [ undef, %14 ], [ undef, %11 ], [ %42, %41 ], [ %42, %25 ]
-  %48 = phi ptr [ null, %14 ], [ null, %11 ], [ null, %25 ], [ %45, %41 ]
-  %49 = icmp eq ptr %48, null
-  br i1 %49, label %109, label %50
-
-50:                                               ; preds = %46
-  %51 = getelementptr inbounds nuw i8, ptr %48, i64 8
-  %52 = load i64, ptr %51, align 8
-  %53 = add nsw i64 %52, -1
-  store i64 %53, ptr %51, align 8
-  %54 = icmp slt i64 %52, 2
-  br i1 %54, label %55, label %109
-
-55:                                               ; preds = %50
-  %56 = load i64, ptr @kat_gc_drops_n, align 8
-  %57 = icmp eq i64 %56, 0
-  br i1 %57, label %98, label %58
-
-58:                                               ; preds = %55
-  %59 = load i64, ptr @kat_gc_drops_cap, align 8
-  %60 = add nsw i64 %59, -1
-  %61 = icmp sgt i64 %59, 0
-  br i1 %61, label %62, label %98
-
-62:                                               ; preds = %58
-  %63 = load i64, ptr @kat_gc_drops_tombs, align 8
-  %64 = ptrtoint ptr %0 to i64
-  %65 = lshr i64 %64, 4
-  %66 = mul i64 %65, -7046029254386353131
-  %67 = lshr i64 %66, 32
-  %68 = and i64 %60, %67
-  %69 = load ptr, ptr @kat_gc_drops, align 8
-  br label %73
-
-70:                                               ; preds = %92
-  %71 = add nuw nsw i64 %76, 1
-  %72 = icmp eq i64 %71, %59
-  br i1 %72, label %98, label %73
-
-73:                                               ; preds = %70, %62
-  %74 = phi ptr [ undef, %62 ], [ %97, %70 ]
-  %75 = phi i64 [ %68, %62 ], [ %96, %70 ]
-  %76 = phi i64 [ 0, %62 ], [ %71, %70 ]
-  %77 = phi i64 [ %56, %62 ], [ %94, %70 ]
-  %78 = phi i64 [ %63, %62 ], [ %93, %70 ]
-  %79 = getelementptr inbounds nuw [16 x i8], ptr %69, i64 %75
-  %80 = load ptr, ptr %79, align 8
-  %81 = icmp eq ptr %80, null
-  br i1 %81, label %92, label %82
-
-82:                                               ; preds = %73
-  %83 = icmp eq ptr %80, %0
-  br i1 %83, label %84, label %89
-
-84:                                               ; preds = %82
-  %85 = getelementptr inbounds nuw i8, ptr %79, i64 8
-  %86 = load ptr, ptr %85, align 8
-  store ptr inttoptr (i64 1 to ptr), ptr %79, align 8
-  store ptr null, ptr %85, align 8
-  %87 = add nsw i64 %77, -1
-  store i64 %87, ptr @kat_gc_drops_n, align 8
-  %88 = add nsw i64 %78, 1
-  store i64 %88, ptr @kat_gc_drops_tombs, align 8
-  br label %92
-
-89:                                               ; preds = %82
-  %90 = add i64 %75, 1
-  %91 = and i64 %90, %60
-  br label %92
-
-92:                                               ; preds = %89, %84, %73
-  %93 = phi i64 [ %88, %84 ], [ %78, %89 ], [ %78, %73 ]
-  %94 = phi i64 [ %87, %84 ], [ %77, %89 ], [ %77, %73 ]
-  %95 = phi i1 [ false, %84 ], [ true, %89 ], [ false, %73 ]
-  %96 = phi i64 [ %75, %84 ], [ %91, %89 ], [ %75, %73 ]
-  %97 = phi ptr [ %86, %84 ], [ %74, %89 ], [ null, %73 ]
-  br i1 %95, label %70, label %98
-
-98:                                               ; preds = %70, %92, %55, %58
-  %99 = phi ptr [ null, %55 ], [ null, %58 ], [ %97, %92 ], [ null, %70 ]
-  %100 = load ptr, ptr @kat_gc_slots, align 8
-  %101 = getelementptr inbounds nuw [8 x i8], ptr %100, i64 %47
-  store ptr inttoptr (i64 1 to ptr), ptr %101, align 8
-  %102 = load i64, ptr @kat_gc_tombs, align 8
-  %103 = add nsw i64 %102, 1
-  store i64 %103, ptr @kat_gc_tombs, align 8
-  %104 = load i64, ptr @kat_gc_live_n, align 8
-  %105 = add nsw i64 %104, -1
-  store i64 %105, ptr @kat_gc_live_n, align 8
-  %106 = load i64, ptr %48, align 8
-  %107 = load i64, ptr @kat_gc_live_bytes, align 8
-  %108 = sub nsw i64 %107, %106
-  store i64 %108, ptr @kat_gc_live_bytes, align 8
-  br label %109
-
-109:                                              ; preds = %98, %50, %46
-  %110 = phi ptr [ %48, %98 ], [ null, %50 ], [ null, %46 ]
-  %111 = phi ptr [ %99, %98 ], [ null, %50 ], [ null, %46 ]
-  %112 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %113 = icmp eq i32 %112, 0
-  br i1 %113, label %116, label %114
-
-114:                                              ; preds = %109
-  %115 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_mu)
-  br label %116
-
-116:                                              ; preds = %109, %114
-  %117 = icmp eq ptr %110, null
-  br i1 %117, label %122, label %118
-
-118:                                              ; preds = %116
-  %119 = icmp eq ptr %111, null
-  br i1 %119, label %121, label %120
-
-120:                                              ; preds = %118
-  tail call void %111(ptr %0)
-  br label %121
-
-121:                                              ; preds = %120, %118
-  tail call fastcc void @kat_gc_fl_push(ptr %110)
-  br label %122
-
-122:                                              ; preds = %116, %121, %1
-  ret void
-}
-
-define void @kat_gc_free_buf(ptr %0) {
-  %2 = icmp eq ptr %0, null
-  br i1 %2, label %114, label %3
-
-3:                                                ; preds = %1
-  %4 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %5 = icmp eq i32 %4, 0
-  br i1 %5, label %8, label %6
-
-6:                                                ; preds = %3
-  %7 = tail call i32 @pthread_mutex_lock(ptr @kat_gc_mu)
-  br label %8
-
-8:                                                ; preds = %3, %6
-  %9 = load i64, ptr @kat_gc_cap, align 8
-  %10 = icmp eq i64 %9, 0
-  br i1 %10, label %43, label %11
-
-11:                                               ; preds = %8
-  %12 = getelementptr inbounds i8, ptr %0, i64 -16
-  %13 = add nsw i64 %9, -1
-  %14 = icmp sgt i64 %9, 0
-  br i1 %14, label %15, label %43
-
-15:                                               ; preds = %11
-  %16 = ptrtoint ptr %12 to i64
-  %17 = lshr i64 %16, 4
-  %18 = mul i64 %17, -7046029254386353131
-  %19 = lshr i64 %18, 32
-  %20 = and i64 %13, %19
-  %21 = load ptr, ptr @kat_gc_slots, align 8
-  br label %25
-
-22:                                               ; preds = %38
-  %23 = add nuw nsw i64 %28, 1
-  %24 = icmp eq i64 %23, %9
-  br i1 %24, label %43, label %25
-
-25:                                               ; preds = %22, %15
-  %26 = phi i64 [ undef, %15 ], [ %39, %22 ]
-  %27 = phi ptr [ undef, %15 ], [ %42, %22 ]
-  %28 = phi i64 [ 0, %15 ], [ %23, %22 ]
-  %29 = phi i64 [ %20, %15 ], [ %40, %22 ]
-  %30 = getelementptr inbounds nuw [8 x i8], ptr %21, i64 %29
-  %31 = load ptr, ptr %30, align 8
-  %32 = icmp eq ptr %31, null
-  br i1 %32, label %38, label %33
-
-33:                                               ; preds = %25
-  %34 = icmp eq ptr %31, %12
-  br i1 %34, label %38, label %35
-
-35:                                               ; preds = %33
-  %36 = add i64 %29, 1
-  %37 = and i64 %36, %13
-  br label %38
-
-38:                                               ; preds = %33, %35, %25
-  %39 = phi i64 [ %26, %25 ], [ %26, %35 ], [ %29, %33 ]
-  %40 = phi i64 [ %29, %25 ], [ %37, %35 ], [ %29, %33 ]
-  %41 = phi i1 [ false, %25 ], [ true, %35 ], [ false, %33 ]
-  %42 = phi ptr [ null, %25 ], [ %27, %35 ], [ %31, %33 ]
-  br i1 %41, label %22, label %43
-
-43:                                               ; preds = %22, %38, %8, %11
-  %44 = phi i64 [ undef, %11 ], [ undef, %8 ], [ %39, %38 ], [ %39, %22 ]
-  %45 = phi ptr [ null, %11 ], [ null, %8 ], [ null, %22 ], [ %42, %38 ]
-  %46 = icmp eq ptr %45, null
-  br i1 %46, label %101, label %47
-
-47:                                               ; preds = %43
-  %48 = load i64, ptr @kat_gc_drops_n, align 8
-  %49 = icmp eq i64 %48, 0
-  br i1 %49, label %90, label %50
-
-50:                                               ; preds = %47
-  %51 = load i64, ptr @kat_gc_drops_cap, align 8
-  %52 = add nsw i64 %51, -1
-  %53 = icmp sgt i64 %51, 0
-  br i1 %53, label %54, label %90
-
-54:                                               ; preds = %50
-  %55 = load i64, ptr @kat_gc_drops_tombs, align 8
-  %56 = ptrtoint ptr %0 to i64
-  %57 = lshr i64 %56, 4
-  %58 = mul i64 %57, -7046029254386353131
-  %59 = lshr i64 %58, 32
-  %60 = and i64 %52, %59
-  %61 = load ptr, ptr @kat_gc_drops, align 8
-  br label %65
-
-62:                                               ; preds = %84
-  %63 = add nuw nsw i64 %68, 1
-  %64 = icmp eq i64 %63, %51
-  br i1 %64, label %90, label %65
-
-65:                                               ; preds = %62, %54
-  %66 = phi ptr [ undef, %54 ], [ %89, %62 ]
-  %67 = phi i64 [ %60, %54 ], [ %88, %62 ]
-  %68 = phi i64 [ 0, %54 ], [ %63, %62 ]
-  %69 = phi i64 [ %48, %54 ], [ %86, %62 ]
-  %70 = phi i64 [ %55, %54 ], [ %85, %62 ]
-  %71 = getelementptr inbounds nuw [16 x i8], ptr %61, i64 %67
-  %72 = load ptr, ptr %71, align 8
-  %73 = icmp eq ptr %72, null
-  br i1 %73, label %84, label %74
-
-74:                                               ; preds = %65
-  %75 = icmp eq ptr %72, %0
-  br i1 %75, label %76, label %81
-
-76:                                               ; preds = %74
-  %77 = getelementptr inbounds nuw i8, ptr %71, i64 8
-  %78 = load ptr, ptr %77, align 8
-  store ptr inttoptr (i64 1 to ptr), ptr %71, align 8
-  store ptr null, ptr %77, align 8
-  %79 = add nsw i64 %69, -1
-  store i64 %79, ptr @kat_gc_drops_n, align 8
-  %80 = add nsw i64 %70, 1
-  store i64 %80, ptr @kat_gc_drops_tombs, align 8
-  br label %84
-
-81:                                               ; preds = %74
-  %82 = add i64 %67, 1
-  %83 = and i64 %82, %52
-  br label %84
-
-84:                                               ; preds = %81, %76, %65
-  %85 = phi i64 [ %80, %76 ], [ %70, %81 ], [ %70, %65 ]
-  %86 = phi i64 [ %79, %76 ], [ %69, %81 ], [ %69, %65 ]
-  %87 = phi i1 [ false, %76 ], [ true, %81 ], [ false, %65 ]
-  %88 = phi i64 [ %67, %76 ], [ %83, %81 ], [ %67, %65 ]
-  %89 = phi ptr [ %78, %76 ], [ %66, %81 ], [ null, %65 ]
-  br i1 %87, label %62, label %90
-
-90:                                               ; preds = %62, %84, %47, %50
-  %91 = phi ptr [ null, %47 ], [ null, %50 ], [ %89, %84 ], [ null, %62 ]
-  %92 = load ptr, ptr @kat_gc_slots, align 8
-  %93 = getelementptr inbounds nuw [8 x i8], ptr %92, i64 %44
-  store ptr inttoptr (i64 1 to ptr), ptr %93, align 8
-  %94 = load i64, ptr @kat_gc_tombs, align 8
-  %95 = add nsw i64 %94, 1
-  store i64 %95, ptr @kat_gc_tombs, align 8
-  %96 = load i64, ptr @kat_gc_live_n, align 8
-  %97 = add nsw i64 %96, -1
-  store i64 %97, ptr @kat_gc_live_n, align 8
-  %98 = load i64, ptr %45, align 8
-  %99 = load i64, ptr @kat_gc_live_bytes, align 8
-  %100 = sub nsw i64 %99, %98
-  store i64 %100, ptr @kat_gc_live_bytes, align 8
-  br label %101
-
-101:                                              ; preds = %90, %43
-  %102 = phi ptr [ %45, %90 ], [ null, %43 ]
-  %103 = phi ptr [ %91, %90 ], [ null, %43 ]
-  %104 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %105 = icmp eq i32 %104, 0
-  br i1 %105, label %108, label %106
-
-106:                                              ; preds = %101
-  %107 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_mu)
-  br label %108
-
-108:                                              ; preds = %101, %106
-  %109 = icmp eq ptr %102, null
-  br i1 %109, label %114, label %110
-
-110:                                              ; preds = %108
-  %111 = icmp eq ptr %103, null
-  br i1 %111, label %113, label %112
-
-112:                                              ; preds = %110
-  tail call void %103(ptr %0)
-  br label %113
-
-113:                                              ; preds = %112, %110
-  tail call fastcc void @kat_gc_fl_push(ptr %102)
-  br label %114
-
-114:                                              ; preds = %108, %113, %1
-  ret void
-}
-
-define internal fastcc void @kat_gc_fl_push(ptr %0) unnamed_addr {
-  %2 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %3 = icmp eq i32 %2, 0
-  br i1 %3, label %6, label %4
-
-4:                                                ; preds = %1
-  %5 = tail call i32 @pthread_mutex_lock(ptr @kat_gc_mu)
-  br label %6
-
-6:                                                ; preds = %1, %4
-  %7 = load i64, ptr %0, align 8
-  %8 = icmp sgt i64 %7, 1008
-  br i1 %8, label %14, label %9
-
-9:                                                ; preds = %6
-  %10 = tail call i64 @llvm.smax.i64(i64 %7, i64 1)
-  %11 = add nuw nsw i64 %10, 15
-  %12 = lshr i64 %11, 4
-  %13 = trunc nuw nsw i64 %12 to i32
-  br label %14
-
-14:                                               ; preds = %9, %6
-  %15 = phi i32 [ %13, %9 ], [ -1, %6 ]
-  %16 = icmp slt i32 %15, 0
-  br i1 %16, label %24, label %17
-
-17:                                               ; preds = %14
-  %18 = load i64, ptr @kat_gc_fl_bytes, align 8
-  %19 = add nuw nsw i32 %15, 1
-  %20 = zext nneg i32 %19 to i64
-  %21 = shl nuw nsw i64 %20, 4
-  %22 = add nsw i64 %18, %21
-  %23 = icmp sgt i64 %22, 1048576
-  br i1 %23, label %24, label %47
-
-24:                                               ; preds = %17, %14
-  %25 = ptrtoint ptr %0 to i64
-  %26 = load i64, ptr @kat_gc_slabs_n, align 8
-  %27 = icmp sgt i64 %26, 0
-  br i1 %27, label %28, label %46
-
-28:                                               ; preds = %24
-  %29 = load ptr, ptr @kat_gc_slabs, align 8
-  br label %33
-
-30:                                               ; preds = %33
-  %31 = add nuw nsw i64 %35, 1
-  %32 = icmp eq i64 %31, %26
-  br i1 %32, label %42, label %33
-
-33:                                               ; preds = %30, %28
-  %34 = phi i64 [ undef, %28 ], [ %41, %30 ]
-  %35 = phi i64 [ 0, %28 ], [ %31, %30 ]
-  %36 = getelementptr inbounds nuw [24 x i8], ptr %29, i64 %35
-  %37 = load ptr, ptr %36, align 8
-  %38 = ptrtoint ptr %37 to i64
-  %39 = sub i64 %25, %38
-  %40 = icmp ugt i64 %39, 65535
-  %41 = select i1 %40, i64 %34, i64 %35
-  br i1 %40, label %30, label %42
-
-42:                                               ; preds = %33, %30
-  %43 = phi i64 [ %41, %33 ], [ -1, %30 ]
-  %44 = icmp sgt i64 %43, -1
-  br i1 %44, label %45, label %46
-
-45:                                               ; preds = %42
-  store i1 false, ptr @kat_gc_slab_no_recycle, align 8
-  br label %52
-
-46:                                               ; preds = %42, %24
-  tail call void @free(ptr %0)
-  br label %52
-
-47:                                               ; preds = %17
-  %48 = zext nneg i32 %15 to i64
-  %49 = getelementptr inbounds nuw [8 x i8], ptr @kat_gc_fl, i64 %48
-  %50 = load ptr, ptr %49, align 8
-  %51 = ptrtoint ptr %50 to i64
-  store i64 %51, ptr %0, align 8
-  store ptr %0, ptr %49, align 8
-  store i64 %22, ptr @kat_gc_fl_bytes, align 8
-  br label %52
-
-52:                                               ; preds = %45, %46, %47
-  %53 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %54 = icmp eq i32 %53, 0
-  br i1 %54, label %57, label %55
-
-55:                                               ; preds = %52
-  %56 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_mu)
-  br label %57
-
-57:                                               ; preds = %52, %55
-  ret void
-}
-
-define i64 @kat_gc_is_live(ptr %0) {
-  %2 = icmp eq ptr %0, null
-  br i1 %2, label %50, label %3
-
-3:                                                ; preds = %1
-  %4 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %5 = icmp eq i32 %4, 0
-  br i1 %5, label %8, label %6
-
-6:                                                ; preds = %3
-  %7 = tail call i32 @pthread_mutex_lock(ptr @kat_gc_mu)
-  br label %8
-
-8:                                                ; preds = %3, %6
-  %9 = load i64, ptr @kat_gc_cap, align 8
-  %10 = icmp eq i64 %9, 0
-  br i1 %10, label %44, label %11
-
-11:                                               ; preds = %8
-  %12 = getelementptr inbounds i8, ptr %0, i64 -16
-  %13 = add nsw i64 %9, -1
-  %14 = icmp sgt i64 %9, 0
-  br i1 %14, label %15, label %44
-
-15:                                               ; preds = %11
-  %16 = ptrtoint ptr %12 to i64
-  %17 = lshr i64 %16, 4
-  %18 = mul i64 %17, -7046029254386353131
-  %19 = lshr i64 %18, 32
-  %20 = and i64 %13, %19
-  %21 = load ptr, ptr @kat_gc_slots, align 8
-  br label %25
-
-22:                                               ; preds = %37
-  %23 = add nuw nsw i64 %27, 1
-  %24 = icmp eq i64 %23, %9
-  br i1 %24, label %41, label %25
-
-25:                                               ; preds = %22, %15
-  %26 = phi ptr [ undef, %15 ], [ %40, %22 ]
-  %27 = phi i64 [ 0, %15 ], [ %23, %22 ]
-  %28 = phi i64 [ %20, %15 ], [ %38, %22 ]
-  %29 = getelementptr inbounds nuw [8 x i8], ptr %21, i64 %28
-  %30 = load ptr, ptr %29, align 8
-  %31 = icmp eq ptr %30, null
-  br i1 %31, label %37, label %32
-
-32:                                               ; preds = %25
-  %33 = icmp eq ptr %30, %12
-  br i1 %33, label %37, label %34
-
-34:                                               ; preds = %32
-  %35 = add i64 %28, 1
-  %36 = and i64 %35, %13
-  br label %37
-
-37:                                               ; preds = %34, %32, %25
-  %38 = phi i64 [ %28, %25 ], [ %36, %34 ], [ %28, %32 ]
-  %39 = phi i1 [ false, %25 ], [ true, %34 ], [ false, %32 ]
-  %40 = phi ptr [ null, %25 ], [ %26, %34 ], [ %30, %32 ]
-  br i1 %39, label %22, label %41
-
-41:                                               ; preds = %37, %22
-  %42 = phi ptr [ %40, %37 ], [ null, %22 ]
-  %43 = icmp ne ptr %42, null
-  br label %44
-
-44:                                               ; preds = %41, %8, %11
-  %45 = phi i1 [ false, %8 ], [ false, %11 ], [ %43, %41 ]
-  %46 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %47 = icmp eq i32 %46, 0
-  br i1 %47, label %50, label %48
-
-48:                                               ; preds = %44
-  %49 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_mu)
-  br label %50
-
-50:                                               ; preds = %48, %44, %1
-  %51 = phi i1 [ false, %1 ], [ %45, %44 ], [ %45, %48 ]
-  %52 = zext i1 %51 to i64
-  ret i64 %52
-}
-
-define void @kat_llvm_drop_ptr(ptr %0) {
-  tail call fastcc void @kat_gc_release(ptr %0)
-  ret void
-}
-
-define void @kat_llvm_retain_ptr(ptr %0) {
-  %2 = icmp ne ptr %0, null
-  %3 = load i64, ptr @kat_gc_strict, align 8
-  %4 = icmp ne i64 %3, 0
-  %5 = select i1 %2, i1 %4, i1 false
-  br i1 %5, label %6, label %56
-
-6:                                                ; preds = %1
-  %7 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %8 = icmp eq i32 %7, 0
-  br i1 %8, label %11, label %9
-
-9:                                                ; preds = %6
-  %10 = tail call i32 @pthread_mutex_lock(ptr @kat_gc_mu)
-  br label %11
-
-11:                                               ; preds = %6, %9
-  %12 = load i64, ptr @kat_gc_cap, align 8
-  %13 = icmp eq i64 %12, 0
-  br i1 %13, label %44, label %14
-
-14:                                               ; preds = %11
-  %15 = getelementptr inbounds i8, ptr %0, i64 -16
-  %16 = add nsw i64 %12, -1
-  %17 = icmp sgt i64 %12, 0
-  br i1 %17, label %18, label %44
-
-18:                                               ; preds = %14
-  %19 = ptrtoint ptr %15 to i64
-  %20 = lshr i64 %19, 4
-  %21 = mul i64 %20, -7046029254386353131
-  %22 = lshr i64 %21, 32
-  %23 = and i64 %16, %22
-  %24 = load ptr, ptr @kat_gc_slots, align 8
-  br label %28
-
-25:                                               ; preds = %40
-  %26 = add nuw nsw i64 %30, 1
-  %27 = icmp eq i64 %26, %12
-  br i1 %27, label %44, label %28
-
-28:                                               ; preds = %25, %18
-  %29 = phi ptr [ undef, %18 ], [ %43, %25 ]
-  %30 = phi i64 [ 0, %18 ], [ %26, %25 ]
-  %31 = phi i64 [ %23, %18 ], [ %41, %25 ]
-  %32 = getelementptr inbounds nuw [8 x i8], ptr %24, i64 %31
-  %33 = load ptr, ptr %32, align 8
-  %34 = icmp eq ptr %33, null
-  br i1 %34, label %40, label %35
-
-35:                                               ; preds = %28
-  %36 = icmp eq ptr %33, %15
-  br i1 %36, label %40, label %37
-
-37:                                               ; preds = %35
-  %38 = add i64 %31, 1
-  %39 = and i64 %38, %16
-  br label %40
-
-40:                                               ; preds = %37, %35, %28
-  %41 = phi i64 [ %31, %28 ], [ %39, %37 ], [ %31, %35 ]
-  %42 = phi i1 [ false, %28 ], [ true, %37 ], [ false, %35 ]
-  %43 = phi ptr [ null, %28 ], [ %29, %37 ], [ %33, %35 ]
-  br i1 %42, label %25, label %44
-
-44:                                               ; preds = %25, %40, %11, %14
-  %45 = phi ptr [ null, %11 ], [ null, %14 ], [ %43, %40 ], [ null, %25 ]
-  %46 = icmp eq ptr %45, null
-  br i1 %46, label %51, label %47
-
-47:                                               ; preds = %44
-  %48 = getelementptr inbounds nuw i8, ptr %45, i64 8
-  %49 = load i64, ptr %48, align 8
-  %50 = add nsw i64 %49, 1
-  store i64 %50, ptr %48, align 8
-  br label %51
-
-51:                                               ; preds = %47, %44
-  %52 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %53 = icmp eq i32 %52, 0
-  br i1 %53, label %56, label %54
-
-54:                                               ; preds = %51
-  %55 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_mu)
-  br label %56
-
-56:                                               ; preds = %54, %51, %1
-  ret void
-}
-
-define void @kat_llvm_set_drop(ptr %0, ptr %1) {
-  %3 = icmp eq ptr %0, null
-  br i1 %3, label %51, label %4
-
-4:                                                ; preds = %2
-  %5 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %6 = icmp eq i32 %5, 0
-  br i1 %6, label %9, label %7
-
-7:                                                ; preds = %4
-  %8 = tail call i32 @pthread_mutex_lock(ptr @kat_gc_mu)
-  br label %9
-
-9:                                                ; preds = %4, %7
-  %10 = load i64, ptr @kat_gc_cap, align 8
-  %11 = icmp eq i64 %10, 0
-  br i1 %11, label %46, label %12
-
-12:                                               ; preds = %9
-  %13 = getelementptr inbounds i8, ptr %0, i64 -16
-  %14 = add nsw i64 %10, -1
-  %15 = icmp sgt i64 %10, 0
-  br i1 %15, label %16, label %46
-
-16:                                               ; preds = %12
-  %17 = ptrtoint ptr %13 to i64
-  %18 = lshr i64 %17, 4
-  %19 = mul i64 %18, -7046029254386353131
-  %20 = lshr i64 %19, 32
-  %21 = and i64 %14, %20
-  %22 = load ptr, ptr @kat_gc_slots, align 8
-  br label %26
-
-23:                                               ; preds = %38
-  %24 = add nuw nsw i64 %28, 1
-  %25 = icmp eq i64 %24, %10
-  br i1 %25, label %42, label %26
-
-26:                                               ; preds = %23, %16
-  %27 = phi ptr [ undef, %16 ], [ %41, %23 ]
-  %28 = phi i64 [ 0, %16 ], [ %24, %23 ]
-  %29 = phi i64 [ %21, %16 ], [ %39, %23 ]
-  %30 = getelementptr inbounds nuw [8 x i8], ptr %22, i64 %29
-  %31 = load ptr, ptr %30, align 8
-  %32 = icmp eq ptr %31, null
-  br i1 %32, label %38, label %33
-
-33:                                               ; preds = %26
-  %34 = icmp eq ptr %31, %13
-  br i1 %34, label %38, label %35
-
-35:                                               ; preds = %33
-  %36 = add i64 %29, 1
-  %37 = and i64 %36, %14
-  br label %38
-
-38:                                               ; preds = %35, %33, %26
-  %39 = phi i64 [ %29, %26 ], [ %37, %35 ], [ %29, %33 ]
-  %40 = phi i1 [ false, %26 ], [ true, %35 ], [ false, %33 ]
-  %41 = phi ptr [ null, %26 ], [ %27, %35 ], [ %31, %33 ]
-  br i1 %40, label %23, label %42
-
-42:                                               ; preds = %38, %23
-  %43 = phi ptr [ %41, %38 ], [ null, %23 ]
-  %44 = icmp eq ptr %43, null
-  br i1 %44, label %46, label %45
-
-45:                                               ; preds = %42
-  tail call fastcc void @kat_gc_drop_put(ptr %0, ptr %1)
-  br label %46
-
-46:                                               ; preds = %9, %12, %45, %42
-  %47 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %48 = icmp eq i32 %47, 0
-  br i1 %48, label %51, label %49
-
-49:                                               ; preds = %46
-  %50 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_mu)
-  br label %51
-
-51:                                               ; preds = %49, %46, %2
-  ret void
-}
-
-define internal fastcc void @kat_gc_drop_put(ptr %0, ptr %1) unnamed_addr {
-  %3 = load i64, ptr @kat_gc_drops_n, align 8
-  %4 = load i64, ptr @kat_gc_drops_tombs, align 8
-  %5 = add nsw i64 %4, %3
-  %6 = mul i64 %5, 10
-  %7 = add i64 %6, 10
-  %8 = load i64, ptr @kat_gc_drops_cap, align 8
-  %9 = mul nsw i64 %8, 7
-  %10 = icmp sgt i64 %7, %9
-  br i1 %10, label %11, label %52
-
-11:                                               ; preds = %2
-  %12 = icmp eq i64 %8, 0
-  %13 = shl nsw i64 %8, 1
-  %14 = select i1 %12, i64 64, i64 %13
-  br i1 %12, label %20, label %15
-
-15:                                               ; preds = %11
-  %16 = mul nsw i64 %3, 10
-  %17 = mul nsw i64 %8, 3
-  %18 = icmp sgt i64 %16, %17
-  %19 = select i1 %18, i64 %14, i64 %8
-  br label %20
-
-20:                                               ; preds = %15, %11
-  %21 = phi i64 [ %14, %11 ], [ %19, %15 ]
-  %22 = tail call ptr @calloc(i64 %21, i64 16)
-  %23 = icmp eq ptr %22, null
-  br i1 %23, label %52, label %24
-
-24:                                               ; preds = %20
-  %25 = icmp sgt i64 %8, 0
-  br i1 %25, label %26, label %29
-
-26:                                               ; preds = %24
-  %27 = load ptr, ptr @kat_gc_drops, align 8
-  %28 = add nsw i64 %21, -1
-  br label %31
-
-29:                                               ; preds = %49, %24
-  %30 = load ptr, ptr @kat_gc_drops, align 8
-  tail call void @free(ptr %30)
-  store ptr %22, ptr @kat_gc_drops, align 8
-  store i64 %21, ptr @kat_gc_drops_cap, align 8
-  store i64 0, ptr @kat_gc_drops_tombs, align 8
-  br label %52
-
-31:                                               ; preds = %49, %26
-  %32 = phi i64 [ 0, %26 ], [ %50, %49 ]
-  %33 = getelementptr inbounds nuw [16 x i8], ptr %27, i64 %32
-  %34 = load ptr, ptr %33, align 8
-  %35 = icmp ult ptr %34, inttoptr (i64 2 to ptr)
-  br i1 %35, label %49, label %36
-
-36:                                               ; preds = %31
-  %37 = ptrtoint ptr %34 to i64
-  %38 = lshr i64 %37, 4
-  %39 = mul i64 %38, -7046029254386353131
-  %40 = lshr i64 %39, 32
-  br label %41
-
-41:                                               ; preds = %41, %36
-  %42 = phi i64 [ %40, %36 ], [ %47, %41 ]
-  %43 = and i64 %42, %28
-  %44 = getelementptr inbounds nuw [16 x i8], ptr %22, i64 %43
-  %45 = load ptr, ptr %44, align 8
-  %46 = icmp eq ptr %45, null
-  %47 = add i64 %43, 1
-  br i1 %46, label %48, label %41
-
-48:                                               ; preds = %41
-  tail call void @llvm.memcpy.p0.p0.i64(ptr align 8 dereferenceable(16) %44, ptr align 8 dereferenceable(16) %33, i64 16, i1 false)
-  br label %49
-
-49:                                               ; preds = %48, %31
-  %50 = add nuw nsw i64 %32, 1
-  %51 = icmp eq i64 %50, %8
-  br i1 %51, label %29, label %31
-
-52:                                               ; preds = %29, %20, %2
-  %53 = load i64, ptr @kat_gc_drops_cap, align 8
-  %54 = icmp eq i64 %53, 0
-  br i1 %54, label %87, label %55
-
-55:                                               ; preds = %52
-  %56 = add nsw i64 %53, -1
-  %57 = icmp sgt i64 %53, 0
-  br i1 %57, label %58, label %87
-
-58:                                               ; preds = %55
-  %59 = ptrtoint ptr %0 to i64
-  %60 = lshr i64 %59, 4
-  %61 = mul i64 %60, -7046029254386353131
-  %62 = lshr i64 %61, 32
-  %63 = load ptr, ptr @kat_gc_drops, align 8
-  br label %64
-
-64:                                               ; preds = %58, %83
-  %65 = phi i64 [ %62, %58 ], [ %84, %83 ]
-  %66 = phi i64 [ 0, %58 ], [ %85, %83 ]
-  %67 = and i64 %65, %56
-  %68 = getelementptr inbounds nuw [16 x i8], ptr %63, i64 %67
-  %69 = load ptr, ptr %68, align 8
-  %70 = icmp ult ptr %69, inttoptr (i64 2 to ptr)
-  %71 = icmp eq ptr %69, %0
-  %72 = or i1 %70, %71
-  br i1 %72, label %73, label %83
-
-73:                                               ; preds = %64
-  %74 = icmp eq ptr %69, inttoptr (i64 1 to ptr)
-  br i1 %74, label %75, label %78
-
-75:                                               ; preds = %73
-  %76 = load i64, ptr @kat_gc_drops_tombs, align 8
-  %77 = add nsw i64 %76, -1
-  store i64 %77, ptr @kat_gc_drops_tombs, align 8
-  br label %78
-
-78:                                               ; preds = %75, %73
-  br i1 %71, label %81, label %79
-
-79:                                               ; preds = %78
-  %80 = add nsw i64 %3, 1
-  store i64 %80, ptr @kat_gc_drops_n, align 8
-  br label %81
-
-81:                                               ; preds = %79, %78
-  store ptr %0, ptr %68, align 8
-  %82 = getelementptr inbounds nuw i8, ptr %68, i64 8
-  store ptr %1, ptr %82, align 8
-  br label %87
-
-83:                                               ; preds = %64
-  %84 = add nuw i64 %67, 1
-  %85 = add nuw nsw i64 %66, 1
-  %86 = icmp eq i64 %85, %53
-  br i1 %86, label %87, label %64
-
-87:                                               ; preds = %83, %55, %81, %52
-  ret void
-}
-
-define ptr @kat_gc_realloc(ptr %0, i64 %1) noinline {
-  %3 = icmp eq ptr %0, null
-  br i1 %3, label %4, label %6
-
-4:                                                ; preds = %2
-  %5 = tail call ptr @kat_gc_malloc(i64 %1)
-  br label %200
-
-6:                                                ; preds = %2
-  %7 = tail call i64 @llvm.smax.i64(i64 %1, i64 1)
-  %8 = icmp sgt i64 %1, 9223372036854775791
-  br i1 %8, label %200, label %9
-
-9:                                                ; preds = %6
-  %10 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %11 = icmp eq i32 %10, 0
-  br i1 %11, label %14, label %12
-
-12:                                               ; preds = %9
-  %13 = tail call i32 @pthread_mutex_lock(ptr @kat_gc_mu)
-  br label %14
-
-14:                                               ; preds = %9, %12
-  %15 = load i64, ptr @kat_gc_cap, align 8
-  %16 = icmp eq i64 %15, 0
-  br i1 %16, label %49, label %17
-
-17:                                               ; preds = %14
-  %18 = getelementptr inbounds i8, ptr %0, i64 -16
-  %19 = add nsw i64 %15, -1
-  %20 = icmp sgt i64 %15, 0
-  br i1 %20, label %21, label %49
-
-21:                                               ; preds = %17
-  %22 = ptrtoint ptr %18 to i64
-  %23 = lshr i64 %22, 4
-  %24 = mul i64 %23, -7046029254386353131
-  %25 = lshr i64 %24, 32
-  %26 = and i64 %19, %25
-  %27 = load ptr, ptr @kat_gc_slots, align 8
-  br label %31
-
-28:                                               ; preds = %44
-  %29 = add nuw nsw i64 %34, 1
-  %30 = icmp eq i64 %29, %15
-  br i1 %30, label %49, label %31
-
-31:                                               ; preds = %28, %21
-  %32 = phi i64 [ undef, %21 ], [ %45, %28 ]
-  %33 = phi ptr [ undef, %21 ], [ %48, %28 ]
-  %34 = phi i64 [ 0, %21 ], [ %29, %28 ]
-  %35 = phi i64 [ %26, %21 ], [ %46, %28 ]
-  %36 = getelementptr inbounds nuw [8 x i8], ptr %27, i64 %35
-  %37 = load ptr, ptr %36, align 8
-  %38 = icmp eq ptr %37, null
-  br i1 %38, label %44, label %39
-
-39:                                               ; preds = %31
-  %40 = icmp eq ptr %37, %18
-  br i1 %40, label %44, label %41
-
-41:                                               ; preds = %39
-  %42 = add i64 %35, 1
-  %43 = and i64 %42, %19
-  br label %44
-
-44:                                               ; preds = %39, %41, %31
-  %45 = phi i64 [ %32, %31 ], [ %32, %41 ], [ %35, %39 ]
-  %46 = phi i64 [ %35, %31 ], [ %43, %41 ], [ %35, %39 ]
-  %47 = phi i1 [ false, %31 ], [ true, %41 ], [ false, %39 ]
-  %48 = phi ptr [ null, %31 ], [ %33, %41 ], [ %37, %39 ]
-  br i1 %47, label %28, label %49
-
-49:                                               ; preds = %28, %44, %14, %17
-  %50 = phi i64 [ undef, %17 ], [ undef, %14 ], [ %45, %44 ], [ %45, %28 ]
-  %51 = phi ptr [ null, %17 ], [ null, %14 ], [ null, %28 ], [ %48, %44 ]
-  %52 = icmp eq ptr %51, null
-  br i1 %52, label %53, label %58
-
-53:                                               ; preds = %49
-  %54 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %55 = icmp eq i32 %54, 0
-  br i1 %55, label %200, label %56
-
-56:                                               ; preds = %53
-  %57 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_mu)
-  br label %200
-
-58:                                               ; preds = %49
-  %59 = load i64, ptr %51, align 8
-  %60 = icmp sgt i64 %59, 1008
-  br i1 %60, label %66, label %61
-
-61:                                               ; preds = %58
-  %62 = tail call i64 @llvm.smax.i64(i64 %59, i64 1)
-  %63 = add nuw nsw i64 %62, 15
-  %64 = lshr i64 %63, 4
-  %65 = trunc nuw nsw i64 %64 to i32
-  br label %66
-
-66:                                               ; preds = %58, %61
-  %67 = phi i32 [ %65, %61 ], [ -1, %58 ]
-  %68 = icmp sgt i32 %67, -1
-  %69 = add nsw i32 %67, 1
-  %70 = zext nneg i32 %69 to i64
-  %71 = shl nuw nsw i64 %70, 4
-  %72 = add nsw i64 %71, -16
-  %73 = select i1 %68, i64 %72, i64 %59
-  %74 = icmp sgt i64 %7, %73
-  br i1 %74, label %91, label %75
-
-75:                                               ; preds = %66
-  %76 = sdiv i64 %59, 2
-  %77 = icmp sgt i64 %7, %76
-  %78 = or i1 %77, %68
-  br i1 %78, label %79, label %91
-
-79:                                               ; preds = %75
-  store i64 %7, ptr %51, align 8
-  %80 = sub i64 %7, %59
-  %81 = load i64, ptr @kat_gc_live_bytes, align 8
-  %82 = add nsw i64 %80, %81
-  store i64 %82, ptr @kat_gc_live_bytes, align 8
-  %83 = load i64, ptr @kat_gc_since_n, align 8
-  %84 = add nsw i64 %83, 1
-  store i64 %84, ptr @kat_gc_since_n, align 8
-  %85 = load i64, ptr @kat_gc_since_bytes, align 8
-  %86 = add nsw i64 %85, %7
-  store i64 %86, ptr @kat_gc_since_bytes, align 8
-  %87 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %88 = icmp eq i32 %87, 0
-  br i1 %88, label %200, label %89
-
-89:                                               ; preds = %79
-  %90 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_mu)
-  br label %200
-
-91:                                               ; preds = %75, %66
-  %92 = load i64, ptr @kat_gc_strict, align 8
-  %93 = icmp ne i64 %92, 0
-  %94 = icmp slt i32 %67, 0
-  %95 = and i1 %94, %93
-  %96 = icmp sgt i64 %7, %59
-  %97 = and i1 %96, %95
-  br i1 %97, label %98, label %187
-
-98:                                               ; preds = %91
-  %99 = load ptr, ptr @kat_gc_slots, align 8
-  %100 = getelementptr inbounds nuw [8 x i8], ptr %99, i64 %50
-  store ptr inttoptr (i64 1 to ptr), ptr %100, align 8
-  %101 = load i64, ptr @kat_gc_tombs, align 8
-  %102 = add nsw i64 %101, 1
-  store i64 %102, ptr @kat_gc_tombs, align 8
-  %103 = load i64, ptr @kat_gc_live_n, align 8
-  %104 = add nsw i64 %103, -1
-  store i64 %104, ptr @kat_gc_live_n, align 8
-  %105 = load i64, ptr %51, align 8
-  %106 = load i64, ptr @kat_gc_live_bytes, align 8
-  %107 = sub nsw i64 %106, %105
-  store i64 %107, ptr @kat_gc_live_bytes, align 8
-  %108 = add nuw nsw i64 %7, 16
-  %109 = tail call ptr @realloc(ptr %51, i64 %108)
-  %110 = icmp eq ptr %109, null
-  br i1 %110, label %111, label %121
-
-111:                                              ; preds = %98
-  %112 = tail call fastcc i32 @kat_gc_insert(ptr %51)
-  %113 = load i64, ptr @kat_gc_live_n, align 8
-  %114 = add nsw i64 %113, 1
-  store i64 %114, ptr @kat_gc_live_n, align 8
-  %115 = load i64, ptr @kat_gc_live_bytes, align 8
-  %116 = add nsw i64 %115, %59
-  store i64 %116, ptr @kat_gc_live_bytes, align 8
-  %117 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %118 = icmp eq i32 %117, 0
-  br i1 %118, label %200, label %119
-
-119:                                              ; preds = %111
-  %120 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_mu)
-  br label %200
-
-121:                                              ; preds = %98
-  store i64 %7, ptr %109, align 8
-  %122 = icmp ne ptr %109, %51
-  %123 = load i64, ptr @kat_gc_drops_n, align 8
-  %124 = icmp ne i64 %123, 0
-  %125 = select i1 %122, i1 %124, i1 false
-  br i1 %125, label %126, label %171
-
-126:                                              ; preds = %121
-  %127 = load i64, ptr @kat_gc_drops_cap, align 8
-  %128 = add nsw i64 %127, -1
-  %129 = icmp sgt i64 %127, 0
-  br i1 %129, label %130, label %166
-
-130:                                              ; preds = %126
-  %131 = load i64, ptr @kat_gc_drops_tombs, align 8
-  %132 = ptrtoint ptr %0 to i64
-  %133 = lshr i64 %132, 4
-  %134 = mul i64 %133, -7046029254386353131
-  %135 = lshr i64 %134, 32
-  %136 = and i64 %128, %135
-  %137 = load ptr, ptr @kat_gc_drops, align 8
-  br label %141
-
-138:                                              ; preds = %160
-  %139 = add nuw nsw i64 %144, 1
-  %140 = icmp eq i64 %139, %127
-  br i1 %140, label %166, label %141
-
-141:                                              ; preds = %138, %130
-  %142 = phi ptr [ undef, %130 ], [ %165, %138 ]
-  %143 = phi i64 [ %136, %130 ], [ %164, %138 ]
-  %144 = phi i64 [ 0, %130 ], [ %139, %138 ]
-  %145 = phi i64 [ %123, %130 ], [ %162, %138 ]
-  %146 = phi i64 [ %131, %130 ], [ %161, %138 ]
-  %147 = getelementptr inbounds nuw [16 x i8], ptr %137, i64 %143
-  %148 = load ptr, ptr %147, align 8
-  %149 = icmp eq ptr %148, null
-  br i1 %149, label %160, label %150
-
-150:                                              ; preds = %141
-  %151 = icmp eq ptr %148, %0
-  br i1 %151, label %152, label %157
-
-152:                                              ; preds = %150
-  %153 = getelementptr inbounds nuw i8, ptr %147, i64 8
-  %154 = load ptr, ptr %153, align 8
-  store ptr inttoptr (i64 1 to ptr), ptr %147, align 8
-  store ptr null, ptr %153, align 8
-  %155 = add nsw i64 %145, -1
-  store i64 %155, ptr @kat_gc_drops_n, align 8
-  %156 = add nsw i64 %146, 1
-  store i64 %156, ptr @kat_gc_drops_tombs, align 8
-  br label %160
-
-157:                                              ; preds = %150
-  %158 = add i64 %143, 1
-  %159 = and i64 %158, %128
-  br label %160
-
-160:                                              ; preds = %157, %152, %141
-  %161 = phi i64 [ %156, %152 ], [ %146, %157 ], [ %146, %141 ]
-  %162 = phi i64 [ %155, %152 ], [ %145, %157 ], [ %145, %141 ]
-  %163 = phi i1 [ false, %152 ], [ true, %157 ], [ false, %141 ]
-  %164 = phi i64 [ %143, %152 ], [ %159, %157 ], [ %143, %141 ]
-  %165 = phi ptr [ %154, %152 ], [ %142, %157 ], [ null, %141 ]
-  br i1 %163, label %138, label %166
-
-166:                                              ; preds = %138, %160, %126
-  %167 = phi ptr [ null, %126 ], [ null, %138 ], [ %165, %160 ]
-  %168 = icmp eq ptr %167, null
-  br i1 %168, label %171, label %169
-
-169:                                              ; preds = %166
-  %170 = getelementptr inbounds nuw i8, ptr %109, i64 16
-  tail call fastcc void @kat_gc_drop_put(ptr %170, ptr %167)
-  br label %171
-
-171:                                              ; preds = %166, %169, %121
-  %172 = tail call fastcc i32 @kat_gc_insert(ptr %109)
-  %173 = load i64, ptr @kat_gc_live_n, align 8
-  %174 = add nsw i64 %173, 1
-  store i64 %174, ptr @kat_gc_live_n, align 8
-  %175 = load i64, ptr @kat_gc_live_bytes, align 8
-  %176 = add nsw i64 %175, %7
-  store i64 %176, ptr @kat_gc_live_bytes, align 8
-  %177 = load i64, ptr @kat_gc_since_n, align 8
-  %178 = add nsw i64 %177, 1
-  store i64 %178, ptr @kat_gc_since_n, align 8
-  %179 = load i64, ptr @kat_gc_since_bytes, align 8
-  %180 = add nsw i64 %179, %7
-  store i64 %180, ptr @kat_gc_since_bytes, align 8
-  %181 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %182 = icmp eq i32 %181, 0
-  br i1 %182, label %185, label %183
-
-183:                                              ; preds = %171
-  %184 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_mu)
-  br label %185
-
-185:                                              ; preds = %171, %183
-  %186 = getelementptr inbounds nuw i8, ptr %109, i64 16
-  br label %200
-
-187:                                              ; preds = %91
-  %188 = load atomic i32, ptr @kat_gc_multi monotonic, align 4
-  %189 = icmp eq i32 %188, 0
-  br i1 %189, label %192, label %190
-
-190:                                              ; preds = %187
-  %191 = tail call i32 @pthread_mutex_unlock(ptr @kat_gc_mu)
-  br label %192
-
-192:                                              ; preds = %187, %190
-  %193 = tail call ptr @kat_gc_malloc(i64 %7)
-  %194 = icmp eq ptr %193, null
-  br i1 %194, label %200, label %195
-
-195:                                              ; preds = %192
-  %196 = tail call i64 @llvm.smin.i64(i64 %59, i64 %7)
-  tail call void @llvm.memcpy.p0.p0.i64(ptr align 1 %193, ptr align 1 %0, i64 %196, i1 false)
-  %197 = load i64, ptr @kat_gc_strict, align 8
-  %198 = icmp eq i64 %197, 0
-  br i1 %198, label %200, label %199
-
-199:                                              ; preds = %195
-  tail call void @kat_gc_free(ptr %0)
-  br label %200
-
-200:                                              ; preds = %192, %199, %195, %185, %53, %56, %79, %89, %111, %119, %6, %4
-  %201 = phi ptr [ %5, %4 ], [ null, %6 ], [ %193, %195 ], [ null, %56 ], [ %0, %89 ], [ %186, %185 ], [ null, %192 ], [ %193, %199 ], [ null, %53 ], [ %0, %79 ], [ null, %111 ], [ null, %119 ]
-  ret ptr %201
-}
-
-
-declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)
-
-define i64 @kat_gc_live() {
-  %1 = load i64, ptr @kat_gc_live_n, align 8
-  ret i64 %1
-}
-
-define i64 @kat_alloc_live() {
-  %1 = load i64, ptr @kat_gc_live_n, align 8
-  ret i64 %1
-}
-
-define i64 @kat_gc_collections() {
-  %1 = load i64, ptr @kat_gc_collections_n, align 8
-  ret i64 %1
-}
-
-define double @kat_gc_pause_max_ms() {
-  %1 = load double, ptr @kat_gc_pause_max, align 8
-  ret double %1
-}
-
-define double @kat_gc_pause_avg_ms() {
-  %1 = load i64, ptr @kat_gc_collections_n, align 8
-  %2 = icmp eq i64 %1, 0
-  %3 = load double, ptr @kat_gc_pause_total, align 8
-  %4 = sitofp i64 %1 to double
-  %5 = fdiv double %3, %4
-  %6 = select i1 %2, double 0.000000e+00, double %5
-  ret double %6
-}
-
-define i64 @kat_fd_track(i64 %0) {
-  %2 = icmp slt i64 %0, 0
-  br i1 %2, label %91, label %3
-
-3:                                                ; preds = %1
-  %4 = tail call i32 @pthread_mutex_lock(ptr @kat_fd_mu)
-  %5 = load i64, ptr @kat_fd_n, align 8
-  %6 = load i64, ptr @kat_fd_tombs, align 8
-  %7 = add i64 %6, %5
-  %8 = mul i64 %7, 10
-  %9 = add i64 %8, 10
-  %10 = load i64, ptr @kat_fd_cap, align 8
-  %11 = mul i64 %10, 7
-  %12 = icmp ugt i64 %9, %11
-  br i1 %12, label %13, label %52
-
-13:                                               ; preds = %3
-  %14 = icmp eq i64 %10, 0
-  %15 = shl i64 %10, 1
-  %16 = select i1 %14, i64 64, i64 %15
-  %17 = shl i64 %16, 3
-  %18 = tail call ptr @malloc(i64 %17)
-  %19 = icmp eq ptr %18, null
-  br i1 %19, label %23, label %20
-
-20:                                               ; preds = %13
-  %21 = icmp eq i64 %16, 0
-  br i1 %21, label %24, label %22
-
-22:                                               ; preds = %20
-  tail call void @llvm.memset.p0.i64(ptr align 8 %18, i8 -1, i64 %17, i1 false)
-  br label %24
-
-23:                                               ; preds = %13
-  tail call void @abort()
-  unreachable
-
-24:                                               ; preds = %22, %20
-  br i1 %14, label %50, label %25
-
-25:                                               ; preds = %24
-  %26 = load ptr, ptr @kat_fd_slots, align 8
-  %27 = add i64 %16, -1
-  br label %28
-
-28:                                               ; preds = %47, %25
-  %29 = phi i64 [ 0, %25 ], [ %48, %47 ]
-  %30 = getelementptr inbounds nuw [8 x i8], ptr %26, i64 %29
-  %31 = load i64, ptr %30, align 8
-  %32 = icmp slt i64 %31, 0
-  br i1 %32, label %47, label %33
-
-33:                                               ; preds = %28
-  %34 = mul i64 %31, -7046029254386353131
-  %35 = add i64 %34, -7046029254386353131
-  %36 = lshr i64 %35, 29
-  %37 = xor i64 %36, %35
-  br label %38
-
-38:                                               ; preds = %38, %33
-  %39 = phi i64 [ %37, %33 ], [ %44, %38 ]
-  %40 = and i64 %39, %27
-  %41 = getelementptr inbounds nuw [8 x i8], ptr %18, i64 %40
-  %42 = load i64, ptr %41, align 8
-  %43 = icmp sgt i64 %42, -1
-  %44 = add i64 %40, 1
-  br i1 %43, label %38, label %45
-
-45:                                               ; preds = %38
-  %46 = getelementptr inbounds nuw [8 x i8], ptr %18, i64 %40
-  store i64 %31, ptr %46, align 8
-  br label %47
-
-47:                                               ; preds = %45, %28
-  %48 = add nuw i64 %29, 1
-  %49 = icmp eq i64 %48, %10
-  br i1 %49, label %50, label %28
-
-50:                                               ; preds = %47, %24
-  %51 = load ptr, ptr @kat_fd_slots, align 8
-  tail call void @free(ptr %51)
-  store ptr %18, ptr @kat_fd_slots, align 8
-  store i64 %16, ptr @kat_fd_cap, align 8
-  store i64 0, ptr @kat_fd_tombs, align 8
-  br label %52
-
-52:                                               ; preds = %50, %3
-  %53 = mul i64 %0, -7046029254386353131
-  %54 = add i64 %53, -7046029254386353131
-  %55 = lshr i64 %54, 29
-  %56 = xor i64 %55, %54
-  %57 = load i64, ptr @kat_fd_cap, align 8
-  %58 = add i64 %57, -1
-  %59 = and i64 %58, %56
-  %60 = load ptr, ptr @kat_fd_slots, align 8
-  %61 = getelementptr inbounds nuw [8 x i8], ptr %60, i64 %59
-  %62 = load i64, ptr %61, align 8
-  %63 = icmp eq i64 %62, %0
-  br i1 %63, label %89, label %64
-
-64:                                               ; preds = %52, %83
-  %65 = phi i64 [ %87, %83 ], [ %62, %52 ]
-  %66 = phi i64 [ %85, %83 ], [ %59, %52 ]
-  %67 = phi i64 [ %71, %83 ], [ -1, %52 ]
-  %68 = icmp eq i64 %65, -2
-  %69 = icmp eq i64 %67, -1
-  %70 = select i1 %68, i1 %69, i1 false
-  %71 = select i1 %70, i64 %66, i64 %67
-  %72 = icmp eq i64 %65, -1
-  br i1 %72, label %73, label %83
-
-73:                                               ; preds = %64
-  %74 = icmp eq i64 %71, -1
-  %75 = select i1 %74, i64 %66, i64 %71
-  br i1 %74, label %79, label %76
-
-76:                                               ; preds = %73
-  %77 = load i64, ptr @kat_fd_tombs, align 8
-  %78 = add i64 %77, -1
-  store i64 %78, ptr @kat_fd_tombs, align 8
-  br label %79
-
-79:                                               ; preds = %76, %73
-  %80 = getelementptr inbounds nuw [8 x i8], ptr %60, i64 %75
-  store i64 %0, ptr %80, align 8
-  %81 = load i64, ptr @kat_fd_n, align 8
-  %82 = add i64 %81, 1
-  store i64 %82, ptr @kat_fd_n, align 8
-  br label %89
-
-83:                                               ; preds = %64
-  %84 = add i64 %66, 1
-  %85 = and i64 %84, %58
-  %86 = getelementptr inbounds nuw [8 x i8], ptr %60, i64 %85
-  %87 = load i64, ptr %86, align 8
-  %88 = icmp eq i64 %87, %0
-  br i1 %88, label %89, label %64
-
-89:                                               ; preds = %83, %52, %79
-  %90 = tail call i32 @pthread_mutex_unlock(ptr @kat_fd_mu)
-  br label %91
-
-91:                                               ; preds = %1, %89
-  ret i64 %0
-}
-
-define i64 @kat_fd_untrack(i64 %0) {
-  %2 = tail call i32 @pthread_mutex_lock(ptr @kat_fd_mu)
-  %3 = icmp sgt i64 %0, -1
-  %4 = load i64, ptr @kat_fd_cap, align 8
-  %5 = icmp ne i64 %4, 0
-  %6 = select i1 %3, i1 %5, i1 false
-  br i1 %6, label %7, label %39
-
-7:                                                ; preds = %1
-  %8 = mul i64 %0, -7046029254386353131
-  %9 = add i64 %8, -7046029254386353131
-  %10 = lshr i64 %9, 29
-  %11 = xor i64 %10, %9
-  %12 = add i64 %4, -1
-  %13 = and i64 %12, %11
-  %14 = load ptr, ptr @kat_fd_slots, align 8
-  %15 = load i64, ptr @kat_fd_n, align 8
-  %16 = load i64, ptr @kat_fd_tombs, align 8
-  br label %17
-
-17:                                               ; preds = %33, %7
-  %18 = phi i64 [ %16, %7 ], [ %34, %33 ]
-  %19 = phi i64 [ %15, %7 ], [ %35, %33 ]
-  %20 = phi i64 [ %13, %7 ], [ %36, %33 ]
-  %21 = phi i64 [ 0, %7 ], [ %37, %33 ]
-  %22 = getelementptr inbounds nuw [8 x i8], ptr %14, i64 %20
-  %23 = load i64, ptr %22, align 8
-  %24 = icmp eq i64 %23, -1
-  br i1 %24, label %33, label %25
-
-25:                                               ; preds = %17
-  %26 = icmp eq i64 %23, %0
-  br i1 %26, label %27, label %30
-
-27:                                               ; preds = %25
-  store i64 -2, ptr %22, align 8
-  %28 = add i64 %19, -1
-  store i64 %28, ptr @kat_fd_n, align 8
-  %29 = add i64 %18, 1
-  store i64 %29, ptr @kat_fd_tombs, align 8
-  br label %33
-
-30:                                               ; preds = %25
-  %31 = add nuw i64 %20, 1
-  %32 = and i64 %31, %12
-  br label %33
-
-33:                                               ; preds = %17, %30, %27
-  %34 = phi i64 [ %18, %30 ], [ %29, %27 ], [ %18, %17 ]
-  %35 = phi i64 [ %19, %30 ], [ %28, %27 ], [ %19, %17 ]
-  %36 = phi i64 [ %32, %30 ], [ %20, %27 ], [ %20, %17 ]
-  %37 = phi i64 [ %21, %30 ], [ 1, %27 ], [ %21, %17 ]
-  %38 = phi i1 [ true, %30 ], [ false, %27 ], [ false, %17 ]
-  br i1 %38, label %17, label %39
-
-39:                                               ; preds = %33, %1
-  %40 = phi i64 [ 0, %1 ], [ %37, %33 ]
-  %41 = tail call i32 @pthread_mutex_unlock(ptr @kat_fd_mu)
-  ret i64 %40
-}
-
-define i64 @kat_fd_is_live(i64 %0) {
-  %2 = tail call i32 @pthread_mutex_lock(ptr @kat_fd_mu)
-  %3 = icmp sgt i64 %0, -1
-  %4 = load i64, ptr @kat_fd_cap, align 8
-  %5 = icmp ne i64 %4, 0
-  %6 = select i1 %3, i1 %5, i1 false
-  br i1 %6, label %7, label %30
-
-7:                                                ; preds = %1
-  %8 = mul i64 %0, -7046029254386353131
-  %9 = add i64 %8, -7046029254386353131
-  %10 = lshr i64 %9, 29
-  %11 = xor i64 %10, %9
-  %12 = add i64 %4, -1
-  %13 = and i64 %12, %11
-  %14 = load ptr, ptr @kat_fd_slots, align 8
-  br label %15
-
-15:                                               ; preds = %26, %7
-  %16 = phi i64 [ %13, %7 ], [ %27, %26 ]
-  %17 = phi i64 [ 0, %7 ], [ %28, %26 ]
-  %18 = getelementptr inbounds nuw [8 x i8], ptr %14, i64 %16
-  %19 = load i64, ptr %18, align 8
-  %20 = icmp eq i64 %19, -1
-  br i1 %20, label %26, label %21
-
-21:                                               ; preds = %15
-  %22 = icmp eq i64 %19, %0
-  br i1 %22, label %26, label %23
-
-23:                                               ; preds = %21
-  %24 = add nuw i64 %16, 1
-  %25 = and i64 %24, %12
-  br label %26
-
-26:                                               ; preds = %21, %15, %23
-  %27 = phi i64 [ %25, %23 ], [ %16, %15 ], [ %16, %21 ]
-  %28 = phi i64 [ %17, %23 ], [ %17, %15 ], [ 1, %21 ]
-  %29 = phi i1 [ true, %23 ], [ false, %15 ], [ false, %21 ]
-  br i1 %29, label %15, label %30
-
-30:                                               ; preds = %26, %1
-  %31 = phi i64 [ 0, %1 ], [ %28, %26 ]
-  %32 = tail call i32 @pthread_mutex_unlock(ptr @kat_fd_mu)
-  ret i64 %31
-}
-
-define i64 @kat_child_track(i64 %0) {
-  %2 = icmp slt i64 %0, 1
-  br i1 %2, label %89, label %3
-
-3:                                                ; preds = %1
-  %4 = tail call i32 @pthread_mutex_lock(ptr @kat_child_mu)
-  %5 = load i64, ptr @kat_child_n, align 8
-  %6 = load i64, ptr @kat_child_tombs, align 8
-  %7 = add i64 %6, %5
-  %8 = mul i64 %7, 10
-  %9 = add i64 %8, 10
-  %10 = load i64, ptr @kat_child_cap, align 8
-  %11 = mul i64 %10, 7
-  %12 = icmp ugt i64 %9, %11
-  br i1 %12, label %13, label %51
-
-13:                                               ; preds = %3
-  %14 = icmp eq i64 %10, 0
-  %15 = shl i64 %10, 1
-  %16 = select i1 %14, i64 64, i64 %15
-  %17 = shl i64 %16, 3
-  %18 = tail call ptr @malloc(i64 %17)
-  %19 = icmp eq ptr %18, null
-  br i1 %19, label %23, label %20
-
-20:                                               ; preds = %13
-  %21 = icmp eq i64 %16, 0
-  br i1 %21, label %24, label %22
-
-22:                                               ; preds = %20
-  tail call void @llvm.memset.p0.i64(ptr align 8 %18, i8 -1, i64 %17, i1 false)
-  br label %24
-
-23:                                               ; preds = %13
-  tail call void @abort()
-  unreachable
-
-24:                                               ; preds = %22, %20
-  br i1 %14, label %49, label %25
-
-25:                                               ; preds = %24
-  %26 = load ptr, ptr @kat_child_slots, align 8
-  %27 = add i64 %16, -1
-  br label %28
-
-28:                                               ; preds = %46, %25
-  %29 = phi i64 [ 0, %25 ], [ %47, %46 ]
-  %30 = getelementptr inbounds nuw [8 x i8], ptr %26, i64 %29
-  %31 = load i64, ptr %30, align 8
-  %32 = icmp slt i64 %31, 0
-  br i1 %32, label %46, label %33
-
-33:                                               ; preds = %28
-  %34 = mul i64 %31, -7046029254386353131
-  %35 = lshr i64 %34, 29
-  %36 = xor i64 %35, %34
-  br label %37
-
-37:                                               ; preds = %37, %33
-  %38 = phi i64 [ %36, %33 ], [ %43, %37 ]
-  %39 = and i64 %38, %27
-  %40 = getelementptr inbounds nuw [8 x i8], ptr %18, i64 %39
-  %41 = load i64, ptr %40, align 8
-  %42 = icmp sgt i64 %41, -1
-  %43 = add i64 %39, 1
-  br i1 %42, label %37, label %44
-
-44:                                               ; preds = %37
-  %45 = getelementptr inbounds nuw [8 x i8], ptr %18, i64 %39
-  store i64 %31, ptr %45, align 8
-  br label %46
-
-46:                                               ; preds = %44, %28
-  %47 = add nuw i64 %29, 1
-  %48 = icmp eq i64 %47, %10
-  br i1 %48, label %49, label %28
-
-49:                                               ; preds = %46, %24
-  %50 = load ptr, ptr @kat_child_slots, align 8
-  tail call void @free(ptr %50)
-  store ptr %18, ptr @kat_child_slots, align 8
-  store i64 %16, ptr @kat_child_cap, align 8
-  store i64 0, ptr @kat_child_tombs, align 8
-  br label %51
-
-51:                                               ; preds = %49, %3
-  %52 = mul i64 %0, -7046029254386353131
-  %53 = lshr i64 %52, 29
-  %54 = xor i64 %53, %52
-  %55 = load i64, ptr @kat_child_cap, align 8
-  %56 = add i64 %55, -1
-  %57 = and i64 %56, %54
-  %58 = load ptr, ptr @kat_child_slots, align 8
-  %59 = getelementptr inbounds nuw [8 x i8], ptr %58, i64 %57
-  %60 = load i64, ptr %59, align 8
-  %61 = icmp eq i64 %60, %0
-  br i1 %61, label %87, label %62
-
-62:                                               ; preds = %51, %81
-  %63 = phi i64 [ %85, %81 ], [ %60, %51 ]
-  %64 = phi i64 [ %83, %81 ], [ %57, %51 ]
-  %65 = phi i64 [ %69, %81 ], [ -1, %51 ]
-  %66 = icmp eq i64 %63, -2
-  %67 = icmp eq i64 %65, -1
-  %68 = select i1 %66, i1 %67, i1 false
-  %69 = select i1 %68, i64 %64, i64 %65
-  %70 = icmp eq i64 %63, -1
-  br i1 %70, label %71, label %81
-
-71:                                               ; preds = %62
-  %72 = icmp eq i64 %69, -1
-  %73 = select i1 %72, i64 %64, i64 %69
-  br i1 %72, label %77, label %74
-
-74:                                               ; preds = %71
-  %75 = load i64, ptr @kat_child_tombs, align 8
-  %76 = add i64 %75, -1
-  store i64 %76, ptr @kat_child_tombs, align 8
-  br label %77
-
-77:                                               ; preds = %74, %71
-  %78 = getelementptr inbounds nuw [8 x i8], ptr %58, i64 %73
-  store i64 %0, ptr %78, align 8
-  %79 = load i64, ptr @kat_child_n, align 8
-  %80 = add i64 %79, 1
-  store i64 %80, ptr @kat_child_n, align 8
-  br label %87
-
-81:                                               ; preds = %62
-  %82 = add i64 %64, 1
-  %83 = and i64 %82, %56
-  %84 = getelementptr inbounds nuw [8 x i8], ptr %58, i64 %83
-  %85 = load i64, ptr %84, align 8
-  %86 = icmp eq i64 %85, %0
-  br i1 %86, label %87, label %62
-
-87:                                               ; preds = %81, %51, %77
-  %88 = tail call i32 @pthread_mutex_unlock(ptr @kat_child_mu)
-  br label %89
-
-89:                                               ; preds = %1, %87
-  ret i64 %0
-}
-
-define i64 @kat_child_untrack(i64 %0) {
-  %2 = tail call i32 @pthread_mutex_lock(ptr @kat_child_mu)
-  %3 = icmp sgt i64 %0, 0
-  %4 = load i64, ptr @kat_child_cap, align 8
-  %5 = icmp ne i64 %4, 0
-  %6 = select i1 %3, i1 %5, i1 false
-  br i1 %6, label %7, label %38
-
-7:                                                ; preds = %1
-  %8 = mul i64 %0, -7046029254386353131
-  %9 = lshr i64 %8, 29
-  %10 = xor i64 %9, %8
-  %11 = add i64 %4, -1
-  %12 = and i64 %11, %10
-  %13 = load ptr, ptr @kat_child_slots, align 8
-  %14 = load i64, ptr @kat_child_n, align 8
-  %15 = load i64, ptr @kat_child_tombs, align 8
-  br label %16
-
-16:                                               ; preds = %32, %7
-  %17 = phi i64 [ %15, %7 ], [ %33, %32 ]
-  %18 = phi i64 [ %14, %7 ], [ %34, %32 ]
-  %19 = phi i64 [ %12, %7 ], [ %35, %32 ]
-  %20 = phi i64 [ 0, %7 ], [ %36, %32 ]
-  %21 = getelementptr inbounds nuw [8 x i8], ptr %13, i64 %19
-  %22 = load i64, ptr %21, align 8
-  %23 = icmp eq i64 %22, -1
-  br i1 %23, label %32, label %24
-
-24:                                               ; preds = %16
-  %25 = icmp eq i64 %22, %0
-  br i1 %25, label %26, label %29
-
-26:                                               ; preds = %24
-  store i64 -2, ptr %21, align 8
-  %27 = add i64 %18, -1
-  store i64 %27, ptr @kat_child_n, align 8
-  %28 = add i64 %17, 1
-  store i64 %28, ptr @kat_child_tombs, align 8
-  br label %32
-
-29:                                               ; preds = %24
-  %30 = add nuw i64 %19, 1
-  %31 = and i64 %30, %11
-  br label %32
-
-32:                                               ; preds = %16, %29, %26
-  %33 = phi i64 [ %17, %29 ], [ %28, %26 ], [ %17, %16 ]
-  %34 = phi i64 [ %18, %29 ], [ %27, %26 ], [ %18, %16 ]
-  %35 = phi i64 [ %31, %29 ], [ %19, %26 ], [ %19, %16 ]
-  %36 = phi i64 [ %20, %29 ], [ 1, %26 ], [ %20, %16 ]
-  %37 = phi i1 [ true, %29 ], [ false, %26 ], [ false, %16 ]
-  br i1 %37, label %16, label %38
-
-38:                                               ; preds = %32, %1
-  %39 = phi i64 [ 0, %1 ], [ %36, %32 ]
-  %40 = tail call i32 @pthread_mutex_unlock(ptr @kat_child_mu)
-  ret i64 %39
-}
-
-define i64 @kat_child_is_live(i64 %0) {
-  %2 = tail call i32 @pthread_mutex_lock(ptr @kat_child_mu)
-  %3 = icmp sgt i64 %0, 0
-  %4 = load i64, ptr @kat_child_cap, align 8
-  %5 = icmp ne i64 %4, 0
-  %6 = select i1 %3, i1 %5, i1 false
-  br i1 %6, label %7, label %29
-
-7:                                                ; preds = %1
-  %8 = mul i64 %0, -7046029254386353131
-  %9 = lshr i64 %8, 29
-  %10 = xor i64 %9, %8
-  %11 = add i64 %4, -1
-  %12 = and i64 %11, %10
-  %13 = load ptr, ptr @kat_child_slots, align 8
-  br label %14
-
-14:                                               ; preds = %25, %7
-  %15 = phi i64 [ %12, %7 ], [ %26, %25 ]
-  %16 = phi i64 [ 0, %7 ], [ %27, %25 ]
-  %17 = getelementptr inbounds nuw [8 x i8], ptr %13, i64 %15
-  %18 = load i64, ptr %17, align 8
-  %19 = icmp eq i64 %18, -1
-  br i1 %19, label %25, label %20
-
-20:                                               ; preds = %14
-  %21 = icmp eq i64 %18, %0
-  br i1 %21, label %25, label %22
-
-22:                                               ; preds = %20
-  %23 = add nuw i64 %15, 1
-  %24 = and i64 %23, %11
-  br label %25
-
-25:                                               ; preds = %20, %14, %22
-  %26 = phi i64 [ %24, %22 ], [ %15, %14 ], [ %15, %20 ]
-  %27 = phi i64 [ %16, %22 ], [ %16, %14 ], [ 1, %20 ]
-  %28 = phi i1 [ true, %22 ], [ false, %14 ], [ false, %20 ]
-  br i1 %28, label %14, label %29
-
-29:                                               ; preds = %25, %1
-  %30 = phi i64 [ 0, %1 ], [ %27, %25 ]
-  %31 = tail call i32 @pthread_mutex_unlock(ptr @kat_child_mu)
-  ret i64 %30
-}
-
-declare i32 @sem_post(ptr noundef)
-
-declare i32 @sem_wait(ptr noundef)
-
-declare i32 @sigaddset(ptr noundef, i32 noundef)
-
-declare i32 @pthread_sigmask(i32 noundef, ptr noundef, ptr noundef)
-
-
-
-declare ptr @pthread_getspecific(i32 noundef)
-
-declare i32 @pthread_mutex_trylock(ptr noundef)
-
-define internal fastcc void @kat_gc_park_self() unnamed_addr {
-  %1 = alloca i8, align 1
-  %2 = load i1, ptr @kat_gc_tls_ready, align 4
-  br i1 %2, label %3, label %6
-
-3:                                                ; preds = %0
-  %4 = load i32, ptr @kat_gc_tls_key, align 4
-  %5 = call ptr @pthread_getspecific(i32 %4)
-  br label %6
-
-6:                                                ; preds = %0, %3
-  %7 = phi ptr [ %5, %3 ], [ null, %0 ]
-  %8 = icmp eq ptr %7, null
-  br i1 %8, label %9, label %16
-
-9:                                                ; preds = %6
-  %10 = load i1, ptr @kat_gc_collecting, align 8
-  br i1 %10, label %11, label %34
-
-11:                                               ; preds = %9
-  %12 = load i1, ptr @kat_gc_collecting, align 8
-  br i1 %12, label %13, label %34
-
-13:                                               ; preds = %11, %13
-  %14 = call i32 @sched_yield()
-  %15 = load i1, ptr @kat_gc_collecting, align 8
-  br i1 %15, label %13, label %34
-
-16:                                               ; preds = %6
-  %17 = call i32 @pthread_mutex_lock(ptr @kat_gc_reg_mu)
-  %18 = load i1, ptr @kat_gc_collecting, align 8
-  br i1 %18, label %21, label %19
-
-19:                                               ; preds = %16
-  %20 = call i32 @pthread_mutex_unlock(ptr @kat_gc_reg_mu)
-  br label %34
-
-21:                                               ; preds = %16
-  store volatile i8 0, ptr %1, align 1
-  %22 = getelementptr inbounds nuw i8, ptr %7, i64 32
-  store ptr %1, ptr %22, align 8
-  %23 = getelementptr inbounds nuw i8, ptr %7, i64 16
-  store i32 2, ptr %23, align 8
-  %24 = getelementptr inbounds nuw i8, ptr %7, i64 1064
-  %25 = call i32 @_setjmp(ptr %24)
-  %26 = icmp eq i32 %25, 0
-  %27 = load i1, ptr @kat_gc_collecting, align 8
-  %28 = select i1 %26, i1 %27, i1 false
-  br i1 %28, label %29, label %32
-
-29:                                               ; preds = %21, %29
-  %30 = call i32 @pthread_cond_wait(ptr @kat_gc_reg_cond, ptr @kat_gc_reg_mu)
-  %31 = load i1, ptr @kat_gc_collecting, align 8
-  br i1 %31, label %29, label %32
-
-32:                                               ; preds = %29, %21
-  store i32 1, ptr %23, align 8
-  %33 = call i32 @pthread_mutex_unlock(ptr @kat_gc_reg_mu)
-  br label %34
-
-34:                                               ; preds = %13, %11, %9, %32, %19
-  ret void
-}
-
-
-declare i32 @pthread_cond_timedwait(ptr noundef, ptr noundef, ptr noundef)
-
-declare i32 @pthread_kill(i64 noundef, i32 noundef)
-
-declare i32 @_setjmp(ptr noundef) returns_twice
-
-define internal fastcc void @kat_gc_scan(ptr %0, ptr %1, ptr %2, ptr %3, i64 %4, ptr %5, ptr %6, i64 %7, i64 %8, ptr %9) unnamed_addr {
-  %11 = ptrtoint ptr %0 to i64
-  %12 = and i64 %11, -8
-  %13 = ptrtoint ptr %1 to i64
-  %14 = add i64 %12, 8
-  %15 = icmp ugt i64 %14, %13
-  br i1 %15, label %22, label %16
-
-16:                                               ; preds = %10
-  %17 = icmp eq i64 %4, 0
-  %18 = icmp slt i64 %4, 4096
-  %19 = icmp sgt i64 %4, 1
-  %20 = add nsw i64 %4, -1
-  %21 = icmp sgt i64 %4, 0
-  br label %23
-
-22:                                               ; preds = %192, %10
-  ret void
-
-23:                                               ; preds = %16, %192
-  %24 = phi i64 [ %14, %16 ], [ %193, %192 ]
-  %25 = phi i64 [ %12, %16 ], [ %24, %192 ]
-  %26 = inttoptr i64 %25 to ptr
-  %27 = load i64, ptr %26, align 1
-  %28 = icmp ult i64 %27, %7
-  %29 = icmp ugt i64 %27, %8
-  %30 = or i1 %28, %29
-  %31 = or i1 %17, %30
-  br i1 %31, label %192, label %32
-
-32:                                               ; preds = %23
-  %33 = icmp ne i64 %27, 0
-  %34 = load i64, ptr @kat_gc_cap, align 8
-  %35 = icmp ne i64 %34, 0
-  %36 = select i1 %33, i1 %35, i1 false
-  br i1 %36, label %37, label %68
-
-37:                                               ; preds = %32
-  %38 = inttoptr i64 %27 to ptr
-  %39 = getelementptr inbounds i8, ptr %38, i64 -16
-  %40 = add nsw i64 %34, -1
-  %41 = icmp sgt i64 %34, 0
-  br i1 %41, label %42, label %68
-
-42:                                               ; preds = %37
-  %43 = ptrtoint ptr %39 to i64
-  %44 = lshr i64 %43, 4
-  %45 = mul i64 %44, -7046029254386353131
-  %46 = lshr i64 %45, 32
-  %47 = and i64 %40, %46
-  %48 = load ptr, ptr @kat_gc_slots, align 8
-  br label %52
-
-49:                                               ; preds = %64
-  %50 = add nuw nsw i64 %54, 1
-  %51 = icmp eq i64 %50, %34
-  br i1 %51, label %68, label %52
-
-52:                                               ; preds = %49, %42
-  %53 = phi ptr [ undef, %42 ], [ %67, %49 ]
-  %54 = phi i64 [ 0, %42 ], [ %50, %49 ]
-  %55 = phi i64 [ %47, %42 ], [ %65, %49 ]
-  %56 = getelementptr inbounds nuw [8 x i8], ptr %48, i64 %55
-  %57 = load ptr, ptr %56, align 8
-  %58 = icmp eq ptr %57, null
-  br i1 %58, label %64, label %59
-
-59:                                               ; preds = %52
-  %60 = icmp eq ptr %57, %39
-  br i1 %60, label %64, label %61
-
-61:                                               ; preds = %59
-  %62 = add i64 %55, 1
-  %63 = and i64 %62, %40
-  br label %64
-
-64:                                               ; preds = %61, %59, %52
-  %65 = phi i64 [ %55, %52 ], [ %63, %61 ], [ %55, %59 ]
-  %66 = phi i1 [ false, %52 ], [ true, %61 ], [ false, %59 ]
-  %67 = phi ptr [ null, %52 ], [ %53, %61 ], [ %57, %59 ]
-  br i1 %66, label %49, label %68
-
-68:                                               ; preds = %64, %49, %37, %32
-  %69 = phi ptr [ null, %32 ], [ null, %37 ], [ %67, %64 ], [ null, %49 ]
-  %70 = icmp eq ptr %69, null
-  br i1 %70, label %77, label %71
-
-71:                                               ; preds = %68
-  %72 = getelementptr inbounds nuw i8, ptr %69, i64 8
-  %73 = load i64, ptr %72, align 8
-  %74 = load i64, ptr @kat_gc_epoch, align 8
-  %75 = icmp eq i64 %73, %74
-  br i1 %75, label %192, label %76
-
-76:                                               ; preds = %71
-  store i64 %74, ptr %72, align 8
-  br label %187
-
-77:                                               ; preds = %68
-  %78 = load i32, ptr %9, align 4
-  %79 = add i32 %78, 7
-  %80 = icmp ult i32 %79, 8
-  br i1 %80, label %81, label %104
-
-81:                                               ; preds = %77
-  %82 = add nsw i32 %78, -1
-  store i32 %82, ptr %9, align 4
-  br i1 %21, label %83, label %192
-
-83:                                               ; preds = %81, %101
-  %84 = phi i64 [ %102, %101 ], [ 0, %81 ]
-  %85 = getelementptr inbounds nuw [8 x i8], ptr %2, i64 %84
-  %86 = load ptr, ptr %85, align 8
-  %87 = ptrtoint ptr %86 to i64
-  %88 = add i64 %87, 16
-  %89 = icmp ult i64 %27, %88
-  br i1 %89, label %101, label %90
-
-90:                                               ; preds = %83
-  %91 = getelementptr inbounds nuw [8 x i8], ptr %3, i64 %84
-  %92 = load i64, ptr %91, align 8
-  %93 = add i64 %92, %88
-  %94 = icmp ugt i64 %27, %93
-  br i1 %94, label %101, label %95
-
-95:                                               ; preds = %90
-  %96 = getelementptr inbounds nuw i8, ptr %86, i64 8
-  %97 = load i64, ptr %96, align 8
-  %98 = load i64, ptr @kat_gc_epoch, align 8
-  %99 = icmp eq i64 %97, %98
-  br i1 %99, label %192, label %100
-
-100:                                              ; preds = %95
-  store i64 %98, ptr %96, align 8
-  br label %187
-
-101:                                              ; preds = %90, %83
-  %102 = add nuw nsw i64 %84, 1
-  %103 = icmp eq i64 %102, %4
-  br i1 %103, label %192, label %83
-
-104:                                              ; preds = %77
-  %105 = icmp eq i32 %78, 1
-  br i1 %105, label %155, label %106
-
-106:                                              ; preds = %104
-  %107 = load i64, ptr @kat_gc_sort_aux_cap, align 8
-  %108 = icmp slt i64 %107, %4
-  %109 = or i1 %18, %108
-  br i1 %109, label %110, label %111
-
-110:                                              ; preds = %106
-  tail call void @qsort(ptr %2, i64 %4, i64 8, ptr @kat_gc_hdr_cmp)
-  br label %154
-
-111:                                              ; preds = %106
-  %112 = load ptr, ptr @kat_gc_sort_aux, align 8
-  br label %113
-
-113:                                              ; preds = %137, %111
-  %114 = phi i64 [ 0, %111 ], [ %138, %137 ]
-  %115 = phi ptr [ %2, %111 ], [ %116, %137 ]
-  %116 = phi ptr [ %112, %111 ], [ %115, %137 ]
-  tail call void @llvm.memset.p0.i64(ptr align 16 dereferenceable(262144) @kat_gc_sort_live.counts, i8 0, i64 262144, i1 false)
-  br label %117
-
-117:                                              ; preds = %117, %113
-  %118 = phi i64 [ 0, %113 ], [ %127, %117 ]
-  %119 = getelementptr inbounds nuw [8 x i8], ptr %115, i64 %118
-  %120 = load ptr, ptr %119, align 8
-  %121 = ptrtoint ptr %120 to i64
-  %122 = lshr i64 %121, %114
-  %123 = and i64 %122, 65535
-  %124 = getelementptr inbounds nuw [4 x i8], ptr @kat_gc_sort_live.counts, i64 %123
-  %125 = load i32, ptr %124, align 4
-  %126 = add i32 %125, 1
-  store i32 %126, ptr %124, align 4
-  %127 = add nuw nsw i64 %118, 1
-  %128 = icmp eq i64 %127, %4
-  br i1 %128, label %129, label %117
-
-129:                                              ; preds = %117, %129
-  %130 = phi i64 [ %135, %129 ], [ 0, %117 ]
-  %131 = phi i32 [ %134, %129 ], [ 0, %117 ]
-  %132 = getelementptr inbounds nuw [4 x i8], ptr @kat_gc_sort_live.counts, i64 %130
-  %133 = load i32, ptr %132, align 4
-  store i32 %131, ptr %132, align 4
-  %134 = add i32 %133, %131
-  %135 = add nuw nsw i64 %130, 1
-  %136 = icmp eq i64 %135, 65536
-  br i1 %136, label %140, label %129
-
-137:                                              ; preds = %140
-  %138 = add nuw nsw i64 %114, 16
-  %139 = icmp samesign ult i64 %114, 48
-  br i1 %139, label %113, label %154
-
-140:                                              ; preds = %129, %140
-  %141 = phi i64 [ %152, %140 ], [ 0, %129 ]
-  %142 = getelementptr inbounds nuw [8 x i8], ptr %115, i64 %141
-  %143 = load ptr, ptr %142, align 8
-  %144 = ptrtoint ptr %143 to i64
-  %145 = lshr i64 %144, %114
-  %146 = and i64 %145, 65535
-  %147 = getelementptr inbounds nuw [4 x i8], ptr @kat_gc_sort_live.counts, i64 %146
-  %148 = load i32, ptr %147, align 4
-  %149 = add i32 %148, 1
-  store i32 %149, ptr %147, align 4
-  %150 = zext i32 %148 to i64
-  %151 = getelementptr inbounds nuw [8 x i8], ptr %116, i64 %150
-  store ptr %143, ptr %151, align 8
-  %152 = add nuw nsw i64 %141, 1
-  %153 = icmp eq i64 %152, %4
-  br i1 %153, label %137, label %140
-
-154:                                              ; preds = %137, %110
-  store i32 1, ptr %9, align 4
-  br label %155
-
-155:                                              ; preds = %154, %104
-  br i1 %19, label %156, label %172
-
-156:                                              ; preds = %155, %156
-  %157 = phi i64 [ %170, %156 ], [ 0, %155 ]
-  %158 = phi i64 [ %169, %156 ], [ %20, %155 ]
-  %159 = sub i64 %158, %157
-  %160 = add i64 %159, 1
-  %161 = lshr i64 %160, 1
-  %162 = add nuw nsw i64 %161, %157
-  %163 = getelementptr inbounds nuw [8 x i8], ptr %2, i64 %162
-  %164 = load ptr, ptr %163, align 8
-  %165 = ptrtoint ptr %164 to i64
-  %166 = add i64 %165, 16
-  %167 = icmp ugt i64 %166, %27
-  %168 = add nsw i64 %162, -1
-  %169 = select i1 %167, i64 %168, i64 %158
-  %170 = select i1 %167, i64 %157, i64 %162
-  %171 = icmp slt i64 %170, %169
-  br i1 %171, label %156, label %172
-
-172:                                              ; preds = %156, %155
-  %173 = phi i64 [ 0, %155 ], [ %170, %156 ]
-  %174 = getelementptr inbounds nuw [8 x i8], ptr %2, i64 %173
-  %175 = load ptr, ptr %174, align 8
-  %176 = ptrtoint ptr %175 to i64
-  %177 = add i64 %176, 16
-  %178 = load i64, ptr %175, align 8
-  %179 = add i64 %177, %178
-  %180 = icmp ugt i64 %27, %179
-  br i1 %180, label %192, label %181
-
-181:                                              ; preds = %172
-  %182 = getelementptr inbounds nuw i8, ptr %175, i64 8
-  %183 = load i64, ptr %182, align 8
-  %184 = load i64, ptr @kat_gc_epoch, align 8
-  %185 = icmp eq i64 %183, %184
-  br i1 %185, label %192, label %186
-
-186:                                              ; preds = %181
-  store i64 %184, ptr %182, align 8
-  br label %187
-
-187:                                              ; preds = %76, %100, %186
-  %188 = phi ptr [ %175, %186 ], [ %86, %100 ], [ %69, %76 ]
-  %189 = load i64, ptr %6, align 8
-  %190 = add nsw i64 %189, 1
-  store i64 %190, ptr %6, align 8
-  %191 = getelementptr inbounds [8 x i8], ptr %5, i64 %189
-  store ptr %188, ptr %191, align 8
-  br label %192
-
-192:                                              ; preds = %101, %187, %181, %172, %95, %81, %71, %23
-  %193 = add i64 %24, 8
-  %194 = icmp ugt i64 %193, %13
-  br i1 %194, label %22, label %23
-}
-
-define internal fastcc void @kat_gc_trim_heap() unnamed_addr {
-  %1 = load i64, ptr @kat_gc_cap, align 8
-  %2 = icmp sgt i64 %1, 16383
-  br i1 %2, label %3, label %43
-
-3:                                                ; preds = %0
-  %4 = load i64, ptr @kat_gc_live_n, align 8
-  %5 = shl nsw i64 %4, 3
-  %6 = icmp slt i64 %5, %1
-  br i1 %6, label %7, label %43
-
-7:                                                ; preds = %3
-  %8 = shl nsw i64 %4, 1
-  br label %9
-
-9:                                                ; preds = %9, %7
-  %10 = phi i64 [ %12, %9 ], [ 1024, %7 ]
-  %11 = icmp slt i64 %10, %8
-  %12 = shl nsw i64 %10, 1
-  br i1 %11, label %9, label %13
-
-13:                                               ; preds = %9
-  %14 = tail call ptr @calloc(i64 %10, i64 8)
-  %15 = icmp eq ptr %14, null
-  br i1 %15, label %43, label %16
-
-16:                                               ; preds = %13
-  %17 = load ptr, ptr @kat_gc_slots, align 8
-  %18 = add nsw i64 %10, -1
-  br label %21
-
-19:                                               ; preds = %40
-  %20 = load ptr, ptr @kat_gc_slots, align 8
-  tail call void @free(ptr %20)
-  store ptr %14, ptr @kat_gc_slots, align 8
-  store i64 %10, ptr @kat_gc_cap, align 8
-  store i64 0, ptr @kat_gc_tombs, align 8
-  br label %43
-
-21:                                               ; preds = %40, %16
-  %22 = phi i64 [ 0, %16 ], [ %41, %40 ]
-  %23 = getelementptr inbounds nuw [8 x i8], ptr %17, i64 %22
-  %24 = load ptr, ptr %23, align 8
-  %25 = icmp ult ptr %24, inttoptr (i64 2 to ptr)
-  br i1 %25, label %40, label %26
-
-26:                                               ; preds = %21
-  %27 = ptrtoint ptr %24 to i64
-  %28 = lshr i64 %27, 4
-  %29 = mul i64 %28, -7046029254386353131
-  %30 = lshr i64 %29, 32
-  br label %31
-
-31:                                               ; preds = %31, %26
-  %32 = phi i64 [ %30, %26 ], [ %37, %31 ]
-  %33 = and i64 %32, %18
-  %34 = getelementptr inbounds nuw [8 x i8], ptr %14, i64 %33
-  %35 = load ptr, ptr %34, align 8
-  %36 = icmp eq ptr %35, null
-  %37 = add i64 %33, 1
-  br i1 %36, label %38, label %31
-
-38:                                               ; preds = %31
-  %39 = getelementptr inbounds nuw [8 x i8], ptr %14, i64 %33
-  store ptr %24, ptr %39, align 8
-  br label %40
-
-40:                                               ; preds = %38, %21
-  %41 = add nuw nsw i64 %22, 1
-  %42 = icmp eq i64 %41, %1
-  br i1 %42, label %19, label %21
-
-43:                                               ; preds = %19, %13, %3, %0
-  %44 = load i64, ptr @kat_gc_fl_bytes, align 8
-  %45 = icmp sgt i64 %44, 262144
-  br i1 %45, label %46, label %60
-
-46:                                               ; preds = %43, %90
-  %47 = phi i64 [ %91, %90 ], [ 0, %43 ]
-  %48 = getelementptr inbounds nuw [8 x i8], ptr @kat_gc_fl, i64 %47
-  %49 = load ptr, ptr %48, align 8
-  %50 = load i64, ptr @kat_gc_fl_bytes, align 8
-  %51 = icmp ne ptr %49, null
-  %52 = icmp sgt i64 %50, 262144
-  %53 = select i1 %51, i1 %52, i1 false
-  br i1 %53, label %54, label %90
-
-54:                                               ; preds = %46
-  %55 = shl nuw nsw i64 %47, 4
-  %56 = add nuw nsw i64 %55, 16
-  %57 = load i64, ptr @kat_gc_slabs_n, align 8
-  %58 = icmp sgt i64 %57, 0
-  %59 = load ptr, ptr @kat_gc_slabs, align 8
-  br label %63
-
-60:                                               ; preds = %90, %43
-  %61 = load i64, ptr @kat_gc_slab_bytes, align 8
-  %62 = icmp sgt i64 %61, 262144
-  br i1 %62, label %96, label %128
-
-63:                                               ; preds = %54, %86
-  %64 = phi ptr [ %49, %54 ], [ %67, %86 ]
-  %65 = phi i64 [ %50, %54 ], [ %68, %86 ]
-  %66 = load i64, ptr %64, align 8
-  %67 = inttoptr i64 %66 to ptr
-  store ptr %67, ptr %48, align 8
-  %68 = sub nsw i64 %65, %56
-  store i64 %68, ptr @kat_gc_fl_bytes, align 8
-  %69 = ptrtoint ptr %64 to i64
-  br i1 %58, label %73, label %85
-
-70:                                               ; preds = %73
-  %71 = add nuw nsw i64 %75, 1
-  %72 = icmp eq i64 %71, %57
-  br i1 %72, label %82, label %73
-
-73:                                               ; preds = %63, %70
-  %74 = phi i64 [ %81, %70 ], [ undef, %63 ]
-  %75 = phi i64 [ %71, %70 ], [ 0, %63 ]
-  %76 = getelementptr inbounds nuw [24 x i8], ptr %59, i64 %75
-  %77 = load ptr, ptr %76, align 8
-  %78 = ptrtoint ptr %77 to i64
-  %79 = sub i64 %69, %78
-  %80 = icmp ugt i64 %79, 65535
-  %81 = select i1 %80, i64 %74, i64 %75
-  br i1 %80, label %70, label %82
-
-82:                                               ; preds = %73, %70
-  %83 = phi i64 [ %81, %73 ], [ -1, %70 ]
-  %84 = icmp slt i64 %83, 0
-  br i1 %84, label %85, label %86
-
-85:                                               ; preds = %63, %82
-  tail call void @free(ptr %64)
-  br label %86
-
-86:                                               ; preds = %85, %82
-  %87 = icmp ne i64 %66, 0
-  %88 = icmp sgt i64 %68, 262144
-  %89 = select i1 %87, i1 %88, i1 false
-  br i1 %89, label %63, label %90
-
-90:                                               ; preds = %86, %46
-  %91 = add nuw nsw i64 %47, 1
-  %92 = icmp samesign ult i64 %47, 63
-  %93 = load i64, ptr @kat_gc_fl_bytes, align 8
-  %94 = icmp sgt i64 %93, 262144
-  %95 = select i1 %92, i1 %94, i1 false
-  br i1 %95, label %46, label %60
-
-96:                                               ; preds = %60
-  tail call fastcc void @kat_gc_slab_audit()
-  store i1 false, ptr @kat_gc_slab_no_recycle, align 8
-  %97 = load i64, ptr @kat_gc_slabs_n, align 8
-  %98 = load i64, ptr @kat_gc_slab_bytes, align 8
-  %99 = icmp sgt i64 %97, 0
-  %100 = icmp sgt i64 %98, 262144
-  %101 = select i1 %99, i1 %100, i1 false
-  br i1 %101, label %102, label %128
-
-102:                                              ; preds = %96
-  %103 = load ptr, ptr @kat_gc_slabs, align 8
-  br label %104
-
-104:                                              ; preds = %102, %115
-  %105 = phi i64 [ 0, %102 ], [ %116, %115 ]
-  %106 = phi i64 [ %97, %102 ], [ %112, %115 ]
-  %107 = phi i64 [ %98, %102 ], [ %111, %115 ]
-  %108 = getelementptr inbounds nuw [24 x i8], ptr %103, i64 %105
-  %109 = getelementptr inbounds nuw i8, ptr %108, i64 16
-  br label %110
-
-110:                                              ; preds = %104, %120
-  %111 = phi i64 [ %107, %104 ], [ %122, %120 ]
-  %112 = phi i64 [ %106, %104 ], [ %123, %120 ]
-  %113 = load i64, ptr %109, align 8
-  %114 = icmp eq i64 %113, 0
-  br i1 %114, label %115, label %120
-
-115:                                              ; preds = %110
-  %116 = add nuw nsw i64 %105, 1
-  %117 = icmp slt i64 %116, %112
-  %118 = icmp sgt i64 %111, 262144
-  %119 = select i1 %117, i1 %118, i1 false
-  br i1 %119, label %104, label %128
-
-120:                                              ; preds = %110
-  %121 = load ptr, ptr %108, align 8
-  tail call void @free(ptr %121)
-  %122 = add nsw i64 %111, -65536
-  store i64 %122, ptr @kat_gc_slab_bytes, align 8
-  %123 = add nsw i64 %112, -1
-  store i64 %123, ptr @kat_gc_slabs_n, align 8
-  %124 = getelementptr inbounds [24 x i8], ptr %103, i64 %123
-  tail call void @llvm.memcpy.p0.p0.i64(ptr align 8 dereferenceable(24) %108, ptr align 8 dereferenceable(24) %124, i64 24, i1 false)
-  store i64 -1, ptr @kat_gc_slab_cur, align 8
-  %125 = icmp slt i64 %105, %123
-  %126 = icmp sgt i64 %111, 327680
-  %127 = select i1 %125, i1 %126, i1 false
-  br i1 %127, label %110, label %128
-
-128:                                              ; preds = %115, %120, %96, %60
-  %129 = icmp eq ptr @malloc_trim, null
-  br i1 %129, label %132, label %130
-
-130:                                              ; preds = %128
-  %131 = tail call i32 @malloc_trim(i64 0)
-  br label %132
-
-132:                                              ; preds = %130, %128
-  ret void
-}
-
-declare double @llvm.fmuladd.f64(double, double, double)
-
-
-define internal i32 @kat_gc_hdr_cmp(ptr %0, ptr %1) {
-  %3 = load ptr, ptr %0, align 8
-  %4 = load ptr, ptr %1, align 8
-  %5 = icmp ugt ptr %3, %4
-  %6 = zext i1 %5 to i32
-  %7 = icmp ult ptr %3, %4
-  %8 = sext i1 %7 to i32
-  %9 = add nsw i32 %8, %6
-  ret i32 %9
-}
-
-define internal fastcc void @kat_gc_slab_audit() unnamed_addr {
-  %1 = load i64, ptr @kat_gc_slabs_n, align 8
-  %2 = icmp sgt i64 %1, 0
-  br i1 %2, label %3, label %5
-
-3:                                                ; preds = %0
-  %4 = load ptr, ptr @kat_gc_slabs, align 8
-  br label %12
-
-5:                                                ; preds = %12, %0
-  %6 = load i64, ptr @kat_gc_cap, align 8
-  %7 = icmp sgt i64 %6, 0
-  br i1 %7, label %8, label %18
-
-8:                                                ; preds = %5
-  %9 = load ptr, ptr @kat_gc_slots, align 8
-  %10 = icmp sgt i64 %1, 0
-  %11 = load ptr, ptr @kat_gc_slabs, align 8
-  br label %21
-
-12:                                               ; preds = %3, %12
-  %13 = phi i64 [ 0, %3 ], [ %16, %12 ]
-  %14 = getelementptr inbounds nuw [24 x i8], ptr %4, i64 %13
-  %15 = getelementptr inbounds nuw i8, ptr %14, i64 16
-  store i64 1, ptr %15, align 8
-  %16 = add nuw nsw i64 %13, 1
-  %17 = icmp eq i64 %16, %1
-  br i1 %17, label %5, label %12
-
-18:                                               ; preds = %46, %5
-  %19 = icmp sgt i64 %1, 0
-  %20 = load ptr, ptr @kat_gc_slabs, align 8
-  br label %50
-
-21:                                               ; preds = %8, %46
-  %22 = phi i64 [ 0, %8 ], [ %47, %46 ]
-  %23 = getelementptr inbounds nuw [8 x i8], ptr %9, i64 %22
-  %24 = load ptr, ptr %23, align 8
-  %25 = ptrtoint ptr %24 to i64
-  %26 = icmp ult ptr %24, inttoptr (i64 2 to ptr)
-  br i1 %26, label %46, label %27
-
-27:                                               ; preds = %21
-  br i1 %10, label %31, label %40
-
-28:                                               ; preds = %31
-  %29 = add nuw nsw i64 %33, 1
-  %30 = icmp eq i64 %29, %1
-  br i1 %30, label %40, label %31
-
-31:                                               ; preds = %27, %28
-  %32 = phi i64 [ %39, %28 ], [ undef, %27 ]
-  %33 = phi i64 [ %29, %28 ], [ 0, %27 ]
-  %34 = getelementptr inbounds nuw [24 x i8], ptr %11, i64 %33
-  %35 = load ptr, ptr %34, align 8
-  %36 = ptrtoint ptr %35 to i64
-  %37 = sub i64 %25, %36
-  %38 = icmp ugt i64 %37, 65535
-  %39 = select i1 %38, i64 %32, i64 %33
-  br i1 %38, label %28, label %40
-
-40:                                               ; preds = %28, %31, %27
-  %41 = phi i64 [ -1, %27 ], [ %39, %31 ], [ -1, %28 ]
-  %42 = icmp sgt i64 %41, -1
-  br i1 %42, label %43, label %46
-
-43:                                               ; preds = %40
-  %44 = getelementptr inbounds nuw [24 x i8], ptr %11, i64 %41
-  %45 = getelementptr inbounds nuw i8, ptr %44, i64 16
-  store i64 0, ptr %45, align 8
-  br label %46
-
-46:                                               ; preds = %40, %43, %21
-  %47 = add nuw nsw i64 %22, 1
-  %48 = icmp eq i64 %47, %6
-  br i1 %48, label %18, label %21
-
-49:                                               ; preds = %55
-  ret void
-
-50:                                               ; preds = %18, %55
-  %51 = phi i64 [ 0, %18 ], [ %56, %55 ]
-  %52 = getelementptr inbounds nuw [8 x i8], ptr @kat_gc_fl, i64 %51
-  %53 = load ptr, ptr %52, align 8
-  %54 = icmp eq ptr %53, null
-  br i1 %54, label %55, label %58
-
-55:                                               ; preds = %79, %50
-  %56 = add nuw nsw i64 %51, 1
-  %57 = icmp eq i64 %56, 64
-  br i1 %57, label %49, label %50
-
-58:                                               ; preds = %50, %79
-  %59 = phi ptr [ %81, %79 ], [ %53, %50 ]
-  %60 = ptrtoint ptr %59 to i64
-  br i1 %19, label %64, label %73
-
-61:                                               ; preds = %64
-  %62 = add nuw nsw i64 %66, 1
-  %63 = icmp eq i64 %62, %1
-  br i1 %63, label %73, label %64
-
-64:                                               ; preds = %58, %61
-  %65 = phi i64 [ %72, %61 ], [ undef, %58 ]
-  %66 = phi i64 [ %62, %61 ], [ 0, %58 ]
-  %67 = getelementptr inbounds nuw [24 x i8], ptr %20, i64 %66
-  %68 = load ptr, ptr %67, align 8
-  %69 = ptrtoint ptr %68 to i64
-  %70 = sub i64 %60, %69
-  %71 = icmp ugt i64 %70, 65535
-  %72 = select i1 %71, i64 %65, i64 %66
-  br i1 %71, label %61, label %73
-
-73:                                               ; preds = %61, %64, %58
-  %74 = phi i64 [ -1, %58 ], [ %72, %64 ], [ -1, %61 ]
-  %75 = icmp sgt i64 %74, -1
-  br i1 %75, label %76, label %79
-
-76:                                               ; preds = %73
-  %77 = getelementptr inbounds nuw [24 x i8], ptr %20, i64 %74
-  %78 = getelementptr inbounds nuw i8, ptr %77, i64 16
-  store i64 0, ptr %78, align 8
-  br label %79
-
-79:                                               ; preds = %76, %73
-  %80 = load i64, ptr %59, align 8
-  %81 = inttoptr i64 %80 to ptr
-  %82 = icmp eq i64 %80, 0
-  br i1 %82, label %55, label %58
-}
-
-declare extern_weak i32 @malloc_trim(i64 noundef)
-
-declare ptr @calloc(i64 noundef, i64 noundef)
-
-declare void @abort()
-
-
-declare i64 @llvm.umin.i64(i64, i64)
-
-
-declare i64 @llvm.smin.i64(i64, i64)
+; External runtime: llvm_stats.c + llvm_gc.c beside
+; llvm_backend.py, compiled to cached bitcode objects by
+; the user's clang at link time (runtime_objects above).
+; No pre-generated IR is embedded here: the old embedding
+; used Clang-23 f0x hex floats (clang <= 22 rejects them)
+; and baked the dev machine's glibc struct layouts into
+; every .ll. --emit-llvm users: link llvm_gc.c and
+; llvm_stats.c alongside the .ll (clang prog.ll llvm_gc.c
+; llvm_stats.c -lm -pthread).
+declare double @kat_llvm_stat(i64, ptr, i64, double, ptr)
+@kat_gc_strict = external global i64
+declare void @kat_gc_init(ptr, i64) noinline
+declare ptr @kat_gc_thread_enter()
+declare void @kat_gc_thread_register(ptr) noinline
+declare void @kat_gc_thread_exit()
+declare i64 @kat_gc_collect() noinline
+declare ptr @kat_gc_malloc(i64)
+declare void @kat_gc_free(ptr)
+declare void @kat_gc_free_buf(ptr)
+declare i64 @kat_gc_is_live(ptr)
+declare void @kat_llvm_drop_ptr(ptr)
+declare void @kat_llvm_retain_ptr(ptr)
+declare void @kat_llvm_set_drop(ptr, ptr)
+declare ptr @kat_gc_realloc(ptr, i64) noinline
+declare i64 @kat_gc_live()
+declare i64 @kat_alloc_live()
+declare i64 @kat_gc_collections()
+declare double @kat_gc_pause_max_ms()
+declare double @kat_gc_pause_avg_ms()
+declare i64 @kat_fd_track(i64)
+declare i64 @kat_fd_untrack(i64)
+declare i64 @kat_fd_is_live(i64)
+declare i64 @kat_child_track(i64)
+declare i64 @kat_child_untrack(i64)
+declare i64 @kat_child_is_live(i64)
 """.strip()
 
 

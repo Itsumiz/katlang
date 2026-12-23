@@ -119,19 +119,24 @@
  * instead of pinning RSS at the burst peak forever. Small or
  * steady-state cycles never trim, so churn benches pay nothing.
  *
- * The IR in llvm_backend.py's _RUNTIME is generated from this
- * file; regenerate after editing with
- *   python3 regen_llvm_gc.py        (splice into _RUNTIME)
- *   python3 regen_llvm_gc.py --check (staleness guard)
- * which runs clang -O1 -fno-unroll-loops -S -emit-llvm, strips
- * target/attribute/metadata lines and parameter attributes,
- * drops declares _RUNTIME already has, and restores `noinline`
- * on kat_gc_init/collect/collect_impl/realloc/thread_register
- * and `returns_twice` on @_setjmp --
- * attribute stripping loses both, and inlining
- * the collector (or kat_fn_main into @main, which codegen
- * marks noinline) would put roots above the scanned stack
- * range.
+ * This file is compiled to a cached bitcode object by the
+ * user's clang at link time (llvm_backend.runtime_objects);
+ * _RUNTIME only declares its symbols. No pre-generated IR
+ * is embedded anymore -- the old embedding used Clang-23
+ * f0x hex floats (clang <= 22 rejects them) and baked the
+ * dev machine's glibc layouts into every binary.
+ * regen_llvm_gc.py --check guards against re-embedding.
+ * kat_gc_init/collect/collect_impl/realloc/thread_register
+ * keep __attribute__((noinline)): inlining the collector
+ * (or kat_fn_main into @main, which codegen marks
+ * noinline) would put roots above the scanned stack range.
+ * kat_gc_malloc/free/drop_ptr/retain_ptr/set_drop are
+ * deliberately inlinable so the -flto link folds the
+ * freelist fast path into callers; root safety does not
+ * need them out of line -- any live root must be spilled
+ * to a callee-saved register or stack slot across the
+ * collect call inside an inlined malloc, exactly as
+ * across a malloc call; the scan covers both.
  *
  * Sanitizer note: a conservative stack scan cannot see roots
  * ASan moves to its fake stack, so ASan builds of programs
@@ -180,7 +185,7 @@ enum {
 typedef struct KatGcThread {
     struct KatGcThread *next;
     pthread_t tid;
-    int state;
+    _Atomic int state; /* read by the STW signal handler */
     int parked; /* atomic: handler is parked on release sem */
     void *stack_top;
     void *park_sp; /* interrupted SP (handler) / snapshot SP */
@@ -214,9 +219,12 @@ static int64_t kat_gc_collections_n;
 static int64_t kat_gc_epoch;
 static double kat_gc_pause_max;
 static double kat_gc_pause_total;
-static int64_t kat_gc_strict;
+int64_t kat_gc_strict;  /* external: _RUNTIME loads it */
 static int64_t kat_gc_stress;
-static int64_t kat_gc_collecting;
+/* _Atomic: read by the STW signal handler, written by the
+ * collector; a plain int64 was a data race (Gemini review
+ * 2026-12-24). Lock-free on every supported target. */
+static _Atomic int64_t kat_gc_collecting;
 static void *kat_gc_stack_top;
 static KatGcThread *kat_gc_threads_list;
 static KatGcThread kat_gc_main_thread;
@@ -257,6 +265,15 @@ static KatGcThread *kat_gc_my_slot(void) {
     if (!kat_gc_tls_ready) return NULL;
     return (KatGcThread *)pthread_getspecific(kat_gc_tls_key);
 }
+/* Handler-side slot cache. pthread_getspecific is not on the
+ * POSIX async-signal-safe list, so the STW handler must not
+ * call it (Gemini review 2026-12-24). An initial-exec TLS
+ * pointer is a plain offset load from the thread pointer --
+ * no call, no lock, no lazy allocation -- and Kat binaries
+ * are executables, where initial-exec is always available.
+ * Kept in sync with the pthread key at every setspecific. */
+static __thread KatGcThread *kat_gc_tls_slot
+    __attribute__((tls_model("initial-exec")));
 
 /* Hash registry (slice 24). All helpers assume kat_gc_mu is
  * held (the collector holds it for the whole cycle, so the
@@ -435,17 +452,33 @@ static void kat_gc_drop_put(void *p, void (*fn)(void *)) {
     if (!kat_gc_drops_cap) return; /* OOM: leak, see above */
     size_t mask = (size_t)(kat_gc_drops_cap - 1);
     size_t j = kat_gc_drop_hash(p) & mask;
+    /* Probe the WHOLE chain before reusing a tombstone: p may
+     * already be registered past it (set_drop twice, or the
+     * realloc move path), and inserting a second entry at the
+     * tombstone would let kat_gc_drop_take hand the destructor
+     * out twice (double drop). Gemini review 2026-12-24,
+     * reproduced in a harness before this fix. */
+    int64_t tomb = -1;
     for (int64_t k = 0; k < kat_gc_drops_cap; k++) {
         void *q = kat_gc_drops[j].p;
-        if (!q || q == KAT_GC_DROP_TOMB || q == p) {
-            if (q == KAT_GC_DROP_TOMB)
-                kat_gc_drops_tombs--;
-            if (q != p) kat_gc_drops_n++;
-            kat_gc_drops[j].p = p;
-            kat_gc_drops[j].fn = fn;
+        if (q == p) { kat_gc_drops[j].fn = fn; return; }
+        if (!q) {
+            size_t at = tomb >= 0 ? (size_t)tomb : j;
+            if (tomb >= 0) kat_gc_drops_tombs--;
+            kat_gc_drops_n++;
+            kat_gc_drops[at].p = p;
+            kat_gc_drops[at].fn = fn;
             return;
         }
+        if (q == KAT_GC_DROP_TOMB && tomb < 0)
+            tomb = (int64_t)j;
         j = (j + 1) & mask;
+    }
+    if (tomb >= 0) { /* full table, only tombstones free */
+        kat_gc_drops_tombs--;
+        kat_gc_drops_n++;
+        kat_gc_drops[tomb].p = p;
+        kat_gc_drops[tomb].fn = fn;
     }
 }
 /* Remove and return p's destructor, or NULL. */
@@ -655,8 +688,137 @@ static KatGcHdr *kat_gc_slab_carve(int64_t chunk) {
     s->bump += chunk;
     return h;
 }
-/* Caller holds kat_gc_mu (or is the only thread). */
-static void kat_gc_fl_push_locked(KatGcHdr *h) {
+/* Perf (2026-12-24): nursery registry-skip for small
+ * #nonstrict allocations. Every young object used to pay a
+ * freelist pop plus a hash-registry insert (hash, probe,
+ * tombstone accounting) and the collector then walked a
+ * registry cap sized for the churn peak. Small payloads
+ * (<=48 bytes: most strings, envs, small Vec/Map buffers)
+ * now bump/pop fixed 64-byte slots in one bounded region
+ * (4096 slots, 256 KiB virtual, pages touched only up to
+ * the bump high-water) and skip the registry entirely
+ * while young. The collector finds a young object by slot
+ * arithmetic -- (w - base) >> 6 -- for exact, interior and
+ * one-past-the-end words alike, so marking needs no hash
+ * lookup and no sorted-array search for nursery pointers.
+ * At the sweep, dead young slots recycle through a free
+ * stack and survivors promote IN PLACE into the registry
+ * (state YOUNG -> OLD; conservative roots forbid moving).
+ * Old slots stay in the region until they die, when the
+ * registry sweep recycles the slot through
+ * kat_gc_fl_push_locked below; a region full of old slots
+ * simply falls back to the freelist/registry path, and
+ * heap trimming returns an empty region to the OS.
+ * #strict never allocates here (drop glue needs registry
+ * lookup), so its hot paths pay one predictable NULL
+ * check. Accounting is unchanged: live_n/live_bytes count
+ * young objects from allocation, so gcLive/allocLive match
+ * the C backend exactly. All state is under kat_gc_mu
+ * (or the single-thread fast path); a fork child inherits
+ * the region as-is, like the slabs. */
+#define KAT_GC_NURSERY_SLOT 64
+#define KAT_GC_NURSERY_MAX_PAYLOAD \
+    (KAT_GC_NURSERY_SLOT - KAT_GC_HDR)
+#define KAT_GC_NURSERY_SLOTS 4096
+enum {
+    KAT_GC_SLOT_FREE = 0,
+    KAT_GC_SLOT_YOUNG = 1, /* live, not in the registry */
+    KAT_GC_SLOT_OLD = 2    /* live, promoted to registry */
+};
+static char *kat_gc_nursery;     /* 64-aligned slot base */
+static char *kat_gc_nursery_raw; /* malloc'd block */
+static unsigned char *kat_gc_nursery_state;
+static int32_t *kat_gc_nursery_free;
+static int64_t kat_gc_nursery_free_n;
+static int64_t kat_gc_nursery_bump; /* high-water slot */
+static int64_t kat_gc_nursery_live; /* young + old slots */
+/* Set when no slot can be handed out (region full of
+ * survivors): kat_gc_malloc checks it inline so a
+ * live-set build does not pay a doomed nursery call per
+ * allocation once the region fills. Cleared by any slot
+ * recycle. */
+static int64_t kat_gc_nursery_full;
+/* Lazily reserve the region. Caller holds kat_gc_mu.
+ * Returns 0 on OOM; allocation falls back to the
+ * freelist/registry path. */
+static int kat_gc_nursery_ensure(void) {
+    if (kat_gc_nursery) return 1;
+    char *raw = (char *)malloc(
+        (size_t)KAT_GC_NURSERY_SLOTS * KAT_GC_NURSERY_SLOT +
+        KAT_GC_NURSERY_SLOT);
+    unsigned char *state = (unsigned char *)calloc(
+        KAT_GC_NURSERY_SLOTS, 1);
+    int32_t *free_stack = (int32_t *)malloc(
+        sizeof(int32_t) * KAT_GC_NURSERY_SLOTS);
+    if (!raw || !state || !free_stack) {
+        free(raw);
+        free(state);
+        free(free_stack);
+        return 0;
+    }
+    kat_gc_nursery_raw = raw;
+    kat_gc_nursery = (char *)(((uintptr_t)raw +
+                                KAT_GC_NURSERY_SLOT - 1) &
+                               ~(uintptr_t)(KAT_GC_NURSERY_SLOT - 1));
+    kat_gc_nursery_state = state;
+    kat_gc_nursery_free = free_stack;
+    kat_gc_nursery_free_n = 0;
+    kat_gc_nursery_bump = 0;
+    kat_gc_nursery_live = 0;
+    return 1;
+}
+/* Exact-payload slot index for p, or -1. Pointer
+ * arithmetic only: p is never dereferenced, so literals
+ * and bogus handles are safe to ask about. */
+static int64_t kat_gc_nursery_slot_of(const void *p) {
+    if (!kat_gc_nursery) return -1;
+    uintptr_t off = (uintptr_t)p - KAT_GC_HDR -
+                    (uintptr_t)kat_gc_nursery;
+    if (off >= (uintptr_t)kat_gc_nursery_bump *
+                   KAT_GC_NURSERY_SLOT ||
+        (off & (KAT_GC_NURSERY_SLOT - 1)))
+        return -1;
+    return (int64_t)(off / KAT_GC_NURSERY_SLOT);
+}
+static KatGcHdr *kat_gc_nursery_hdr(int64_t slot) {
+    return (KatGcHdr *)(kat_gc_nursery +
+                        slot * KAT_GC_NURSERY_SLOT);
+}
+/* Recycle a slot whose object is already accounted out
+ * (live_n/live_bytes adjusted by the caller). Caller
+ * holds kat_gc_mu. */
+static void kat_gc_nursery_recycle(int64_t slot) {
+    kat_gc_nursery_state[slot] = KAT_GC_SLOT_FREE;
+    kat_gc_nursery_hdr(slot)->size = -1;
+    kat_gc_nursery_free[kat_gc_nursery_free_n++] =
+        (int32_t)slot;
+    kat_gc_nursery_live--;
+    kat_gc_nursery_full = 0;
+}
+
+/* Caller holds kat_gc_mu (or is the only thread).
+ * nursery_possible is a compile-time constant at every
+ * call site: only the sweep and bufFree can hand over a
+ * promoted nursery slot, so the #strict drop path (the
+ * alloc-churn hot path) inlines without the range check
+ * -- measured +5% on the strict alloc bench with the
+ * check unconditional, from caller code bloat alone. */
+static void kat_gc_fl_push_locked2(KatGcHdr *h,
+                                   int nursery_possible) {
+    /* A dead promoted nursery slot recycles as a slot,
+     * never as a freelist chunk (its bytes are interior
+     * to the nursery region). */
+    if (nursery_possible && kat_gc_nursery) {
+        uintptr_t off =
+            (uintptr_t)h - (uintptr_t)kat_gc_nursery;
+        if (off < (uintptr_t)kat_gc_nursery_bump *
+                      KAT_GC_NURSERY_SLOT &&
+            !(off & (KAT_GC_NURSERY_SLOT - 1))) {
+            kat_gc_nursery_recycle(
+                (int64_t)(off / KAT_GC_NURSERY_SLOT));
+            return;
+        }
+    }
     int b = kat_gc_fl_bucket(h->size);
     if (b < 0 ||
         kat_gc_fl_bytes + kat_gc_fl_chunk(b) >
@@ -675,9 +837,17 @@ static void kat_gc_fl_push_locked(KatGcHdr *h) {
     kat_gc_fl[b] = h;
     kat_gc_fl_bytes += kat_gc_fl_chunk(b);
 }
+__attribute__((always_inline))
 static void kat_gc_fl_push(KatGcHdr *h) {
     kat_gc_lock();
-    kat_gc_fl_push_locked(h);
+    kat_gc_fl_push_locked2(h, 1);
+    kat_gc_unlock();
+}
+/* #strict drop: the chunk can never be a nursery slot. */
+__attribute__((always_inline))
+static void kat_gc_fl_push_strict(KatGcHdr *h) {
+    kat_gc_lock();
+    kat_gc_fl_push_locked2(h, 0);
     kat_gc_unlock();
 }
 
@@ -740,22 +910,43 @@ static void kat_gc_trim_heap(void) {
             kat_gc_slab_cur = -1;
         }
     }
+    /* An empty nursery region returns to the OS too;
+     * stale words into it then simply miss every lookup.
+     * A region with live slots stays (bounded 256 KiB). */
+    if (kat_gc_nursery && kat_gc_nursery_live == 0) {
+        free(kat_gc_nursery_raw);
+        free(kat_gc_nursery_state);
+        free(kat_gc_nursery_free);
+        kat_gc_nursery = NULL;
+        kat_gc_nursery_raw = NULL;
+        kat_gc_nursery_state = NULL;
+        kat_gc_nursery_free = NULL;
+        kat_gc_nursery_free_n = 0;
+        kat_gc_nursery_bump = 0;
+        kat_gc_nursery_full = 0;
+    }
     if (malloc_trim) malloc_trim(0);
 }
 
 #if KAT_GC_STW
 /* Stop-the-world handler. Async-signal-safe operations only:
- * plain stores, a byte copy loop, sem_post/sem_wait. The
- * interrupted registers come from the ucontext the kernel
- * built; the stack scan covers everything above SP. */
+ * atomic loads/stores, a byte copy loop, sem_post/sem_wait,
+ * and the initial-exec TLS slot read (no pthread_getspecific:
+ * not async-signal-safe). errno is saved/restored so the
+ * interrupted code never sees the handler's sem_* errno.
+ * The interrupted registers come from the ucontext the
+ * kernel built; the stack scan covers everything above SP. */
 static void kat_gc_stop_handler(int sig, siginfo_t *info,
                                 void *uctx) {
     (void)sig;
     (void)info;
-    KatGcThread *me = kat_gc_my_slot();
+    int saved_errno = errno;
+    KatGcThread *me = kat_gc_tls_slot;
     if (!me || !kat_gc_collecting ||
-        me->state == KAT_GC_COLLECTOR)
+        me->state == KAT_GC_COLLECTOR) {
+        errno = saved_errno;
         return; /* spurious / reserved-signal noise */
+    }
     ucontext_t *uc = (ucontext_t *)uctx;
 #if defined(__x86_64__)
     const unsigned char *src =
@@ -773,8 +964,16 @@ static void kat_gc_stop_handler(int sig, siginfo_t *info,
     for (size_t i = 0; i < n; i++) me->regs[i] = src[i];
     __atomic_store_n(&me->parked, 1, __ATOMIC_SEQ_CST);
     sem_post(&me->ack);
-    sem_wait(&me->release);
+    /* EINTR loop (Gemini review 2026-12-24, reproduced): an
+     * unrelated signal whose handler lacks SA_RESTART wakes
+     * sem_wait with EINTR; returning then would resume the
+     * mutator mid-collection AND leave the collector's later
+     * release token queued for the next cycle. Only a real
+     * release post (or a non-EINTR error) ends the park. */
+    while (sem_wait(&me->release) != 0 && errno == EINTR)
+        ;
     __atomic_store_n(&me->parked, 0, __ATOMIC_SEQ_CST);
+    errno = saved_errno;
 }
 #endif
 
@@ -810,6 +1009,7 @@ static void kat_gc_atfork_child(void) {
     pthread_mutex_init(&kat_gc_reg_mu, NULL);
     pthread_cond_init(&kat_gc_reg_cond, NULL);
     kat_gc_collecting = 0;
+    kat_gc_tls_slot = me;
     kat_gc_multi = 0; /* only the forking thread survives */
     if (me) {
         me->next = NULL;
@@ -853,6 +1053,7 @@ void kat_gc_init(void *stack_top, int64_t strict) {
     kat_gc_threads_list = me;
     if (kat_gc_tls_ready)
         pthread_setspecific(kat_gc_tls_key, me);
+    kat_gc_tls_slot = me;
 #if KAT_GC_STW
     if (!strict) {
         struct sigaction sa;
@@ -906,6 +1107,7 @@ void kat_gc_thread_register(void *p) {
     }
     if (kat_gc_tls_ready)
         pthread_setspecific(kat_gc_tls_key, slot);
+    kat_gc_tls_slot = slot;
     if (!kat_gc_strict) kat_gc_unblock_signal();
     pthread_mutex_lock(&kat_gc_reg_mu);
     slot->state = KAT_GC_RUNNING;
@@ -935,6 +1137,7 @@ void kat_gc_thread_exit(void) {
     pthread_mutex_unlock(&kat_gc_reg_mu);
     if (kat_gc_tls_ready)
         pthread_setspecific(kat_gc_tls_key, NULL);
+    kat_gc_tls_slot = NULL;
     sem_destroy(&me->ack);
     sem_destroy(&me->release);
     free(me);
@@ -1004,6 +1207,38 @@ static void kat_gc_mark_word(uintptr_t w, KatGcHdr **sorted,
                              const int64_t *sizes, int64_t n,
                              KatGcHdr **work, int64_t *work_n,
                              int *sorted_ready) {
+    /* Nursery words resolve by slot arithmetic, exact or
+     * interior; no other tracked object can contain an
+     * address inside the reserved region, so a miss here
+     * (free slot, header bytes, padding past the payload)
+     * is final. Young objects are not in sorted[] and old
+     * ones mark through the same header either way. */
+    if (kat_gc_nursery) {
+        uintptr_t off =
+            w - (uintptr_t)kat_gc_nursery;
+        if (off < (uintptr_t)KAT_GC_NURSERY_SLOTS *
+                      KAT_GC_NURSERY_SLOT) {
+            if (off < (uintptr_t)kat_gc_nursery_bump *
+                          KAT_GC_NURSERY_SLOT) {
+                int64_t slot =
+                    (int64_t)(off / KAT_GC_NURSERY_SLOT);
+                if (kat_gc_nursery_state[slot] !=
+                    KAT_GC_SLOT_FREE) {
+                    KatGcHdr *h =
+                        kat_gc_nursery_hdr(slot);
+                    uintptr_t base =
+                        (uintptr_t)h + KAT_GC_HDR;
+                    if (w >= base &&
+                        w <= base + (uintptr_t)h->size &&
+                        h->mark != kat_gc_epoch) {
+                        h->mark = kat_gc_epoch;
+                        work[(*work_n)++] = h;
+                    }
+                }
+            }
+            return;
+        }
+    }
     if (n == 0) return;
     /* Perf (2026-12-23): most pointer words in a heap scan
      * are exact payload bases (Vec/Map buffers, struct
@@ -1271,7 +1506,11 @@ static int64_t kat_gc_collect_impl(int64_t manual) {
     KatGcThread **stopped_list =
         stopped_big ? stopped_big : stopped;
     for (int i = 0; i < stopped_n; i++)
-        sem_wait(&stopped_list[i]->ack);
+        /* EINTR loop: proceeding on a spurious wake would scan
+         * and sweep while that thread is still running. */
+        while (sem_wait(&stopped_list[i]->ack) != 0 &&
+               errno == EINTR)
+            ;
 #else
     KatGcThread **stopped_list = stopped;
     (void)stopped_big;
@@ -1312,6 +1551,12 @@ static int64_t kat_gc_collect_impl(int64_t manual) {
     int64_t freed = 0;
     if (sorted && work && sizes && scratch_cap >= n) {
         kat_gc_epoch++; /* epoch marking: no clearing pass */
+        /* sorted[]/sizes[] hold registry objects only;
+         * young nursery objects mark by slot arithmetic
+         * and never enter the sorted array. n (live_n,
+         * young included) sized the scratch above, so the
+         * worklist fits every marked object; reg_n is the
+         * sorted-array length the scans search. */
         int64_t i = 0;
         uintptr_t heap_lo = UINTPTR_MAX;
         uintptr_t heap_hi = 0;
@@ -1325,7 +1570,16 @@ static int64_t kat_gc_collect_impl(int64_t manual) {
             uintptr_t end = base + (uintptr_t)h->size;
             if (end > heap_hi) heap_hi = end;
         }
-        if (!n) heap_lo = 0;
+        int64_t reg_n = i;
+        if (kat_gc_nursery && kat_gc_nursery_bump > 0) {
+            uintptr_t base = (uintptr_t)kat_gc_nursery;
+            uintptr_t end = base +
+                (uintptr_t)kat_gc_nursery_bump *
+                    KAT_GC_NURSERY_SLOT;
+            if (base < heap_lo) heap_lo = base;
+            if (end > heap_hi) heap_hi = end;
+        }
+        if (heap_lo == UINTPTR_MAX) heap_lo = 0;
         /* sorted[] is in slot-walk order until the first
          * interior-pointer candidate forces the lazy qsort
          * in kat_gc_mark_word. */
@@ -1336,7 +1590,7 @@ static int64_t kat_gc_collect_impl(int64_t manual) {
         memset(&regs, 0, sizeof(regs));
         if (setjmp(regs) == 0) {
             kat_gc_scan(&regs, (char *)&regs + sizeof(regs),
-                        sorted, sizes, n, work, &work_n,
+                        sorted, sizes, reg_n, work, &work_n,
                         heap_lo, heap_hi, &sorted_ready);
         }
         volatile char here = 0;
@@ -1346,15 +1600,15 @@ static int64_t kat_gc_collect_impl(int64_t manual) {
         if (top && (uintptr_t)top > (uintptr_t)&here &&
             (uintptr_t)top - (uintptr_t)&here <= (64u << 20))
             kat_gc_scan((const void *)&here, top, sorted,
-                        sizes, n, work, &work_n, heap_lo,
+                        sizes, reg_n, work, &work_n, heap_lo,
                         heap_hi, &sorted_ready);
         /* Every other registered thread, parked. */
         for (KatGcThread *th = kat_gc_threads_list; th;
              th = th->next) {
             if (th == me) continue;
-            kat_gc_scan_thread(th, sorted, sizes, n, work,
-                               &work_n, heap_lo, heap_hi,
-                               &sorted_ready);
+            kat_gc_scan_thread(th, sorted, sizes, reg_n,
+                               work, &work_n, heap_lo,
+                               heap_hi, &sorted_ready);
         }
         /* Heap-to-heap: contents of marked objects, word by
          * word (struct fields, Vec/Map buffers, closure
@@ -1364,7 +1618,7 @@ static int64_t kat_gc_collect_impl(int64_t manual) {
             KatGcHdr *h = work[k];
             kat_gc_scan((char *)h + KAT_GC_HDR,
                         (char *)h + KAT_GC_HDR + h->size,
-                        sorted, sizes, n, work, &work_n,
+                        sorted, sizes, reg_n, work, &work_n,
                         heap_lo, heap_hi, &sorted_ready);
         }
         int64_t freed_bytes = 0;
@@ -1383,7 +1637,36 @@ static int64_t kat_gc_collect_impl(int64_t manual) {
                 if (kat_gc_drops_n)
                     kat_gc_drop_take(
                         (char *)h + KAT_GC_HDR);
-                kat_gc_fl_push_locked(h);
+                kat_gc_fl_push_locked2(h, 1);
+            }
+        }
+        /* Nursery sweep: dead young slots recycle,
+         * survivors promote in place into the registry
+         * (insert OOM keeps the object young for the next
+         * cycle -- still live, still counted). Old slots
+         * were handled by the registry sweep above, whose
+         * fl_push recycles the slot. */
+        if (kat_gc_nursery) {
+            for (int64_t slot = 0;
+                 slot < kat_gc_nursery_bump; slot++) {
+                if (kat_gc_nursery_state[slot] !=
+                    KAT_GC_SLOT_YOUNG)
+                    continue;
+                KatGcHdr *h = kat_gc_nursery_hdr(slot);
+                if (h->mark == kat_gc_epoch) {
+                    if (kat_gc_insert(h))
+                        kat_gc_nursery_state[slot] =
+                            KAT_GC_SLOT_OLD;
+                } else {
+                    kat_gc_live_n--;
+                    kat_gc_live_bytes -= h->size;
+                    freed++;
+                    freed_bytes += h->size;
+                    if (kat_gc_drops_n)
+                        kat_gc_drop_take(
+                            (char *)h + KAT_GC_HDR);
+                    kat_gc_nursery_recycle(slot);
+                }
             }
         }
         kat_gc_since_n = 0;
@@ -1468,10 +1751,57 @@ int64_t kat_gc_collect(void) {
     return kat_gc_collect_impl(1);
 }
 
-__attribute__((noinline))
-void *kat_gc_malloc(int64_t n) {
+/* Nursery slot allocation, out of line and cold: inlining
+ * it into kat_gc_malloc bloated every caller and cost the
+ * #strict alloc bench ~5% even though strict never takes
+ * the branch. Caller holds kat_gc_mu; NULL means region
+ * full/OOM and the caller falls through to the registry
+ * path with the lock still held. */
+__attribute__((cold, noinline))
+static void *kat_gc_nursery_alloc(int64_t n) {
+    if (!kat_gc_nursery_ensure()) return NULL;
+    int64_t slot = -1;
+    if (kat_gc_nursery_free_n > 0)
+        slot = kat_gc_nursery_free[--kat_gc_nursery_free_n];
+    else if (kat_gc_nursery_bump < KAT_GC_NURSERY_SLOTS)
+        slot = kat_gc_nursery_bump++;
+    if (slot < 0) {
+        kat_gc_nursery_full = 1;
+        return NULL;
+    }
+    if (kat_gc_nursery_free_n == 0 &&
+        kat_gc_nursery_bump >= KAT_GC_NURSERY_SLOTS)
+        kat_gc_nursery_full = 1;
+    KatGcHdr *nh = kat_gc_nursery_hdr(slot);
+    nh->size = n;
+    nh->mark = 0; /* epoch 0 */
+    kat_gc_nursery_state[slot] = KAT_GC_SLOT_YOUNG;
+    kat_gc_nursery_live++;
+    kat_gc_live_n++;
+    kat_gc_live_bytes += n;
+    kat_gc_since_n++;
+    kat_gc_since_bytes += n;
+    return (char *)nh + KAT_GC_HDR;
+}
+
+/* Perf (2026-12-24): #strict-specialized entry point.
+ * The backend knows the program mode at emit time (mixed
+ * programs run whole-binary #nonstrict), so #strict IR
+ * calls kat_gc_malloc_strict and LTO inlines this impl
+ * with strict_mode constant 1: strict callers carry no
+ * nursery/collect code at all (the nursery branch was
+ * predicted taken in their layout, +3-4% on the strict
+ * guard after the nursery landed) and --gc-sections
+ * drops the collector from strict binaries. A symmetric
+ * _gc entry measured ~10% SLOWER on the GC alloc bench
+ * (the full nursery/collect/slab impl force-inlined into
+ * every caller), so #nonstrict keeps the generic
+ * kat_gc_malloc, as do kat_gc_realloc and external .ll
+ * users, reading the mode from kat_gc_strict. */
+__attribute__((always_inline))
+static void *kat_gc_malloc_mode(int64_t n, int strict_mode) {
     if (n < 0) return NULL;
-    if (!kat_gc_strict &&
+    if (!strict_mode &&
         (kat_gc_stress || kat_gc_since_n >= kat_gc_thresh_n ||
          kat_gc_since_bytes >= kat_gc_thresh_bytes)) {
         kat_gc_collect_impl(0);
@@ -1479,8 +1809,25 @@ void *kat_gc_malloc(int64_t n) {
     int b = kat_gc_fl_bucket(n);
     KatGcHdr *h = NULL;
     int locked = 0;
-    if (b >= 0) {
+    /* Nursery fast path (see nursery section): small
+     * #nonstrict payloads pop/bump a slot and skip the
+     * freelist + registry insert entirely. A full region
+     * (old survivors) or OOM falls through to the
+     * registry path with the lock already held. */
+    if (__builtin_expect(!strict_mode &&
+                             n <= KAT_GC_NURSERY_MAX_PAYLOAD &&
+                             !kat_gc_nursery_full,
+                         1)) {
         kat_gc_lock();
+        locked = 1;
+        void *np = kat_gc_nursery_alloc(n);
+        if (np) {
+            kat_gc_unlock();
+            return np;
+        }
+    }
+    if (b >= 0) {
+        if (!locked) kat_gc_lock();
         locked = 1;
         h = kat_gc_fl[b];
         if (h) {
@@ -1506,7 +1853,7 @@ void *kat_gc_malloc(int64_t n) {
         if (!h) return NULL;
     }
     h->size = n;
-    h->mark = kat_gc_strict ? 1 : 0; /* refcount / epoch 0 */
+    h->mark = strict_mode ? 1 : 0; /* refcount / epoch 0 */
     if (!locked) kat_gc_lock();
     if (!kat_gc_insert(h)) {
         /* Table full and rehash OOM: fail the allocation
@@ -1514,7 +1861,7 @@ void *kat_gc_malloc(int64_t n) {
          * collector/drop glue could never account for. */
         /* Dispose slab-aware: a carved chunk is abandoned
          * to its slab, never free()d interior. */
-        kat_gc_fl_push_locked(h);
+        kat_gc_fl_push_locked2(h, 0);
         kat_gc_unlock();
         return NULL;
     }
@@ -1524,6 +1871,13 @@ void *kat_gc_malloc(int64_t n) {
     kat_gc_since_bytes += n;
     kat_gc_unlock();
     return (char *)h + KAT_GC_HDR;
+}
+__attribute__((always_inline))
+void *kat_gc_malloc_strict(int64_t n) {
+    return kat_gc_malloc_mode(n, 1);
+}
+void *kat_gc_malloc(int64_t n) {
+    return kat_gc_malloc_mode(n, kat_gc_strict != 0);
 }
 
 /* Slice 25 (#strict refcount + destructor): one release
@@ -1535,8 +1889,21 @@ void *kat_gc_malloc(int64_t n) {
  * bufFree handles and already-dropped pointers are no-ops.
  * #nonstrict: no-op, the collector owns everything (an
  * alias may still point at the block). */
-static void kat_gc_release(void *p) {
-    if (!p || !kat_gc_strict) return;
+/* Perf (2026-12-24): mode-constant release/retain/set_drop,
+ * same shape as kat_gc_malloc_strict above. #strict IR calls
+ * the _strict entries (mode constant folded in their bodies,
+ * no kat_gc_strict load/branch at every scope-exit drop;
+ * deliberately NOT always_inline -- force-inlining release
+ * into every drop-glue loop bloated vec_strict +4KiB for no
+ * measured gain, LTO inlines where it pays),
+ * and set_drop skips the nursery probe strict never uses);
+ * #nonstrict IR emits no drop/retain/free calls at all (they
+ * were pure no-ops there -- user glue was already gated off,
+ * only cold runtime helpers still called them). Generic
+ * entries stay for kat_gc_realloc/external .ll users. */
+__attribute__((always_inline))
+static void kat_gc_release_mode(void *p, int strict_mode) {
+    if (!p || !strict_mode) return;
     void (*drop_fn)(void *) = NULL;
     KatGcHdr *dead = NULL;
     kat_gc_lock();
@@ -1550,13 +1917,15 @@ static void kat_gc_release(void *p) {
     kat_gc_unlock();
     if (dead) {
         if (drop_fn) drop_fn(p);
-        kat_gc_fl_push(dead);
+        kat_gc_fl_push_strict(dead);
     }
 }
 
-__attribute__((noinline))
 void kat_gc_free(void *p) {
-    kat_gc_release(p);
+    kat_gc_release_mode(p, kat_gc_strict != 0);
+}
+void kat_gc_free_strict(void *p) {
+    kat_gc_release_mode(p, 1);
 }
 
 /* Slice 41: is p a live tracked allocation? Buffer handles are
@@ -1583,18 +1952,36 @@ void kat_gc_free_buf(void *p) {
         drop_fn = kat_gc_drop_take(p);
         kat_gc_remove_at(slot, h);
         dead = h;
+    } else {
+        /* Young nursery buffer: not in the registry yet.
+         * Recycle the slot; a stale alias then reads as a
+         * dead handle, exactly as after a registry free. */
+        int64_t nslot = kat_gc_nursery_slot_of(p);
+        if (nslot >= 0 &&
+            kat_gc_nursery_state[nslot] ==
+                KAT_GC_SLOT_YOUNG) {
+            KatGcHdr *nh = kat_gc_nursery_hdr(nslot);
+            drop_fn = kat_gc_drop_take(p);
+            kat_gc_live_n--;
+            kat_gc_live_bytes -= nh->size;
+            kat_gc_nursery_recycle(nslot);
+        }
     }
     kat_gc_unlock();
-    if (dead) {
-        if (drop_fn) drop_fn(p);
-        kat_gc_fl_push(dead);
-    }
+    if (drop_fn) drop_fn(p);
+    if (dead) kat_gc_fl_push(dead);
 }
 
 int64_t kat_gc_is_live(void *p) {
     if (!p) return 0;
     kat_gc_lock();
     int64_t live = kat_gc_lookup(p) != NULL;
+    if (!live) {
+        int64_t nslot = kat_gc_nursery_slot_of(p);
+        live = nslot >= 0 &&
+               kat_gc_nursery_state[nslot] !=
+                   KAT_GC_SLOT_FREE;
+    }
     kat_gc_unlock();
     return live;
 }
@@ -1604,34 +1991,58 @@ int64_t kat_gc_is_live(void *p) {
  * refcounted with env destructors (kat_gc_release above),
  * so a copied plain-fn env dies with its last copy, not
  * its first. */
-__attribute__((noinline))
 void kat_llvm_drop_ptr(void *p) {
-    kat_gc_release(p);
+    kat_gc_release_mode(p, kat_gc_strict != 0);
+}
+void kat_llvm_drop_ptr_strict(void *p) {
+    kat_gc_release_mode(p, 1);
 }
 
 /* Retain on copy of a plain fn value (C's kat_retain_ptr):
  * the copy and the original share one env; each drop
  * decrements. #nonstrict: no-op (mark is the GC's). */
-__attribute__((noinline))
-void kat_llvm_retain_ptr(void *p) {
-    if (!p || !kat_gc_strict) return;
+__attribute__((always_inline))
+static void kat_llvm_retain_mode(void *p, int strict_mode) {
+    if (!p || !strict_mode) return;
     kat_gc_lock();
     KatGcHdr *h = kat_gc_lookup(p);
     if (h) h->mark++;
     kat_gc_unlock();
+}
+void kat_llvm_retain_ptr(void *p) {
+    kat_llvm_retain_mode(p, kat_gc_strict != 0);
+}
+void kat_llvm_retain_ptr_strict(void *p) {
+    kat_llvm_retain_mode(p, 1);
 }
 
 /* Register the destructor run when p's refcount reaches
  * zero (closure envs drop their owned captures there).
  * Set once, right after allocation, before the value can
  * be copied or shared with another thread. */
-__attribute__((noinline))
-void kat_llvm_set_drop(void *p, void (*drop_fn)(void *)) {
+__attribute__((always_inline))
+static void kat_llvm_set_drop_mode(void *p,
+                                   void (*drop_fn)(void *),
+                                   int strict_mode) {
     if (!p) return;
     kat_gc_lock();
     KatGcHdr *h = kat_gc_lookup(p);
+    if (!h && !strict_mode) {
+        int64_t nslot = kat_gc_nursery_slot_of(p);
+        if (nslot >= 0 &&
+            kat_gc_nursery_state[nslot] ==
+                KAT_GC_SLOT_YOUNG)
+            h = kat_gc_nursery_hdr(nslot);
+    }
     if (h) kat_gc_drop_put(p, drop_fn);
     kat_gc_unlock();
+}
+void kat_llvm_set_drop(void *p, void (*drop_fn)(void *)) {
+    kat_llvm_set_drop_mode(p, drop_fn, kat_gc_strict != 0);
+}
+void kat_llvm_set_drop_strict(void *p,
+                              void (*drop_fn)(void *)) {
+    kat_llvm_set_drop_mode(p, drop_fn, 1);
 }
 
 __attribute__((noinline))
@@ -1647,8 +2058,32 @@ void *kat_gc_realloc(void *p, int64_t n) {
     size_t slot;
     KatGcHdr *h = kat_gc_lookup_slot(p, &slot);
     if (!h) {
+        /* Young nursery buffer: resize in place while it
+         * fits the slot; growing past it alloc+copies and
+         * leaves the young slot for the collector, the
+         * #nonstrict alias rule as for registry buffers. */
+        int64_t nslot = kat_gc_nursery_slot_of(p);
+        if (nslot < 0 ||
+            kat_gc_nursery_state[nslot] !=
+                KAT_GC_SLOT_YOUNG) {
+            kat_gc_unlock();
+            return NULL;
+        }
+        KatGcHdr *nh = kat_gc_nursery_hdr(nslot);
+        int64_t nold = nh->size;
+        if (n <= KAT_GC_NURSERY_MAX_PAYLOAD) {
+            nh->size = n;
+            kat_gc_live_bytes += n - nold;
+            kat_gc_since_n++;
+            kat_gc_since_bytes += n;
+            kat_gc_unlock();
+            return p;
+        }
         kat_gc_unlock();
-        return NULL;
+        void *np = kat_gc_malloc(n);
+        if (!np) return NULL;
+        memcpy(np, p, (size_t)(nold < n ? nold : n));
+        return np;
     }
     int64_t old = h->size;
     int b = kat_gc_fl_bucket(old);

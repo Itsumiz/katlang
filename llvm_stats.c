@@ -15,13 +15,12 @@
  * touch it when the q/len precondition already fails, so the
  * caller may pass NULL then (the *By closure must not run).
  *
- * The IR in llvm_backend.py's _RUNTIME is generated from this
- * file; regenerate after editing:
- *   clang -O1 -fno-unroll-loops -fno-math-errno \
- *       -ffp-contract=off \
- *       -S -emit-llvm -o llvm_stats.ll llvm_stats.c
- * then strip target/attribute/metadata lines and parameter
- * attributes, and drop the llvm.sqrt declare _RUNTIME has. kat_log/kat_exp are katc.py's portable
+ * This file is compiled to a cached bitcode object by the
+ * user's clang at link time (llvm_backend.runtime_objects,
+ * -O1 -fno-unroll-loops -fno-math-errno -ffp-contract=off);
+ * _RUNTIME only declares @kat_llvm_stat. No pre-generated
+ * IR is embedded (Clang-23 f0x hex floats broke clang
+ * <= 22). kat_log/kat_exp are katc.py's portable
  * implementations verbatim, so results match the C backend
  * bit for bit instead of libm's.
  */
