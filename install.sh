@@ -149,6 +149,14 @@ if [ -f "$SRC/llvm_backend.py" ]; then
   cp "$SRC/llvm_backend.py" "$PREFIX/bin/llvm_backend.py"
   echo "installed: $PREFIX/bin/llvm_backend.py"
 fi
+# llvm_gc.c/llvm_stats.c are compiled by the user's clang at
+# --target llvm link time; they must sit beside llvm_backend.py.
+for rt in llvm_gc.c llvm_stats.c; do
+  if [ -f "$SRC/$rt" ]; then
+    cp "$SRC/$rt" "$PREFIX/bin/$rt"
+    echo "installed: $PREFIX/bin/$rt"
+  fi
+done
 if [ -f "$SRC/kat" ]; then
   cp "$SRC/kat" "$PREFIX/bin/kat"
   chmod +x "$PREFIX/bin/kat"

@@ -237,6 +237,45 @@ def did_you_mean(name, candidates):
     m = difflib.get_close_matches(name, list(candidates), n=1, cutoff=0.6)
     return f"did you mean '{m[0]}'?" if m else None
 
+# Slice 101: other-language habits get a pointed translation, not
+# a generic parse error. Humans and AI both arrive with Rust/Go/
+# Python muscle memory; saying the Kat spelling at the exact spot
+# is the fix. These only fire where the foreign form cannot be
+# valid Kat (or the name/type is unknown), so a user type named
+# String or a variable named nil keeps working.
+FOREIGN_NAMES = {
+    "nil": "Kat has no nil: the empty Option is None",
+    "null": "Kat has no null: the empty Option is None",
+    "undefined": "Kat has no undefined: the empty Option is None",
+    "True": "Kat booleans are lowercase: true",
+    "False": "Kat booleans are lowercase: false",
+}
+FOREIGN_TYPES = {
+    "String": "Kat strings are str (owned, UTF-8); &str borrows one",
+    "string": "Kat strings are str (owned, UTF-8); &str borrows one",
+    "int": "Kat integers are i64",
+    "long": "Kat integers are i64",
+    "i32": "Kat integers are i64 (no i32 yet)",
+    "u8": "Kat integers are i64 (no u8/Bytes yet)",
+    "u32": "Kat integers are i64 (no u32 yet)",
+    "u64": "Kat integers are i64 (no u64 yet)",
+    "usize": "Kat integers are i64; len() returns i64",
+    "isize": "Kat integers are i64",
+    "float": "Kat floats are f64",
+    "double": "Kat floats are f64",
+    "f32": "Kat floats are f64 (no f32 yet)",
+    "boolean": "Kat booleans are bool",
+    "Boolean": "Kat booleans are bool",
+    "char": "Kat has no char type: a character is a str, "
+            "chr(code) builds one",
+    "void_": "Kat's empty return is void",
+    "unit": "Kat's empty return is void",
+    "Unit": "Kat's empty return is void",
+    "Array": "Kat lists are Vec<T> (or a fixed [T; n])",
+    "HashMap": "Kat maps are Map<K, V>",
+    "HashSet": "Kat has no set type yet: Map<K, bool> is the idiom",
+}
+
 # ---------------------------------------------------------------- lexer
 TOKEN_RE = re.compile(r"""
     (?P<ws>\s+)
@@ -536,6 +575,16 @@ class Parser:
                 decls.extend(self.parse_impl())
             else:
                 t = self.peek()
+                # Slice 101: Go/Python/JS fn spellings, Java class.
+                foreign = {"func": "fn", "def": "fn",
+                           "function": "fn", "class": "struct",
+                           "interface": "trait"}.get(t.val)
+                if foreign:
+                    raise KatError(
+                        f"Kat spells it {foreign}, not {t.val}",
+                        t.line, col=t.col, end_col=t.end_col,
+                        code="E_PARSE", expected=foreign, got=t.val,
+                        hint=f"write {foreign} {self.peek(1).val} ...")
                 raise KatError(f"expected 'fn', 'struct', 'enum', 'impl', 'trait', 'type', 'const', 'test', or 'import', got {t.val!r}", t.line, col=t.col,
                                end_col=t.end_col, expected="fn, struct, enum, impl, trait, type, const, test, or import", got=t.val,
                                hint='top level may only contain fn, struct, enum, impl, trait, type, const, test, and import "file.kat" declarations')
@@ -983,9 +1032,22 @@ class Parser:
                             or (self.peek().val == "&"
                                 and self.peek(1).val == "mut"
                                 and self.peek(2).val == "self")
+                            or (self.peek().val == "&"
+                                and self.peek(1).val == "self")
                             or (self.peek().val == "move"
                                 and self.peek(1).val == "self")):
                         if self.accept("&"):
+                            if self.peek().val == "self":
+                                raise KatError(
+                                    "Kat's borrowed receiver is "
+                                    "plain self", mkw.line,
+                                    code="E_PARSE",
+                                    expected="fn name(self, ...)",
+                                    got="fn name(&self, ...)",
+                                    hint="self already borrows "
+                                         "read-only; &mut self "
+                                         "mutates, move self "
+                                         "consumes")
                             self.expect("mut"); self.expect("self")
                             self_kind = "mut"
                         elif self.accept("move"):
@@ -1158,10 +1220,24 @@ class Parser:
                         or (self.peek().val == "&"
                             and self.peek(1).val == "mut"
                             and self.peek(2).val == "self")
+                        or (self.peek().val == "&"
+                            and self.peek(1).val == "self")
                         or (self.peek().val == "move"
                             and self.peek(1).val == "self")):
                     stok = self.peek()
                     if self.accept("&"):
+                        if self.peek().val == "self":
+                            raise KatError(
+                                "Kat's borrowed receiver is "
+                                "plain self", stok.line,
+                                col=stok.col,
+                                end_col=self.peek().end_col,
+                                code="E_PARSE",
+                                expected=f"fn {name}(self, ...)",
+                                got=f"fn {name}(&self, ...)",
+                                hint="self already borrows "
+                                     "read-only; &mut self "
+                                     "mutates, move self consumes")
                         self.expect("mut"); self.expect("self")
                         self_kind, stype = "mut", "&mut " + self_type
                     elif self.accept("move"):
@@ -1235,6 +1311,28 @@ class Parser:
 
     def parse_stmt(self):
         t = self.peek()
+        # Slice 101: Rust/JS `let x = ...`, `let mut x = ...` and
+        # `mut x = ...` -- no valid Kat statement starts ident+ident,
+        # so point at val/var instead of a generic statement-end error.
+        if t.val == "let" and (self.peek(1).kind == "ident"
+                               or self.peek(1).val == "mut"):
+            mutable = self.peek(1).val == "mut"
+            name = self.peek(2).val if mutable else self.peek(1).val
+            raise KatError(
+                "Kat declares with val/var, not let", t.line,
+                col=t.col, end_col=t.end_col, code="E_PARSE",
+                expected=f"{'var' if mutable else 'val'} {name} = ...",
+                got="let mut" if mutable else "let",
+                hint="val is immutable, var can change: "
+                     f"write {'var' if mutable else 'val'} {name} = ...")
+        if t.val == "mut" and self.peek(1).kind == "ident":
+            raise KatError(
+                "Kat declares a mutable binding with var, not mut",
+                t.line, col=t.col, end_col=t.end_col, code="E_PARSE",
+                expected=f"var {self.peek(1).val} = ...", got="mut",
+                hint="mut is for parameters and receivers "
+                     "(fn f(x: mut T), fn m(&mut self)); a binding "
+                     f"that changes is var {self.peek(1).val}")
         if t.val in KEYWORDS and self.peek(1).val == ":=":
             raise KatError(f"'{t.val}' is a keyword in Kat and cannot "
                            f"be used as a name", t.line, col=t.col,
@@ -1798,9 +1896,11 @@ class Parser:
 
     def parse_pattern(self):
         """One match pattern: _ | Enum.Variant | Enum.Variant(name) |
-        int | -int | true | false | "string". A payload variant may
-        bind its payload to a name for the arm; a bare name is still
-        an error, not a catch-all."""
+        Variant | Variant(name) | int | -int | true | false |
+        "string". A payload variant may bind its payload to a name
+        for the arm; a bare variant resolves against the scrutinee
+        enum in the checker (slice 93); a bare name that is neither
+        a const nor a variant is still an error, not a catch-all."""
         t = self.peek()
         if t.val == "_":
             self.next()
@@ -1897,11 +1997,47 @@ class Parser:
                         "bind_span":bind_span,
                         "line":t.line,"col":t.col,
                         "end_col":end_col}
+            if self.peek().val == "(":
+                # Slice 93: bare variant pattern with a payload
+                # binding, Circle(r) => ... -- the enum is
+                # resolved against the scrutinee type in the
+                # checker (enum=None until then), like
+                # Some(x)/Ok(x) above. A bare unit variant
+                # (Dot => ...) parses as pat_const below and
+                # expand_consts defers it the same way when it
+                # names no const.
+                self.next()
+                bind, bind_span = None, None
+                btok = self.peek()
+                if btok.val == "_":
+                    self.next()
+                elif btok.kind == "ident" and \
+                        btok.val not in KEYWORDS:
+                    self.next(); bind = btok.val
+                    bind_span = (btok.line, btok.col, btok.end_col)
+                else:
+                    raise KatError(
+                        "match binding must be a name or _",
+                        btok.line, col=btok.col,
+                        end_col=btok.end_col, code="E_MATCH",
+                        expected="a binding name",
+                        got=btok.val,
+                        hint="bind the payload: "
+                             f"{t.val}(value) => ...")
+                end_col = self.expect(")").end_col
+                return {"k":"pat_enum","enum":None,
+                        "variant":t.val,"bind":bind,
+                        "bind_span":bind_span,"bare":True,
+                        "bare_parens":True,
+                        "line":t.line,"col":t.col,
+                        "end_col":end_col}
             # A bare name is a const pattern (slice 72) if it
             # names a top-level const; expand_consts folds it to
-            # the literal pattern, or raises the bare-name
-            # E_MATCH below when it names no const (a bare name
-            # still never binds / catches all).
+            # the literal pattern, defers it as a bare variant
+            # pattern (slice 93) when it names an enum variant
+            # instead, or raises the bare-name E_MATCH when it
+            # names neither (a bare name still never binds /
+            # catches all).
             return {"k":"pat_const","name":t.val,"neg":False,
                     "line":t.line,"col":t.col,"end_col":t.end_col}
         got = t.val if t.kind != "eof" else "end of file"
@@ -2104,8 +2240,57 @@ class Parser:
                 if arg_names:
                     e["arg_names"] = arg_names
             elif t.val == "[":
-                self.next(); idx = self.parse_expr(); self.expect("]")
-                e = {"k":"index","e":e,"idx":idx,"line":e.get("line",t.line),
+                self.next()
+                # Slice 104: range-index xs[lo..hi] / xs[lo..] /
+                # xs[..hi] / xs[..] desugars to the Vec slice /
+                # drop / take / clone methods both backends
+                # already implement (clamping and cloneable-
+                # element rules inherited; fresh owned Vec, the
+                # receiver is borrowed, bounds evaluate L-to-R
+                # after it). The range_index flag lets the
+                # checker point non-Vec receivers at the right
+                # spelling instead of naming a method the user
+                # never wrote. ..= is rejected: hi+1 would wrap
+                # at i64 max and silently slice wrong.
+                if self.peek().val in ("..", "..="):
+                    lo = None
+                else:
+                    lo = self.parse_expr()
+                if self.peek().val in ("..", "..="):
+                    dots = self.next()
+                    if dots.val == "..=":
+                        raise KatError(
+                            "inclusive range-index ..= is not "
+                            "supported", dots.line, col=dots.col,
+                            end_col=dots.end_col, code="E_PARSE",
+                            expected=".. (end-exclusive)",
+                            got="..=",
+                            hint="write xs[lo..hi + 1] for an "
+                                 "inclusive end")
+                    hi = None if self.peek().val == "]" \
+                        else self.parse_expr()
+                    self.expect("]")
+                    if lo is not None and hi is not None:
+                        method, args = "slice", [lo, hi]
+                    elif lo is not None:
+                        method, args = "drop", [lo]
+                    elif hi is not None:
+                        method, args = "take", [hi]
+                    else:
+                        method, args = "clone", []
+                    e = {"k": "call",
+                         "fn": {"k": "field", "e": e,
+                                "field": method,
+                                "line": dots.line,
+                                "col": dots.col,
+                                "end_col": dots.end_col},
+                         "args": args, "range_index": True,
+                         "line": e.get("line", t.line),
+                         "col": e.get("col", t.col),
+                         "end_col": dots.end_col}
+                    continue
+                self.expect("]")
+                e = {"k":"index","e":e,"idx":lo,"line":e.get("line",t.line),
                      "col":e.get("col",t.col),"end_col":e.get("end_col",t.end_col)}
             elif t.val == ".":
                 self.next(); ftok = self.expect_ident(); field = ftok.val
@@ -2308,6 +2493,26 @@ class Parser:
                            end_col=t.end_col, code="E_PARSE",
                            hint="rename it; keywords are reserved")
         if t.kind == "ident":
+            # Slice 101: Rust macro bang / :: paths. Neither can be
+            # valid Kat after a name, so translate instead of dying
+            # later with a statement-end error.
+            if self.peek().val == "!" and self.peek(1).val == "(":
+                raise KatError(
+                    f"Kat has no macros: {t.val} is a plain call",
+                    t.line, col=t.col, end_col=self.peek().end_col,
+                    code="E_PARSE", expected=f"{t.val}(...)",
+                    got=f"{t.val}!(...)",
+                    hint=f"drop the '!': write {t.val}(...)")
+            if self.peek().val == ":" and self.peek(1).val == ":":
+                member = self.peek(2)
+                raise KatError(
+                    "Kat paths use '.', not '::'", t.line,
+                    col=self.peek().col,
+                    end_col=self.peek(1).end_col, code="E_PARSE",
+                    expected=f"{t.val}.{member.val}",
+                    got=f"{t.val}::{member.val}",
+                    hint=f"write {t.val}.{member.val} "
+                         "(e.g. Vec.new(), Shape.Dot, Option.None)")
             # Explicit type arguments: id<i64>(x), Pair<i64,str> { ... },
             # vecNew<str>(), Vec<i64>.new() (slice 69). Speculative:
             # a < that does not parse as type arguments followed by
@@ -2544,6 +2749,16 @@ def deref(t):
     if t.startswith("&mut "): return t[5:]
     if t.startswith("&"): return t[1:]
     return t
+def is_str_literal_default(expr):
+    """Slice 100: the one borrow default with a lender -- a plain
+    string literal (static storage), written " " or &" " (a str
+    const has already folded to a literal)."""
+    if not isinstance(expr, dict):
+        return False
+    if expr.get("k") == "str":
+        return True
+    return (expr.get("k") == "borrow" and not expr.get("mut")
+            and (expr.get("e") or {}).get("k") == "str")
 def is_copy(t):
     # &T copies; &mut T moves (aliasing a &mut is unsound).
     return deref(t) in COPY_TYPES or (is_ref(t) and not is_mut_ref(t))
@@ -2783,7 +2998,8 @@ def mono_name(name, type_args):
 class Var:
     __slots__ = ("name","type","mut","moved","borrows","mut_borrowed","line","depth",
                  "is_param","borrow_of","borrow_lenders","no_move",
-                 "no_move_what","col","end_col")
+                 "no_move_what","col","end_col","capture_mode",
+                 "temp_lender")
     def __init__(self, name, type_, mut, line, col=None, end_col=None):
         self.name, self.type, self.mut, self.line = name, type_, mut, line
         # Declaration-name span, so a redeclare error underlines the
@@ -2795,6 +3011,17 @@ class Var:
         self.no_move_what = "the array it iterates"
         self.depth = 0
         self.is_param = False
+        # Slice 100: set on closure-capture bindings ("copy" /
+        # "borrow" / "move") so an assignment error can say the
+        # name is a read-only capture, not a val the user wrote.
+        self.capture_mode = None
+        # Slice 102: synthetic lender for a temporary auto-
+        # borrowed into a &T parameter (show(Point { ... })).
+        # Depth is one past the call site's scope, so every
+        # storage check (decl/assign/push/match/return) sees a
+        # borrow that would outlive the statement and rejects
+        # it; within the statement the temp spill is sound.
+        self.temp_lender = False
         self.borrow_of = None  # first lender Var, if this holds a borrow
         self.borrow_lenders = []  # all lenders whose borrows this value
         # may contain (directly, or inside a struct/array/call result)
@@ -2805,7 +3032,8 @@ BUILTINS = {"println", "print", "len", "sqrt", "abs", "strOf",
             "min", "max", "swap", "assert", "panic",
             "gcCollect", "gcLive", "gcCollections", "gcPauseMaxMs",
             "gcPauseAvgMs", "allocLive",
-            "chan", "split", "join", "args", "atomicI64", "atomicBool"}
+            "chan", "split", "join", "args", "atomicI64", "atomicBool",
+            "lines", "isEmpty"}
 
 # Native stdlib builtins: name -> (arg types, return type).
 # Flat names until Kat has modules; implemented in the C runtime below
@@ -2902,7 +3130,17 @@ BUILTINS |= set(NATIVE_BUILTINS)
 STR_METHODS = {"contains", "startsWith", "endsWith", "substring",
                "toUpper", "toLower", "trim", "indexOf", "replace",
                "repeat", "parseI64", "parseF64", "padStart", "padEnd",
-               "byteAt", "charCount", "codepointAt", "split", "len"}
+               "byteAt", "charCount", "codepointAt", "split", "len",
+               "lines", "isEmpty"}
+
+# Slice 105: numeric helpers callable as methods, same sugar:
+# x.abs() is abs(x), x.min(y) is min(x, y). And x.toString() is
+# strOf(x) on any receiver strOf accepts (scalar/str/Vec/Map/
+# Option/struct/array) -- the spelling Kotlin/Java/Go arrivals
+# reach for first. A user method, fn field, or trait signature
+# named toString/abs/... always wins over the sugar.
+NUM_METHODS = {"abs", "sqrt", "floor", "ceil", "round", "trunc",
+               "toI64", "toF64", "min", "max"}
 
 # ---- slice 71: type aliases -------------------------------------------
 # `type Scores = Map<str, i64>` / `type PairOf<T> = Pair<T, T>` is
@@ -3812,18 +4050,26 @@ def expand_consts(decls):
             pat = pattern_node(node, node["name"],
                                node.get("neg"), file)
             if pat is None:
-                raise KatError(
-                    f"bare name '{node['name']}' is not a "
-                    f"match pattern", **node_span(node),
-                    code="E_MATCH",
-                    expected="a literal, a const, Enum.Variant, "
-                             "or _",
-                    got=node["name"],
-                    hint="patterns are literals, consts, "
-                         "Enum.Variant, Enum.Variant(name) to "
-                         "bind a payload, Some(x)/None/Ok(x)/"
-                         "Err(e), or _ (catch-all); a bare "
-                         "name never binds")
+                if node.get("neg"):
+                    raise KatError(
+                        f"bare name '-{node['name']}' is not a "
+                        f"match pattern", **node_span(node),
+                        code="E_MATCH",
+                        expected="a literal, a const, "
+                                 "Enum.Variant, or _",
+                        got=f"-{node['name']}",
+                        hint="only an i64 const negates in a "
+                             "pattern; a bare name never binds")
+                # Slice 93: not a const, so it may be a bare
+                # variant pattern (Dot => ...). Only the
+                # checker knows the scrutinee type, so defer:
+                # it resolves the variant there, or raises the
+                # pointed bare-name / no-such-variant error
+                # for the actual scrutinee.
+                return {"k": "pat_enum", "enum": None,
+                        "variant": node["name"], "bind": None,
+                        "bind_span": None, "bare": True,
+                        **node_span(node)}
             return pat
         if k == "pat_enum" and node.get("enum"):
             written = f"{node['enum']}.{node['variant']}"
@@ -3884,6 +4130,17 @@ def expand_consts(decls):
                     in by_qualified:
                 written = f"{inner['e']['name']}.{inner['field']}"
             if written is not None:
+                decl = resolve(written, file, node)
+                # Slice 100: &GREETING on a str const folds to
+                # &"hi" -- a string literal is static storage, so
+                # the borrow needs no lender (checker accepts
+                # &"..." as &str). Other const types have no
+                # storage to point at and stay pointed.
+                if decl is not None and not node.get("mut") \
+                        and evaluate(decl)[0] == "str":
+                    node["e"] = literal_node(
+                        *evaluate(decl), inner)
+                    return node
                 raise KatError(
                     f"cannot borrow const {written}: a const "
                     f"is a value, not a place",
@@ -4273,7 +4530,7 @@ class Checker:
             raise KatError(f"fn main must return void, i64, or "
                            f"! Error, not {main_fn['ret']}",
                            **node_span(main_fn), code="E_MAIN",
-                           hint="write fn main() ! Error for a "
+                           hint="write fn main() ! Error for "
                                 "fallible main")
         if mgp and mgp[0] == "Result" and \
                 mgp[1][0] not in ("i64", "bool", "f64"):
@@ -4340,7 +4597,8 @@ class Checker:
         type/borrow-checked even if every literal supplies the
         field. Construction inserts a call to it for each
         omitted defaulted field, after the written fields.
-        A borrow field takes no default: there is no lender.
+        A borrow field takes no default (no lender), except
+        &str defaulting to a string literal (slice 100).
         """
         for decl in decls:
             if decl["k"] != "struct":
@@ -4353,7 +4611,12 @@ class Checker:
                 if fname not in defaults:
                     continue
                 expr = defaults[fname]
-                if is_ref(ftype):
+                if is_ref(ftype) and not (
+                        ftype == "&str"
+                        and is_str_literal_default(expr)):
+                    # Slice 100: &str = "anon" defaults like the
+                    # parameter form; the synthetic fn returns
+                    # &"anon", static storage, no lender needed.
                     raise KatError(
                         f"field '{fname}' is a borrow ({ftype}) "
                         f"and cannot have a default: there is no "
@@ -4364,7 +4627,12 @@ class Checker:
                         got=f"{fname}: {ftype} = ...",
                         hint="make the field owned with a "
                              "default, or set the borrow at "
-                             "every construction")
+                             "every construction; only &str may "
+                             "default, and only to a string "
+                             f"literal: {fname}: &str = \"...\"")
+                if ftype == "&str" and expr.get("k") == "str":
+                    expr = {"k": "borrow", "mut": False,
+                            "e": expr, **node_span(expr)}
                 name = (f"{decl['name']}__kat_field_default_"
                         f"{fname}")
                 while name in self.fns or name in self.structs \
@@ -4460,6 +4728,16 @@ class Checker:
                              f"or move it before "
                              f"'{params[first][0]}'")
                 if is_ref(ptype):
+                    # Slice 100: &str = " " (or = &" ", or a str
+                    # const, already folded to a literal) is the
+                    # one borrowed default with a lender: the
+                    # literal is static storage. The wrapper
+                    # passes it like any literal argument, which
+                    # auto-borrows. Every other borrow default
+                    # would point at a temporary or a local.
+                    if ptype == "&str" and \
+                            is_str_literal_default(defaults[i]):
+                        continue
                     raise KatError(
                         f"parameter '{pname}' is a borrow "
                         f"({ptype}) and cannot have a default: "
@@ -4471,7 +4749,10 @@ class Checker:
                         got=f"{pname}: {ptype} = ...",
                         hint="make the parameter owned with a "
                              "default, or pass the borrow "
-                             "explicitly at every call")
+                             "explicitly at every call; only "
+                             "&str may default, and only to a "
+                             "string literal: "
+                             f"{pname}: &str = \"...\"")
             total = len(params) - offset
             required = first - offset
             names = {}
@@ -4567,6 +4848,47 @@ class Checker:
             **span, code="E_VIS",
             hint=f"mark it pub in {base}, or use a pub wrapper "
                  f"from that file")
+
+    def resolve_bare_variant(self, name, node):
+        """Slice 103: bare variant construction with no expected
+        enum type -- `val d = Dot`, `val b = Box(3)` -- resolves
+        when exactly one visible enum owns the variant name, the
+        way slice 94 already resolved it under an expectation.
+        Returns the owner enum, or None when no enum owns the
+        name (the caller keeps its unknown-name error). Several
+        visible owners are a pointed ambiguity, never a guess;
+        a sole private owner is E_VIS, exactly like the
+        qualified spelling. Some/None/Ok/Err keep their Option/
+        Result meaning and never resolve here."""
+        if name in ("Some", "None", "Ok", "Err"):
+            return None
+        owners, visible = [], []
+        for en, vs in self.enums.items():
+            if "." in en or "<" in en or name not in vs:
+                continue
+            owners.append(en)
+            decl = self.type_decls.get(en)
+            if not self.is_private_decl(decl) \
+                    or self.cur_file is None \
+                    or self.cur_file == (decl or {}).get("file"):
+                visible.append(en)
+        if not owners:
+            return None
+        if not visible:
+            self.check_visible(self.type_decls.get(owners[0]),
+                               node, display=owners[0])
+            return owners[0]
+        if len(visible) > 1:
+            raise KatError(
+                f"'{name}' is ambiguous: it is a variant of "
+                f"{' and '.join(visible)}",
+                **node_span(node), code="E_NAME",
+                hint="write the qualified form: "
+                     + " or ".join(f"{en}.{name}"
+                                   for en in visible)
+                     + ", or use it where one of those types "
+                       "is expected and the bare form resolves")
+        return visible[0]
 
     def check_field_visible(self, base, field, node):
         """Slice 54: a struct with any pub field keeps its other
@@ -5404,7 +5726,8 @@ class Checker:
         span = node_span(line) if isinstance(line, dict) else {"line": line}
         # Prefer a mistyped variable; fall back to functions/builtins
         # so `prntln` still points at `println`.
-        hint = did_you_mean(name, cands) or did_you_mean(
+        hint = FOREIGN_NAMES.get(name) or did_you_mean(name, cands) \
+            or did_you_mean(
             name, list(self.fns) + list(BUILTINS)
             + list(self.structs) + list(self.enums))
         raise KatError(f"unknown name '{name}'", **span,
@@ -5765,7 +6088,8 @@ class Checker:
                     hint="mark it pub in its file, or use a pub "
                          "wrapper")
             raise KatError(f"unknown type '{t}'", line,
-                           hint=did_you_mean(base, list(COPY_TYPES)
+                           hint=FOREIGN_TYPES.get(base)
+                           or did_you_mean(base, list(COPY_TYPES)
                                              + ["str", "Vec", "Map"]
                                              + list(self.structs)
                                              + list(self.generic_structs)
@@ -5794,7 +6118,8 @@ class Checker:
         if (base not in COPY_TYPES and base != "str"
                 and base not in self.structs and base not in self.enums):
             raise KatError(f"unknown type '{t}'", line,
-                           hint=did_you_mean(base, list(COPY_TYPES) + ["str"]
+                           hint=FOREIGN_TYPES.get(base)
+                           or did_you_mean(base, list(COPY_TYPES) + ["str"]
                                              + list(self.structs)
                                              + list(self.generic_structs)
                                              + list(self.enums)))
@@ -6197,6 +6522,14 @@ class Checker:
                 seen.add(id(v)); out.append(v)
         def walk(node):
             if isinstance(node, dict):
+                if node.get("_temp_lender") is not None:
+                    # Slice 102: a temporary auto-borrowed into
+                    # a &T parameter lends from the statement
+                    # temp; a result carrying that borrow may
+                    # not be stored past the statement.
+                    add(node["_temp_lender"])
+                    for v in node.values(): walk(v)
+                    return
                 if node.get("k") == "borrow":
                     root = node["e"]
                     while root["k"] in ("field", "index"):
@@ -6598,6 +6931,20 @@ class Checker:
             # which already lives at least as long as this scope.)
             if self.type_contains_ref(typ):
                 var.borrow_lenders = self.expr_borrow_lenders(s["init"])
+            for lender in var.borrow_lenders:
+                if lender.depth > var.depth:
+                    # Slice 102: id(makeStr()) bound to a val --
+                    # the borrow points into a statement temp
+                    # that drops at the semicolon (was a silent
+                    # #strict use-after-free).
+                    raise KatError(
+                        f"borrow of a temporary cannot be stored "
+                        f"in '{s['name']}': the temporary drops "
+                        f"at the end of the statement",
+                        **node_span(s["init"]), code="E_BORROW",
+                        hint="bind the value to a val first, then "
+                             "borrow that, or use the borrow "
+                             "within this statement")
             var.borrow_of = (var.borrow_lenders[0]
                              if var.borrow_lenders else None)
             self.register_provenance_loans(var.borrow_lenders, typ,
@@ -6907,6 +7254,16 @@ class Checker:
                            if self.type_contains_ref(want) else [])
                 lender = lenders[0] if lenders else None
                 if lender is not None:
+                    if lender.temp_lender:
+                        raise KatError(
+                            "cannot return a borrow of a "
+                            "temporary: it drops at the end of "
+                            "the statement",
+                            **node_span(s["expr"]), code="E_BORROW",
+                            hint="return an owned value instead, "
+                                 "or take the value as a &T "
+                                 "parameter and return that "
+                                 "parameter")
                     raise KatError(f"cannot return a borrow of local "
                                    f"'{lender.name}': it would dangle "
                                    f"after {self.fn['name']} returns",
@@ -7127,6 +7484,57 @@ class Checker:
             return ("wild",), "_"
         if k == "pat_enum":
             en, var = pat["enum"], pat["variant"]
+            if pat.get("bare") and en in ("Option", "Result") \
+                    and base in self.enums \
+                    and not base.startswith(("Option<",
+                                             "Result<")) \
+                    and var in self.enums[base]:
+                # Slice 97: the parser tags bare Some/None/
+                # Ok/Err as Option/Result patterns, but a user
+                # enum may own those variant names (enum Shape
+                # { None, Dot }). The scrutinee decides, like
+                # bare construction already does: normalize to
+                # the qualified user-enum form below. An enum
+                # without the variant keeps the pointed
+                # wrong-family E_MATCH.
+                en = base
+                pat["enum"] = en
+            if en is None:
+                # Slice 93: bare variant pattern (Circle(r) /
+                # Dot). The scrutinee type names the enum;
+                # normalize pat["enum"] so codegen (both
+                # backends) sees the qualified form. On a
+                # non-enum scrutinee this is the old bare-name
+                # error, unchanged.
+                shown = var + (f"({pat['bind']})"
+                               if pat.get("bind") else "")
+                if base not in self.enums or \
+                        base.startswith(("Option<",
+                                         "Result<")):
+                    if pat.get("bare_parens"):
+                        raise KatError(
+                            f"match pattern {shown} is a "
+                            f"variant pattern but the matched "
+                            f"value is {base}",
+                            **node_span(pat), code="E_MATCH",
+                            expected=f"a {base} pattern",
+                            got=shown,
+                            hint=f"match {base} values with "
+                                 f"{base} patterns or _")
+                    raise KatError(
+                        f"bare name '{var}' is not a match "
+                        f"pattern", **node_span(pat),
+                        code="E_MATCH",
+                        expected="a literal, a const, "
+                                 "Enum.Variant, or _",
+                        got=var,
+                        hint="patterns are literals, consts, "
+                             "Enum.Variant, Variant(name) to "
+                             "bind a payload, Some(x)/None/"
+                             "Ok(x)/Err(e), or _ (catch-all); "
+                             "a bare name never binds")
+                en = base
+                pat["enum"] = en
             if en in ("Option", "Result"):
                 # Slice 58: Some/None/Ok/Err patterns. The
                 # scrutinee base carries the payload types
@@ -7634,6 +8042,18 @@ class Checker:
                     for lender in self.expr_borrow_lenders(
                             arm["expr"]):
                         if lender.depth > outer_depth:
+                            if lender.temp_lender:
+                                raise KatError(
+                                    "borrow of a temporary "
+                                    "cannot escape the match: "
+                                    "the temporary drops at "
+                                    "the end of the statement",
+                                    **node_span(arm["expr"]),
+                                    code="E_BORROW",
+                                    hint="bind the value to a "
+                                         "val first, then "
+                                         "borrow that, or yield "
+                                         "an owned copy")
                             raise KatError(
                                 f"borrow of '{lender.name}' escapes "
                                 f"the match: the matched value is "
@@ -7780,10 +8200,47 @@ class Checker:
             return None
         return self.lookup(e["name"], e) if e["k"] == "ident" else None
 
+    def raise_immutable_root(self, root, span, verb="assign to"):
+        # Slice 100: a closure capture is not a val the user
+        # wrote; saying so sent people hunting for a val that
+        # does not exist (their outer binding was a var).
+        if root.capture_mode is not None:
+            how = {"copy": "a copy of the outer value",
+                   "borrow": "an immutable borrow of the outer "
+                             "value",
+                   "move": "moved into the closure"}[
+                       root.capture_mode]
+            raise KatError(
+                f"cannot {verb} '{root.name}': it is captured by "
+                f"this closure ({how}), and captures are "
+                f"read-only in #strict",
+                **span, code="E_IMMUTABLE",
+                hint="return the new value and assign it outside "
+                     "the closure, or keep the changing state in "
+                     "a var the closure only reads")
+        raise KatError(f"'{root.name}' is a val (immutable); "
+                       f"use var to mutate", **span)
+
     def check_assign(self, s):
         target, op = s["target"], s["op"]
         if target["k"] not in ("ident", "field", "index"):
-            raise KatError("left side of assignment is not assignable", **node_span(s))
+            # Slice 104: a range-index target is a fresh Vec
+            # value, not storage -- say so instead of the
+            # generic punctuation hint.
+            if target.get("range_index"):
+                raise KatError(
+                    "cannot assign to a range-index slice: "
+                    "xs[lo..hi] is a fresh Vec value, not "
+                    "storage", **node_span(target),
+                    code="E_ASSIGN",
+                    hint="assign elements one by one "
+                         "(xs[i] = v), or bind the slice to "
+                         "a var and assign that")
+            raise KatError(
+                "left side of assignment is not assignable",
+                **node_span(target), code="E_ASSIGN",
+                hint="assign to a var, a field, or an index: "
+                     "x = v / p.field = v / xs[i] = v")
         if self.is_variant(target):
             en = target["e"]["name"]
             raise KatError(f"cannot assign to enum variant "
@@ -7810,7 +8267,7 @@ class Checker:
                                hint="take &mut instead of & if the "
                                     "borrow must write")
             if not root.mut and not root.type.startswith("&mut"):
-                raise KatError(f"'{root.name}' is a val (immutable); use var to mutate", **node_span(s))
+                self.raise_immutable_root(root, node_span(s))
         ttype = self.check_expr(target, assign_target=True,
                                 map_assign=(op == "="))
         if target.get("indexOf") and generic_parts(
@@ -7905,6 +8362,15 @@ class Checker:
                 if lender.depth > storage_depth:
                     where = (f"'{root.name}'" if root is not None
                              else "the assigned place")
+                    if lender.temp_lender:
+                        raise KatError(
+                            f"borrow of a temporary cannot be "
+                            f"stored in {where}: the temporary "
+                            f"drops at the end of the statement",
+                            **node_span(s["expr"]), code="E_BORROW",
+                            hint="bind the value to a val first, "
+                                 "then borrow that, or use the "
+                                 "borrow within this statement")
                     raise KatError(f"borrow of '{lender.name}' escapes "
                                    f"its scope: {where} outlives it",
                                    **node_span(s["expr"]), code="E_BORROW",
@@ -8356,6 +8822,23 @@ class Checker:
                                f"value", **node_span(e), code="E_STRUCT",
                                hint=f"build one: {e['name']} {{ ... }} "
                                     "with every field set")
+            if not assign_target \
+                    and self.lookup_opt(e["name"]) is None \
+                    and e["name"] not in BUILTINS:
+                # Slice 103: unique-owner bare unit variant
+                # (`val d = Dot`) -- locals, fns, enum/struct
+                # type names above all win; a payload variant
+                # spelled bare points at its constructor.
+                en = self.resolve_bare_variant(e["name"], e)
+                if en is not None:
+                    if self.payloads[en][e["name"]] is not None:
+                        raise KatError(
+                            f"{en}.{e['name']} carries a payload: "
+                            f"write {en}.{e['name']}(value)",
+                            **node_span(e), code="E_ENUM")
+                    e["variant"] = (en, e["name"])
+                    e["type"] = en
+                    return en
             var = self.lookup(e["name"], e)
             if not assign_target: self.use_var(var, e, move=move)
             e["type"] = var.type
@@ -8364,6 +8847,27 @@ class Checker:
             return var.type
         if k == "borrow":
             inner = e["e"]
+            if inner["k"] == "str" and not e["mut"]:
+                # Slice 100: &"missing" is a sound &str -- a plain
+                # string literal is static storage, so the borrow
+                # has no lender to outlive and nothing to drop.
+                # This kills the bound-var fallback dance
+                # (val fb = "missing"; m.getOr(k, &fb)) and lets
+                # &str parameters default to a literal. An
+                # interpolated string is an owned temporary and
+                # stays rejected below, as does &mut "x".
+                self.check_expr(inner)
+                e["type"] = "&str"
+                return "&str"
+            if inner["k"] == "str" and e["mut"]:
+                raise KatError(
+                    "cannot take &mut of a string literal: "
+                    "literals are immutable static storage",
+                    **node_span(e), code="E_BORROW",
+                    expected="&\"...\" or &mut x where x is a var",
+                    got="&mut \"...\"",
+                    hint="bind it first: var s = \"...\", "
+                         "then borrow &mut s")
             if inner["k"] not in ("ident", "field", "index"):
                 raise KatError("can only borrow a place, e.g. &x / "
                                "&mut x / &p.field / &xs[0]",
@@ -8378,6 +8882,25 @@ class Checker:
                                "variable, e.g. &p.field",
                                **node_span(e), code="E_BORROW",
                                hint="bind the value to a var first")
+            if self.is_variant(inner) or (
+                    inner["k"] == "ident"
+                    and self.lookup_opt(inner["name"]) is None
+                    and (inner["name"] == "None" or any(
+                        inner["name"] in vs
+                        for vs in self.enums.values()))):
+                # Slice 96: &Shape.Dot / &Dot / &None -- a variant
+                # value, not a place (was E_NAME unknown name,
+                # did-you-mean itself).
+                written = (f"{inner['e']['name']}.{inner['field']}"
+                           if inner["k"] == "field"
+                           else inner["name"])
+                raise KatError(
+                    f"cannot borrow {written}: a variant value is "
+                    f"not a place", **node_span(e), code="E_BORROW",
+                    expected="&x where x is a variable",
+                    got=f"&{written}",
+                    hint=f"bind it first: val s = {written}, "
+                         f"then borrow &s")
             var = self.lookup(root["name"], root)
             if self.strict and var.mut_borrowed \
                     and not is_mut_ref(var.type):
@@ -8537,7 +9060,7 @@ class Checker:
                 if gp and gp[0] in COLLECTION_TYPES:
                     raise KatError(
                         f"{t} has no fields; use its methods: "
-                        f"{'push/pop/get/set/len/isEmpty/clear/map/filter/contains/indexOf/lastIndexOf/countOf/insert/remove/swapRemove/first/last/sort/sortBy/minBy/maxBy/sumBy/productBy/avgBy/variance/stddev/sampleVariance/sampleStddev/skewness/kurtosis/geometricMean/harmonicMean/rms/varianceBy/stddevBy/sampleVarianceBy/sampleStddevBy/skewnessBy/kurtosisBy/geometricMeanBy/harmonicMeanBy/rmsBy/median/medianBy/quantile/quantileBy/iqr/iqrBy/mode/modeBy/mad/madBy/range/rangeBy/trimmedMean/trimmedMeanBy/winsorizedMean/winsorizedMeanBy/coefficientOfVariation/coefficientOfVariationBy/standardError/standardErrorBy/trimean/trimeanBy/midhinge/midhingeBy/bowleySkewness/bowleySkewnessBy/kellySkewness/kellySkewnessBy/midrange/midrangeBy/meanAbsoluteDeviation/meanAbsoluteDeviationBy/giniCoefficient/giniCoefficientBy/herfindahlIndex/herfindahlIndexBy/shannonEntropy/shannonEntropyBy/theilIndex/theilIndexBy/hooverIndex/hooverIndexBy/palmaRatio/palmaRatioBy/atkinsonIndex/atkinsonIndexBy/quintileRatio/quintileRatioBy/decileRatio/decileRatioBy/p90p10Ratio/p90p10RatioBy/quartileRatio/quartileRatioBy/interdecileRange/interdecileRangeBy/quartileDispersion/quartileDispersionBy/quartileDeviation/quartileDeviationBy/decileDispersion/decileDispersionBy/decileDeviation/decileDeviationBy/middecile/middecileBy/midquintile/midquintileBy/quintileDeviation/quintileDeviationBy/quintileDispersion/quintileDispersionBy/interquintileRange/interquintileRangeBy/interpercentileRange/interpercentileRangeBy/percentileDeviation/percentileDeviationBy/percentileDispersion/percentileDispersionBy/midpercentile/midpercentileBy/percentileRatio/percentileRatioBy/octileRatio/octileRatioBy/sextileRatio/sextileRatioBy/septileRatio/septileRatioBy/nonileRatio/nonileRatioBy/reverse/shuffle/any/all/count/find/rfind/position/rposition/min/max/sum/product/avg/join/fold/take/drop/slice/takeWhile/dropWhile/dedup/retain/isSorted/binarySearch/swap/extend/truncate/resize/fill/capacity/reserve/shrinkToFit/rotateLeft/rotateRight/startsWith/endsWith/clone/forEach' if gp[0] == 'Vec' else 'set/get/getOr/has/remove/len/isEmpty/clear/keys/values/clone/extend/retain/any/all/count/forEach' if gp[0] == 'Map' else 'send/recv/close/len/isEmpty'}()",
+                        f"{'push/pop/get/set/len/isEmpty/clear/map/filter/contains/indexOf/lastIndexOf/countOf/insert/remove/swapRemove/first/last/sort/sortBy/minBy/maxBy/sumBy/productBy/avgBy/variance/stddev/sampleVariance/sampleStddev/skewness/kurtosis/geometricMean/harmonicMean/rms/varianceBy/stddevBy/sampleVarianceBy/sampleStddevBy/skewnessBy/kurtosisBy/geometricMeanBy/harmonicMeanBy/rmsBy/median/medianBy/quantile/quantileBy/iqr/iqrBy/mode/modeBy/mad/madBy/range/rangeBy/trimmedMean/trimmedMeanBy/winsorizedMean/winsorizedMeanBy/coefficientOfVariation/coefficientOfVariationBy/standardError/standardErrorBy/trimean/trimeanBy/midhinge/midhingeBy/bowleySkewness/bowleySkewnessBy/kellySkewness/kellySkewnessBy/midrange/midrangeBy/meanAbsoluteDeviation/meanAbsoluteDeviationBy/giniCoefficient/giniCoefficientBy/herfindahlIndex/herfindahlIndexBy/shannonEntropy/shannonEntropyBy/theilIndex/theilIndexBy/hooverIndex/hooverIndexBy/palmaRatio/palmaRatioBy/atkinsonIndex/atkinsonIndexBy/quintileRatio/quintileRatioBy/decileRatio/decileRatioBy/p90p10Ratio/p90p10RatioBy/quartileRatio/quartileRatioBy/interdecileRange/interdecileRangeBy/quartileDispersion/quartileDispersionBy/quartileDeviation/quartileDeviationBy/decileDispersion/decileDispersionBy/decileDeviation/decileDeviationBy/middecile/middecileBy/midquintile/midquintileBy/quintileDeviation/quintileDeviationBy/quintileDispersion/quintileDispersionBy/interquintileRange/interquintileRangeBy/interpercentileRange/interpercentileRangeBy/percentileDeviation/percentileDeviationBy/percentileDispersion/percentileDispersionBy/midpercentile/midpercentileBy/percentileRatio/percentileRatioBy/octileRatio/octileRatioBy/sextileRatio/sextileRatioBy/septileRatio/septileRatioBy/nonileRatio/nonileRatioBy/reverse/shuffle/any/all/count/find/rfind/position/rposition/min/max/sum/product/avg/join/fold/take/drop/slice/takeWhile/dropWhile/dedup/retain/isSorted/binarySearch/swap/extend/truncate/resize/fill/capacity/reserve/shrinkToFit/rotateLeft/rotateRight/startsWith/endsWith/clone/forEach' if gp[0] == 'Vec' else 'set/get/getOr/has/remove/len/isEmpty/clear/keys/values/clone/extend/retain/any/all/count/forEach/capacity/reserve/shrinkToFit' if gp[0] == 'Map' else 'send/recv/close/len/isEmpty'}()",
                         **node_span(e), code="E_TYPE",
                         hint=f"e.g. value.len() or value.get(...)")
                 if t in self.type_params:
@@ -8577,9 +9100,28 @@ class Checker:
                 # in (slice 33; it used to alias the caller's
                 # value, so clear() freed a still-bound key).
                 # Reads and swap(m[k], x) only borrow the probe.
-                it = deref(self.check_expr(
+                raw_it = self.check_expr(
                     e["idx"],
-                    move=bool(map_assign and gp[0] == "Map")))
+                    move=bool(map_assign and gp[0] == "Map"))
+                if map_assign and gp[0] == "Map" \
+                        and is_ref(raw_it):
+                    # Slice 117: deref() below let &K slip into
+                    # this owning position (set/push reject &T
+                    # pointedly); codegen stored the borrow
+                    # itself, so the map held a dangling key
+                    # once the lender dropped. Probes and the
+                    # compound counter still borrow the key.
+                    raise KatError(
+                        f"Map index-store key is {key_t}, got "
+                        f"{raw_it}: m[k] = v moves the key in, "
+                        f"like set(k, v)",
+                        **node_span(e["idx"]), code="E_TYPE",
+                        expected=key_t, got=raw_it,
+                        hint="pass an owned key (k.clone() to "
+                             "keep yours); borrowed keys work "
+                             "for probes (has/get/m[k] read) and "
+                             "the m[k] += 1 counter")
+                it = deref(raw_it)
                 if it != key_t:
                     raise KatError(
                         f"{gp[0]} index must be {key_t}, got {it}",
@@ -9297,6 +9839,7 @@ class Checker:
         for cap in captures:
             outer = self.lookup_opt(cap["name"])
             var = Var(cap["name"], cap["type"], False, e["line"])
+            var.capture_mode = cap["mode"]
             if cap["mode"] == "borrow":
                 var.no_move = self.is_owned_t(cap["type"])
                 var.no_move_what = "a borrowed capture"
@@ -9429,7 +9972,8 @@ class Checker:
     MAP_METHODS = {"set": 2, "get": 1, "getOr": 2, "has": 1,
                    "remove": 1, "len": 0, "isEmpty": 0, "clear": 0,
                    "keys": 0, "values": 0, "clone": 0, "extend": 1,
-                   "retain": 1, "any": 1, "all": 1, "count": 1, "forEach": 1}
+                   "retain": 1, "any": 1, "all": 1, "count": 1, "forEach": 1,
+                   "capacity": 0, "reserve": 1, "shrinkToFit": 0}
     CHAN_METHODS = {"send": 1, "recv": 0, "close": 0, "len": 0,
                     "isEmpty": 0}
 
@@ -9830,6 +10374,515 @@ class Checker:
         e["type"] = ret
         return ret
 
+    ARRAY_METHODS = {"isEmpty": 0, "first": 0, "last": 0,
+                     "get": 1, "contains": 1, "indexOf": 1,
+                     "lastIndexOf": 1, "countOf": 1, "count": 1,
+                     "find": 1, "rfind": 1, "position": 1,
+                     "rposition": 1, "min": 0, "max": 0,
+                     "sum": 0, "product": 0, "avg": 0,
+                     "any": 1, "all": 1, "forEach": 1,
+                     "isSorted": 0, "binarySearch": 1,
+                     "reverse": 0, "swap": 2,
+                     "map": 1, "filter": 1, "fold": 2,
+                     "partitionPoint": 1,
+                     "takeWhile": 1, "dropWhile": 1,
+                     "minBy": 1, "maxBy": 1, "sumBy": 1,
+                     "productBy": 1, "avgBy": 1}
+
+    def check_array_method(self, e, recv, recv_t):
+        """Slice 111: [T; N] read/search methods, Vec parity.
+        The receiver is borrowed, never moved; probe values
+        borrow like Vec.contains (fresh drops, &T accepted);
+        first/last/get hand back a copy for copy elements and
+        a &T view otherwise, exactly like Vec. N is known at
+        compile time, so first()/last() on [T; 0] is a pointed
+        compile error instead of Vec's runtime empty panic."""
+        self.reject_named_args(
+            e, f"builtin method {e['fn']['field']}")
+        arr_t = deref(recv_t)
+        elem, count = array_parts(arr_t)
+        method = e["fn"]["field"]
+        want = self.ARRAY_METHODS[method]
+        if len(e["args"]) != want:
+            raise KatError(
+                f"{arr_t}.{method} takes {want} argument(s), "
+                f"got {len(e['args'])}", **node_span(e),
+                code="E_ARITY",
+                expected=f"{want} argument(s)",
+                got=f"{len(e['args'])} argument(s)",
+                hint=f"call it as value.{method}(...) with "
+                     f"{want} argument(s)")
+        def predicate_ret(got):
+            # Slice 114: predicate forms, exact Vec
+            # semantics: copy elements by value, owned
+            # lent &T, any/all/find/position short-circuit,
+            # rfind/rposition scan from the end, find/rfind
+            # return copy/str only (str deep-copied).
+            param_t = elem if self.is_copy_t(elem) \
+                else "&" + elem
+            want_ret = "void" if method == "forEach" \
+                else "bool"
+            want = make_fn_type([param_t], want_ret)
+            fp = fn_type_parts(got)
+            if not fp or len(fp[0]) != 1 \
+                    or not type_compat(param_t, fp[0][0]):
+                raise KatError(
+                    f"{arr_t}.{method} takes fn({param_t}) "
+                    f"-> {want_ret}, got {got}",
+                    **node_span(e["args"][0]), code="E_TYPE",
+                    expected=want, got=got,
+                    hint=f"pass a closure: a.{method}(|x| ...)")
+            if method == "forEach":
+                arg0 = e["args"][0]
+                if fp[1] != "void" or (
+                        arg0.get("k") == "closure"
+                        and arg0.get("expr") is not None):
+                    raise KatError(
+                        f"{arr_t}.forEach closure must "
+                        f"return void, got "
+                        f"{fp[1] if fp[1] != 'void' else 'a discarded value'}",
+                        **node_span(e["args"][0]),
+                        code="E_TYPE", expected="void",
+                        got=fp[1] if fp[1] != "void"
+                        else "a discarded value",
+                        hint="use a block closure: "
+                             "a.forEach(|x| { ... })")
+            elif fp[1] != "bool":
+                raise KatError(
+                    f"{arr_t}.{method} closure must return "
+                    f"bool, got {fp[1]}",
+                    **node_span(e["args"][0]), code="E_TYPE",
+                    expected="bool", got=fp[1],
+                    hint=f"a.{method}(|x| x > 0)")
+            if method in ("find", "rfind") \
+                    and not self.is_copy_t(elem) \
+                    and elem != "str":
+                raise KatError(
+                    f"{arr_t}.{method} needs a copy or str "
+                    f"element type, got {elem}",
+                    **node_span(e), code="E_TYPE",
+                    hint="returning the element would alias "
+                         "its owner; use a.position(|x| ...) "
+                         "then a.get(i) to borrow it")
+            e["closure_type"] = got
+            e["elem_type"] = elem
+            e["predicate_form"] = True
+            return ("bool" if method in ("any", "all")
+                    else "void" if method == "forEach"
+                    else "i64" if method == "count"
+                    else "Option<i64>" if method in
+                    ("position", "rposition")
+                    else f"Option<{elem}>")
+
+        if method == "fold":
+            # Slice 116: exact Vec fold -- init moves in,
+            # acc moves through each call and out, owned
+            # elements lent &T so folding never drains.
+            acc_t = self.check_expr(e["args"][0], move=True)
+            if acc_t == "void" or is_ref(acc_t):
+                raise KatError(
+                    f"{arr_t}.fold accumulator must be an "
+                    f"owned value, got {acc_t}",
+                    **node_span(e["args"][0]), code="E_TYPE",
+                    expected="owned value", got=acc_t,
+                    hint="start from a value: a.fold(0, "
+                         "|acc, x| acc + x)")
+            param_t = elem if self.is_copy_t(elem) \
+                else "&" + elem
+            want = make_fn_type([acc_t, param_t], acc_t)
+            got = self.check_scoped_closure(
+                e["args"][1], want)
+            fp = fn_type_parts(got)
+            if not fp or len(fp[0]) != 2 \
+                    or not type_compat(acc_t, fp[0][0]) \
+                    or not type_compat(param_t, fp[0][1]) \
+                    or not type_compat(acc_t, fp[1]):
+                raise KatError(
+                    f"{arr_t}.fold takes fn({acc_t}, "
+                    f"{param_t}) -> {acc_t}, got {got}",
+                    **node_span(e["args"][1]), code="E_TYPE",
+                    expected=want, got=got,
+                    hint="pass a closure: a.fold(init, "
+                         "|acc, x| ...)")
+            e["closure_type"] = got
+            e["elem_type"] = elem
+            e["acc_type"] = acc_t
+            e["predicate_form"] = True
+            ret = acc_t
+        elif method in ("map", "filter",
+                        "partitionPoint", "takeWhile",
+                        "dropWhile", "minBy", "maxBy",
+                        "sumBy", "productBy", "avgBy"):
+            # Slice 116: exact Vec semantics -- map to a
+            # fresh Vec<U> (owned return), filter to a
+            # fresh Vec<T> (copy elements only, like Vec),
+            # partitionPoint binary-searches the
+            # true->false boundary. Slice 118 adds
+            # takeWhile/dropWhile (fresh Vec<T>, copy/str
+            # elements, predicate stops at first false),
+            # minBy/maxBy (Option<T>, copy/str elements,
+            # scalar/str key, first wins ties) and sumBy
+            # (i64/f64 key, any element). Closure literal
+            # or fn-typed value, copy by value / owned &T.
+            param_t = elem if self.is_copy_t(elem) \
+                else "&" + elem
+            want = make_fn_type(
+                [param_t],
+                "?" if method in ("map", "minBy", "maxBy",
+                                  "sumBy", "productBy",
+                                  "avgBy") else "bool")
+            got = self.check_scoped_closure(
+                e["args"][0], want)
+            fp = fn_type_parts(got)
+            if not fp or len(fp[0]) != 1 \
+                    or not type_compat(param_t, fp[0][0]):
+                raise KatError(
+                    f"{arr_t}.{method} takes fn({param_t}) "
+                    f"-> {'U' if method in ('map', 'minBy', 'maxBy', 'sumBy', 'productBy', 'avgBy') else 'bool'}"
+                    f", got {got}",
+                    **node_span(e["args"][0]), code="E_TYPE",
+                    expected=want, got=got,
+                    hint=f"pass a closure: "
+                         f"a.{method}(|x| ...)")
+            e["closure_type"] = got
+            e["elem_type"] = elem
+            e["predicate_form"] = True
+            if method == "map":
+                if fp[1] == "void" or is_ref(fp[1]):
+                    raise KatError(
+                        f"{arr_t}.map closure must return "
+                        f"an owned value, got {fp[1]}",
+                        **node_span(e["args"][0]),
+                        code="E_TYPE",
+                        hint="return the new element value")
+                ret = f"Vec<{fp[1]}>"
+                self.check_type_exists(ret, e["line"])
+            elif method == "filter":
+                if fp[1] != "bool":
+                    raise KatError(
+                        f"{arr_t}.filter closure must "
+                        f"return bool, got {fp[1]}",
+                        **node_span(e["args"][0]),
+                        code="E_TYPE", expected="bool",
+                        got=fp[1],
+                        hint="a.filter(|x| x > 0)")
+                if not self.is_copy_t(elem):
+                    raise KatError(
+                        f"{arr_t}.filter needs a copy "
+                        f"element type, got {elem}",
+                        **node_span(e), code="E_TYPE",
+                        hint="filtering owned elements "
+                             "would alias owners; map to a "
+                             "copy type first, or loop and "
+                             "push manually")
+                ret = f"Vec<{elem}>"
+                self.check_type_exists(ret, e["line"])
+            elif method in ("takeWhile", "dropWhile"):
+                if fp[1] != "bool":
+                    raise KatError(
+                        f"{arr_t}.{method} closure must "
+                        f"return bool, got {fp[1]}",
+                        **node_span(e["args"][0]),
+                        code="E_TYPE", expected="bool",
+                        got=fp[1],
+                        hint=f"a.{method}(|x| x > 0)")
+                if not self.is_copy_t(elem) \
+                        and elem != "str":
+                    raise KatError(
+                        f"{arr_t}.{method} needs a copy "
+                        f"or str element type, got {elem}",
+                        **node_span(e), code="E_TYPE",
+                        hint="collecting owned elements "
+                             "would alias owners; map to a "
+                             "copy type first, or loop and "
+                             "push manually")
+                ret = f"Vec<{elem}>"
+                self.check_type_exists(ret, e["line"])
+            elif method in ("minBy", "maxBy"):
+                if fp[1] not in ("i64", "f64", "bool",
+                                 "str", "&str"):
+                    raise KatError(
+                        f"{arr_t}.{method} key must be "
+                        f"i64/f64/bool/str, got {fp[1]}",
+                        **node_span(e["args"][0]),
+                        code="E_TYPE",
+                        expected="i64/f64/bool/str",
+                        got=fp[1],
+                        hint="return a scalar or str "
+                             "field: "
+                             f"a.{method}(|x| x.score)")
+                if not self.is_copy_t(elem) \
+                        and elem != "str":
+                    raise KatError(
+                        f"{arr_t}.{method} needs a copy "
+                        f"or str element type, got {elem}",
+                        **node_span(e), code="E_TYPE",
+                        hint="returning the element would "
+                             "alias its owner; use "
+                             "a.position(|x| ...) then "
+                             "a.get(i) to borrow it")
+                ret = f"Option<{elem}>"
+            elif method in ("sumBy", "productBy", "avgBy"):
+                # Slice 120: productBy/avgBy join sumBy --
+                # exact Vec semantics: productBy empty is
+                # 1/1.0, i64 wraps; avgBy is Option<f64>
+                # (empty None, i64 keys widen, incremental
+                # mean). Any element, owned lent &T.
+                if fp[1] not in ("i64", "f64"):
+                    raise KatError(
+                        f"{arr_t}.{method} key must be "
+                        f"i64/f64, got {fp[1]}",
+                        **node_span(e["args"][0]),
+                        code="E_TYPE",
+                        expected="i64/f64", got=fp[1],
+                        hint="return a numeric field: "
+                             f"a.{method}(|x| x.score); "
+                             "count bools with "
+                             "a.count(|x| ...)")
+                ret = "Option<f64>" if method == "avgBy" \
+                    else fp[1]
+            else:
+                if fp[1] != "bool":
+                    raise KatError(
+                        f"{arr_t}.partitionPoint closure "
+                        f"must return bool, got {fp[1]}",
+                        **node_span(e["args"][0]),
+                        code="E_TYPE", expected="bool",
+                        got=fp[1],
+                        hint="a.partitionPoint(|x| x < 2)")
+                ret = "i64"
+        elif method in ("reverse", "swap"):
+            # Slice 115: in-place mutators, Vec parity --
+            # var receiver (or &mut), never through a shared
+            # borrow or while borrowed, never a temporary.
+            if self.strict:
+                if is_ref(recv_t) and not recv_t.startswith(
+                        "&mut"):
+                    raise KatError(
+                        f"cannot call {method}() through "
+                        f"{recv_t}: it mutates the array",
+                        **node_span(e), code="E_BORROW",
+                        hint="take &mut of the array to "
+                             "mutate it, or use a read method "
+                             "(get/isSorted/binarySearch)")
+                root = self.root_var(recv)
+                if root is not None:
+                    if root.borrows or root.mut_borrowed:
+                        raise KatError(
+                            f"cannot call {method}() on "
+                            f"'{root.name}' while it is "
+                            f"borrowed", **node_span(e),
+                            code="E_BORROW",
+                            hint="the borrow must end first "
+                                 "(its scope exit), or the "
+                                 "element view could dangle")
+                    if not root.mut and not root.type.startswith(
+                            "&mut"):
+                        raise KatError(
+                            f"cannot call {method}() on val "
+                            f"'{root.name}': it mutates the "
+                            f"array", **node_span(e),
+                            code="E_IMMUTABLE",
+                            hint="declare it var to mutate "
+                                 "the array")
+                elif recv["k"] not in ("field", "index") \
+                        and not is_ref(recv_t):
+                    raise KatError(
+                        f"{method}() mutates its array: "
+                        f"call it on a variable, not a "
+                        f"temporary", **node_span(e),
+                        code="E_ASSIGN",
+                        hint="bind the array to a var first")
+            if method == "swap":
+                for i in (0, 1):
+                    got = self.check_expr(
+                        e["args"][i], expected="i64")
+                    if got != "i64":
+                        raise KatError(
+                            f"{arr_t}.swap argument {i + 1} "
+                            f"is i64, got {got}",
+                            **node_span(e["args"][i]),
+                            code="E_TYPE", expected="i64",
+                            got=got,
+                            hint="pass indexes: a.swap(i, j)")
+            ret = "void"
+        elif method in ("isSorted", "binarySearch"):
+            # Slice 115: Vec parity -- sort() comparator
+            # order (f64 total, NaN greatest; str
+            # lexicographic; Ord impls), binarySearch
+            # assumes sorted and returns the leftmost
+            # match, hit test is == so NaN never found.
+            if elem not in ("i64", "f64", "bool", "str") \
+                    and not self.trait_impl_for(elem, "Ord"):
+                raise KatError(
+                    f"{arr_t}.{method} needs i64/f64/bool/"
+                    f"str or Ord elements, got {elem}",
+                    **node_span(e), code="E_TYPE",
+                    hint=f"add impl Ord for {elem}, or "
+                         f"compare a scalar field in a loop "
+                         f"instead")
+            e["cmp_type"] = elem
+            e["elem_type"] = elem
+            if method == "binarySearch":
+                if e["args"][0].get("k") == "closure":
+                    raise KatError(
+                        f"{arr_t}.binarySearch takes a "
+                        f"{elem} value, not a predicate",
+                        **node_span(e["args"][0]),
+                        code="E_TYPE", expected=elem,
+                        got="closure",
+                        hint="match by value: "
+                             "a.binarySearch(value)")
+                got = self.check_expr(
+                    e["args"][0], expected=elem)
+                if not (is_ref(got) and deref(got) == elem) \
+                        and not type_compat(elem, got):
+                    raise KatError(
+                        f"{arr_t}.binarySearch argument 1 "
+                        f"is {elem}, got {got}",
+                        **node_span(e["args"][0]),
+                        code="E_TYPE", expected=elem,
+                        got=got, hint=f"pass a {elem} value")
+                e["eq_type"] = elem
+                ret = "Option<i64>"
+            else:
+                ret = "bool"
+        elif method == "isEmpty":
+            ret = "bool"
+        elif method in ("min", "max"):
+            # Slice 113: Vec parity -- Option<T> even though
+            # [T; 0] cannot be declared, so the type matches
+            # Vec and code swapping containers just works.
+            if elem not in ("i64", "f64", "str"):
+                raise KatError(
+                    f"{arr_t}.{method} needs i64/f64/str "
+                    f"elements, got {elem}", **node_span(e),
+                    code="E_TYPE",
+                    hint="loop with a field comparison "
+                         "instead: for x in a { ... }")
+            ret = f"Option<{elem}>"
+        elif method in ("sum", "product", "avg"):
+            if elem not in ("i64", "f64"):
+                raise KatError(
+                    f"{arr_t}.{method} needs i64/f64 "
+                    f"elements, got {elem}", **node_span(e),
+                    code="E_TYPE",
+                    hint="loop and add a numeric field "
+                         "instead: for x in a { total += "
+                         "x.field }")
+            ret = "Option<f64>" if method == "avg" else elem
+        elif method in ("first", "last"):
+            if count == 0:
+                raise KatError(
+                    f"{arr_t}.{method}() can never succeed: "
+                    f"the array is empty", **node_span(e),
+                    code="E_TYPE",
+                    hint="check a.isEmpty() first, or use a "
+                         "Vec<T> when the length varies")
+            ret = elem if self.is_copy_t(elem) else "&" + elem
+        elif method == "get":
+            got = self.check_expr(e["args"][0], expected="i64")
+            if got != "i64":
+                raise KatError(
+                    f"{arr_t}.get argument 1 is i64, got {got}",
+                    **node_span(e["args"][0]), code="E_TYPE",
+                    expected="i64", got=got,
+                    hint="pass an index: a.get(i)")
+            ret = elem if self.is_copy_t(elem) else "&" + elem
+        elif method in ("any", "all", "forEach") or (
+                method in ("count", "find", "rfind",
+                           "position", "rposition")
+                and e["args"][0].get("k") == "closure"):
+            param_t = elem if self.is_copy_t(elem) \
+                else "&" + elem
+            want = make_fn_type(
+                [param_t],
+                "void" if method == "forEach" else "bool")
+            ret = predicate_ret(self.check_scoped_closure(
+                e["args"][0], want))
+        else:
+            # Search by == (contains/indexOf/lastIndexOf/
+            # countOf and the slice-107 value forms count/
+            # find/rfind/position/rposition). A fn-typed
+            # value in count/find/rfind/position/rposition
+            # keeps predicate meaning, like Vec (114).
+            if method not in ("count", "find", "rfind",
+                              "position", "rposition") \
+                    and e["args"][0].get("k") == "closure":
+                raise KatError(
+                    f"{arr_t}.{method} takes a {elem} "
+                    f"value, not a predicate",
+                    **node_span(e["args"][0]), code="E_TYPE",
+                    expected=elem, got="closure",
+                    hint=f"match by value: a.{method}(value), "
+                         "or predicate form: "
+                         "a.count(|x| ...) / a.any(|x| ...)")
+            got = self.check_expr(e["args"][0], expected=elem)
+            if method in ("count", "find", "rfind",
+                          "position", "rposition") \
+                    and fn_type_parts(deref(got)):
+                ret = predicate_ret(deref(got))
+            else:
+                if fn_type_parts(deref(got)):
+                    raise KatError(
+                        f"{arr_t}.{method} takes a {elem} "
+                        f"value, not a predicate",
+                        **node_span(e["args"][0]),
+                        code="E_TYPE", expected=elem, got=got,
+                        hint=f"match by value: "
+                             f"a.{method}(value), or loop: "
+                             "for x in a { ... }")
+                if elem not in ("i64", "f64", "bool", "str") \
+                        and not self.equatable(elem):
+                    raise KatError(
+                        f"{arr_t}.{method} needs "
+                        f"i64/f64/bool/str or Eq elements, "
+                        f"got {elem}", **node_span(e),
+                        code="E_TYPE",
+                        hint=f"add impl Eq for {elem}, or "
+                             "loop with a field comparison "
+                             "instead: for x in a { if "
+                             "x.field == want ... }")
+                if method in ("find", "rfind") \
+                        and not self.is_copy_t(elem) \
+                        and elem != "str":
+                    raise KatError(
+                        f"{arr_t}.{method} needs a copy or "
+                        f"str element type, got {elem}",
+                        **node_span(e), code="E_TYPE",
+                        hint="returning the element would "
+                             "alias its owner; use "
+                             "a.position(value) then a.get(i) "
+                             "to borrow it")
+                if not (is_ref(got) and deref(got) == elem) \
+                        and not type_compat(elem, got):
+                    raise KatError(
+                        f"{arr_t}.{method} argument 1 is "
+                        f"{elem}, got {got}",
+                        **node_span(e["args"][0]),
+                        code="E_TYPE", expected=elem, got=got,
+                        hint=f"pass a {elem} value")
+                e["eq_type"] = elem
+                e["elem_type"] = elem
+                if method == "count":
+                    # Exactly countOf, like Vec slice 107.
+                    e["fn"]["field"] = "countOf"
+                    method = "countOf"
+                    ret = "i64"
+                elif method in ("find", "rfind", "position",
+                                "rposition"):
+                    e["value_form"] = True
+                    ret = ("Option<i64>" if method in
+                           ("position", "rposition")
+                           else f"Option<{elem}>")
+                else:
+                    ret = "bool" if method == "contains" \
+                        else "i64"
+        e["method"] = ("Array", arr_t, method)
+        e["recv_type"] = recv_t
+        e["type"] = ret
+        return ret
+
     def check_method_call(self, e, recv_t):
         """xs.push(v) / m.get(k): builtin collection methods. The
         receiver is borrowed (mutably for mutating methods), never
@@ -9896,8 +10949,17 @@ class Checker:
         elem = args_t[0] if kind in ("Vec", "Chan") else args_t[1]
         key_t = "i64" if kind == "Vec" else args_t[0]
 
-        def arg(i, want, move=False):
+        def arg(i, want, move=False, probe=False):
             got = self.check_expr(e["args"][i], move=move, expected=want)
+            # Slice 99: probe arguments (Map key lookup, Vec
+            # contains/binarySearch, join separator, fill
+            # value) only borrow -- a fresh owned one drops
+            # after the statement, a bound one is untouched --
+            # so a &T / &mut T reborrow is accepted where T
+            # is wanted. Owning positions (set/push/insert)
+            # still reject &T: the stored value must be owned.
+            if probe and deref(got) == want and is_ref(got):
+                return got
             if not type_compat(want, got):
                 raise KatError(
                     f"{kind}.{method} argument {i + 1} is {want}, "
@@ -9969,9 +11031,9 @@ class Checker:
                              "slots; push moved values in a loop "
                              "instead")
                 if method == "resize":
-                    arg(0, "i64"); arg(1, elem)
+                    arg(0, "i64"); arg(1, elem, probe=True)
                 else:
-                    arg(0, elem)
+                    arg(0, elem, probe=True)
                 ret = "void"
             elif method in ("rotateLeft", "rotateRight"):
                 # Rotate in place by n positions (any element
@@ -10055,7 +11117,7 @@ class Checker:
                         **node_span(e), code="E_TYPE",
                         hint="map to str first: "
                              "xs.map(|x| strOf(x)).join(sep)")
-                arg(0, "str")
+                arg(0, "str", probe=True)
                 ret = "str"
             elif method in ("contains", "indexOf", "lastIndexOf",
                                 "countOf"):
@@ -10071,7 +11133,7 @@ class Checker:
                         hint=f"add impl Eq for {elem}, or loop "
                              "with a field comparison instead: "
                              "for x in xs { if x.field == want ... }")
-                arg(0, elem)
+                arg(0, elem, probe=True)
                 ret = "bool" if method == "contains" else "i64"
             elif method in ("startsWith", "endsWith"):
                 # Prefix/suffix test against another Vec<T>, which
@@ -10114,7 +11176,7 @@ class Checker:
                              + ("key)" if method == "binarySearch"
                                 else ")"))
                 if method == "binarySearch":
-                    arg(0, elem)
+                    arg(0, elem, probe=True)
                     ret = "Option<i64>"
                 else:
                     ret = "bool"
@@ -10194,6 +11256,97 @@ class Checker:
                 e["elem_type"] = elem
                 e["acc_type"] = acc_t
                 ret = acc_t
+            elif method in ("count", "find", "rfind",
+                            "position", "rposition") \
+                    and e["args"][0].get("k") != "closure":
+                # Slice 107: value form xs.count(2) / xs.find(2)
+                # beside the predicate form xs.count(|x| ...).
+                # A closure literal takes the combinator branch
+                # below; a fn-typed value (variable, fn name)
+                # keeps predicate meaning here; anything else is
+                # an equality probe, borrowed like contains()
+                # (fresh owned drops after the statement, &T
+                # accepted, evaluated exactly once).
+                got = self.check_expr(e["args"][0], expected=elem)
+                if fn_type_parts(deref(got)):
+                    param_t = elem if self.is_copy_t(elem) \
+                        else "&" + elem
+                    want = make_fn_type([param_t], "bool")
+                    fp = fn_type_parts(deref(got))
+                    if len(fp[0]) != 1 or not type_compat(
+                            param_t, fp[0][0]) or fp[1] != "bool":
+                        raise KatError(
+                            f"Vec.{method} takes fn({param_t}) "
+                            f"-> bool or {elem} value, got {got}",
+                            **node_span(e["args"][0]),
+                            code="E_TYPE", expected=want, got=got,
+                            hint=f"pass a closure: "
+                                 f"xs.{method}(|x| ...), or "
+                                 f"{elem} value to match by ==")
+                    if method in ("find", "rfind") and \
+                            not self.is_copy_t(elem) \
+                            and elem != "str":
+                        raise KatError(
+                            f"Vec.{method} needs a copy or str "
+                            f"element type, got {elem}",
+                            **node_span(e), code="E_TYPE",
+                            hint="returning the element would "
+                                 "alias its owner; use "
+                                 "xs.position(|x| ...) then "
+                                 "xs.get(i) to borrow it")
+                    e["closure_type"] = got
+                    e["elem_type"] = elem
+                    ret = ("i64" if method == "count" else
+                           "Option<i64>" if method in
+                           ("position", "rposition") else
+                           f"Option<{elem}>")
+                else:
+                    if elem not in ("i64", "f64", "bool", "str") \
+                            and not self.equatable(elem):
+                        raise KatError(
+                            f"Vec.{method} value form needs "
+                            f"i64/f64/bool/str or Eq elements, "
+                            f"got {elem}", **node_span(e),
+                            code="E_TYPE",
+                            hint=f"add impl Eq for {elem}, or "
+                                 f"use the predicate form: "
+                                 f"xs.{method}(|x| ...)")
+                    if method in ("find", "rfind") and \
+                            not self.is_copy_t(elem) \
+                            and elem != "str":
+                        raise KatError(
+                            f"Vec.{method} needs a copy or str "
+                            f"element type, got {elem}",
+                            **node_span(e), code="E_TYPE",
+                            hint="returning the element would "
+                                 "alias its owner; use "
+                                 "xs.position(value) then "
+                                 "xs.get(i) to borrow it")
+                    if not (is_ref(got)
+                            and deref(got) == elem) \
+                            and not type_compat(elem, got):
+                        raise KatError(
+                            f"Vec.{method} takes fn("
+                            f"{elem if self.is_copy_t(elem) else '&' + elem}"
+                            f") -> bool or {elem} value, "
+                            f"got {got}",
+                            **node_span(e["args"][0]),
+                            code="E_TYPE", expected=elem, got=got,
+                            hint=f"pass a closure: "
+                                 f"xs.{method}(|x| ...), or "
+                                 f"{elem} value to match by ==")
+                    e["elem_type"] = elem
+                    if method == "count":
+                        # Exactly countOf: rename so both
+                        # backends reuse the scan helper.
+                        e["fn"]["field"] = "countOf"
+                        method = "countOf"
+                        ret = "i64"
+                    else:
+                        e["value_form"] = True
+                        ret = ("Option<i64>" if method in
+                               ("position", "rposition") else
+                               f"Option<{elem}>")
             elif method in ("map", "filter", "any", "all", "count",
                             "find", "rfind", "position", "rposition",
                             "partitionPoint", "retain",
@@ -10405,12 +11558,12 @@ class Checker:
                 arg(0, key_t, move=True); arg(1, elem, move=True)
                 ret = "void"
             elif method == "get":
-                arg(0, key_t)
+                arg(0, key_t, probe=True)
                 ret = elem if self.is_copy_t(elem) else "&" + elem
             elif method == "getOr":
-                arg(0, key_t)
+                arg(0, key_t, probe=True)
                 if self.is_copy_t(elem):
-                    arg(1, elem); ret = elem
+                    arg(1, elem, probe=True); ret = elem
                 else:
                     # Owned value: getOr hands back a view either
                     # way; the default is borrowed, not moved.
@@ -10424,11 +11577,30 @@ class Checker:
                                  "getOr(key, &fallback)")
                     ret = "&" + elem
             elif method == "has":
-                arg(0, key_t); ret = "bool"
+                arg(0, key_t, probe=True); ret = "bool"
             elif method == "remove":
-                arg(0, key_t); ret = "bool"
+                arg(0, key_t, probe=True); ret = "bool"
             elif method == "len":
                 ret = "i64"
+            elif method == "capacity":
+                # Allocated table slots (>= len); read-only.
+                # The table grows at 70% load, so usable room
+                # before a rehash is about 0.7 * capacity.
+                ret = "i64"
+            elif method == "reserve":
+                # Ensure room for n MORE entries without
+                # rehashing: after reserve(n), inserting n new
+                # keys never grows the table. n <= 0 is a
+                # no-op, huge n OOM-panics. Tombstones are
+                # reclaimed by the rehash when one happens.
+                # Mutating: var receiver required.
+                arg(0, "i64"); ret = "void"
+            elif method == "shrinkToFit":
+                # Rehash to the smallest table that holds len
+                # at the 70% load factor (empty frees the
+                # table, capacity 0); tombstones cleared.
+                # Mutating: var receiver required.
+                ret = "void"
             elif method == "isEmpty":
                 ret = "bool"
             elif method == "keys":
@@ -10568,6 +11740,17 @@ class Checker:
                 else len(self.scopes)
             for lender in lenders:
                 if lender.depth > root_depth:
+                    if lender.temp_lender:
+                        raise KatError(
+                            f"borrow of a temporary cannot be "
+                            f"stored into "
+                            f"'{root.name if root else kind}': "
+                            f"the temporary drops at the end "
+                            f"of the statement",
+                            **node_span(stored), code="E_BORROW",
+                            hint="store an owned copy, or bind "
+                                 "the value to a val first and "
+                                 "borrow that")
                     raise KatError(
                         f"borrow of '{lender.name}' escapes into "
                         f"'{root.name if root else kind}': the "
@@ -10785,6 +11968,41 @@ class Checker:
                  "methods and struct constructors")
 
     def check_call(self, e, expected=None):
+        bare_en = None
+        if e["fn"]["k"] == "ident" and \
+                self.lookup_opt(e["fn"]["name"]) is None and \
+                e["fn"]["name"] not in self.fns and \
+                e["fn"]["name"] not in self.structs and \
+                e["fn"]["name"] not in BUILTINS and \
+                not e.get("type_args"):
+            if expected and deref(expected) in self.enums and \
+                    e["fn"]["name"] in \
+                    self.enums[deref(expected)]:
+                bare_en = deref(expected)
+            else:
+                # Slice 103: no (or a non-owning) expectation --
+                # a unique visible owner still resolves
+                # (`val b = Box(3)`); ambiguity is pointed.
+                bare_en = self.resolve_bare_variant(
+                    e["fn"]["name"], e["fn"])
+        if bare_en is not None:
+            # Slice 94: bare payload-variant construction under
+            # an expected enum type -- `val s: Shape =
+            # Circle(2.0)`, return/argument/assignment alike --
+            # completing slice 59 (bare unit) and slice 93
+            # (bare patterns). Normalize to the qualified node
+            # so payload/arity/visibility checks and both
+            # backends see exactly `Shape.Circle(2.0)`. A local
+            # or fn of the same name wins; slice 103 also
+            # resolves a unique visible owner with no
+            # expectation at all (`val b = Box(3)`).
+            en = bare_en
+            e["fn"] = {"k": "field",
+                       "e": {"k": "ident", "name": en,
+                             **node_span(e["fn"])},
+                       "field": e["fn"]["name"],
+                       **node_span(e["fn"])}
+            return self.check_call(e, expected=expected)
         if e["fn"]["k"] == "ident" and \
                 e["fn"]["name"] in self.structs and \
                 self.lookup_opt(e["fn"]["name"]) is None and \
@@ -10929,7 +12147,8 @@ class Checker:
                     got=f"{len(e['args'])} argument(s)",
                     hint="variants carry one value; wrap several "
                          "in a struct payload")
-            got = self.check_expr(e["args"][0], move=True)
+            got = self.check_expr(e["args"][0], move=True,
+                                  expected=payload)
             if not type_compat(payload, got):
                 raise KatError(
                     f"{en}.{var} payload is {payload}, got {got}",
@@ -11216,6 +12435,33 @@ class Checker:
                                "end_col": e["fn"].get("end_col")}
                     return self.check_call(e, expected=expected)
             recv_t = self.check_expr(recv)
+            if e.get("range_index"):
+                # Slice 104: range-index is Vec-only syntax; name
+                # the spelling the user wrote, not the slice /
+                # drop / take / clone method it desugars to.
+                rgp = generic_parts(deref(recv_t))
+                if not (rgp and rgp[0] == "Vec"):
+                    base_t = deref(recv_t)
+                    if base_t == "str":
+                        hint = ("strings slice by bytes with "
+                                "substring(s, start, len) -- "
+                                "length, not end index")
+                    elif array_parts(base_t):
+                        hint = ("annotate the literal as a Vec "
+                                "to slice it: var xs: Vec<T> = "
+                                "[...], then xs[lo..hi]")
+                    elif rgp and rgp[0] == "Map":
+                        hint = ("slice m.keys() or m.values() "
+                                "instead: m.keys()[lo..hi]")
+                    else:
+                        hint = ("range-index works on Vec<T>; "
+                                "for a single element use "
+                                "xs[i]")
+                    raise KatError(
+                        f"range-index xs[lo..hi] needs a "
+                        f"Vec<T>, got {recv_t}",
+                        **node_span(e), code="E_TYPE",
+                        expected="Vec<T>", got=recv_t, hint=hint)
             if e["fn"]["field"] == "drop" and not (
                     generic_parts(deref(recv_t))
                     and generic_parts(deref(recv_t))[0] == "Vec"):
@@ -11232,6 +12478,53 @@ class Checker:
                 e["display_method"] = deref(recv_t)
                 e["type"] = "str"
                 return "str"
+            # Slice 105: x.toString() is strOf(x); numeric sugar
+            # x.abs()/x.floor()/x.min(y) is the free builtin with
+            # the receiver first, exactly like STR_METHODS. The
+            # rewrite happens before Option/collection/struct
+            # dispatch so every strOf-able receiver works, but a
+            # user method, fn-typed field, or trait-bound
+            # signature of the same name wins, and ?. keeps its
+            # Option map desugar (opt?.toString() is Option<str>,
+            # not strOf(opt)).
+            _field105 = e["fn"]["field"]
+            if not e.get("safecall") and (
+                    _field105 == "toString" or
+                    (deref(recv_t) in ("i64", "f64")
+                     and _field105 in NUM_METHODS)):
+                _gp105 = generic_parts(deref(recv_t))
+                _base105 = (_gp105[0] if _gp105
+                            else deref(recv_t)).split(".")[-1]
+                _user105 = self.methods.get((_base105, _field105))
+                _fnfield105 = any(
+                    fname == _field105 and fn_type_parts(ftype)
+                    for fname, ftype in
+                    self.structs.get(deref(recv_t), []))
+                _trait105 = deref(recv_t) in self.type_params and any(
+                    sig["name"] == _field105
+                    for trait in self.cur_bounds.get(
+                        deref(recv_t), [])
+                    for sig in self.traits.get(trait, []))
+                if _user105 is None and not _fnfield105 \
+                        and not _trait105:
+                    _builtin105 = ("strOf" if _field105 == "toString"
+                                   else _field105)
+                    _want105 = 1 if _field105 in ("min", "max") else 0
+                    if len(e["args"]) != _want105:
+                        raise KatError(
+                            f"{deref(recv_t)}.{_field105} takes "
+                            f"{_want105} argument(s), "
+                            f"got {len(e['args'])}",
+                            **node_span(e), code="E_ARITY",
+                            expected=f"{_want105} argument(s)",
+                            got=f"{len(e['args'])} argument(s)",
+                            hint=f"the receiver is the first "
+                                 f"argument: value.{_field105}"
+                                 f"({'other' if _want105 else ''})")
+                    e["fn"] = {"k": "ident", "name": _builtin105,
+                               **node_span(e["fn"])}
+                    e["args"] = [recv] + e["args"]
+                    return self.check_builtin(_builtin105, e)
             if deref(recv_t) in self.type_params and \
                     e["fn"]["field"] == "clone" and not e["args"]:
                 # Slice 36: x.clone() on a type parameter records
@@ -11406,19 +12699,40 @@ class Checker:
                            **node_span(e["fn"])}
                 e["args"] = [recv]
                 return self.check_builtin("len", e)
+            if array_parts(base) and \
+                    e["fn"]["field"] in self.ARRAY_METHODS:
+                return self.check_array_method(e, recv, recv_t)
             decl = self.methods.get((base, e["fn"]["field"]))
             if decl is not None and decl.get("self_kind"):
                 return self.check_method_fn_call(e, decl, recv, recv_t)
             known = [m for (b, m) in self.methods if b == base]
             if base == "str":
-                known = sorted(STR_METHODS)
+                known = sorted(STR_METHODS | {"toString", "clone",
+                                              "display"})
+            elif base in ("i64", "f64"):
+                known = sorted(NUM_METHODS | {"toString", "clone",
+                                              "display"})
+            elif base == "bool":
+                known = ["clone", "display", "toString"]
             if known:
                 hint = did_you_mean(e["fn"]["field"], known) \
                     or f"{base} methods: {', '.join(sorted(known))}"
             elif array_parts(base):
-                hint = ("fixed arrays have only len() and "
-                        "clone(); use len(x), indexing, or "
-                        "for-in -- impl blocks need a named type")
+                hint = (did_you_mean(
+                    e["fn"]["field"],
+                    sorted(set(self.ARRAY_METHODS) | {"len", "clone"}))
+                    or "fixed array methods: len/clone/isEmpty/"
+                       "first/last/get/contains/indexOf/"
+                       "lastIndexOf/countOf/count/find/rfind/"
+                       "position/rposition/min/max/sum/"
+                       "product/avg/any/all/forEach/"
+                       "isSorted/binarySearch/reverse/"
+                       "swap/map/filter/fold/"
+                       "partitionPoint/takeWhile/"
+                       "dropWhile/minBy/maxBy/sumBy/"
+                       "productBy/avgBy -- "
+                       "impl blocks need "
+                       "a named type")
             elif base in COPY_TYPES:
                 hint = (f"{base} is a builtin type and takes no impl; "
                         f"use a free function")
@@ -11613,6 +12927,18 @@ class Checker:
                     code="E_NAME",
                     hint=f"did you mean {OLD_SNAKE_BUILTINS[name]}? "
                          f"builtins are camelCase in Kat")
+            owners = [en for en, vs in self.enums.items()
+                      if name in vs]
+            if owners:
+                raise KatError(
+                    f"unknown function '{name}'",
+                    **node_span(e["fn"]), code="E_NAME",
+                    hint=f"{name} is a variant of "
+                         f"{' / '.join(owners)}: write "
+                         f"{owners[0]}.{name}(...), or use it "
+                         f"where a {owners[0]} is expected "
+                         f"(annotation, parameter, return) "
+                         f"and the bare form resolves")
             raise KatError(f"unknown function '{name}'", **node_span(e["fn"]),
                            hint=did_you_mean(name, list(self.fns) + list(BUILTINS)))
         fn = self.fns[name]
@@ -11660,7 +12986,14 @@ class Checker:
             if not type_compat(ptype, got):
                 hint = ""
                 if is_ref(ptype) and got == deref(ptype):
-                    hint = f" — pass &{arg['name']}" if arg["k"] == "ident" else " — pass a borrow (&x)"
+                    # Slice 96: a temporary (variant/struct/call)
+                    # cannot be borrowed in place; bind first.
+                    hint = (f" — pass &{arg['name']}"
+                            if self.is_place(arg) and arg["k"] == "ident"
+                            else " — bind it to a val first, then "
+                                 "pass that (it borrows automatically)"
+                            if not self.is_place(arg)
+                            else " — pass a borrow (&x)")
                 raise KatError(f"{display} parameter '{pname}' is {ptype}, got {got}{hint}",
                              **node_span(arg), expected=ptype, got=got,
                              hint=hint.strip(" \u2014") or None)
@@ -11802,10 +13135,11 @@ class Checker:
                     return "?" not in got
                 err = unify_type(ptype, got, set(tparams), mapping)
                 if err and is_ref(ptype) and not is_mut_ref(ptype) \
-                        and self.is_place(arg) and unify_type(
+                        and unify_type(
                             deref(ptype), got, set(tparams),
                             mapping) is None:
-                    arg["auto_borrow"] = subst_type(ptype, mapping)
+                    self.mark_auto_borrow(
+                        arg, subst_type(ptype, mapping), got)
                     return "?" not in got
                 if err:
                     raise KatError(
@@ -11856,22 +13190,64 @@ class Checker:
         return e["type"]
 
     def is_place(self, e):
-        return e["k"] in ("ident", "field", "index")
+        # Slice 96: a unit-variant construction (Shape.Dot, bare
+        # Dot, None) is an ident/field node but an rvalue, not a
+        # place. Slice 102: a field/index rooted in a temporary
+        # (makePair().a) is not a place either -- auto-borrowing
+        # it took the address of a C rvalue (E_ICE_CODEGEN).
+        # Only a chain rooted in a variable is a place; every
+        # other &T argument is a temporary auto-borrow (below).
+        if e.get("variant") or self.is_variant(e):
+            return False
+        root = e
+        while root["k"] in ("field", "index"):
+            root = root["e"]
+        return root["k"] == "ident" and not root.get("variant") \
+            and not self.is_variant(root)
+
+    def mark_auto_borrow(self, arg, ptype, got):
+        arg["auto_borrow"] = ptype
+        if not self.is_place(arg) and arg["k"] != "str":
+            # Slice 102: a temporary (struct literal, call
+            # result, mk().a, 41, Dot) auto-borrowed into &T
+            # lives in a statement temp both backends spill
+            # and drop at the semicolon. The synthetic lender
+            # makes any borrow carried out of the call
+            # un-storable past the statement (decl/assign/
+            # push/match/return depth checks). A str literal
+            # is static storage and needs no lender.
+            lender = Var("<temporary>", got, False,
+                         arg.get("line", 1),
+                         col=arg.get("col"),
+                         end_col=arg.get("end_col"))
+            lender.depth = len(self.scopes) + 1
+            lender.temp_lender = True
+            arg["_temp_lender"] = lender
 
     def try_auto_borrow(self, arg, ptype, got):
         # Syntax polish: greet(who) for fn greet(name: &str) -- a
-        # place passed to a &T parameter borrows automatically.
-        # &mut stays explicit (mutation must be visible at the call
-        # site); explicit &x keeps working. Borrow rules are the
-        # same as an explicit borrow (owner not mutably borrowed /
+        # place passed to a &T parameter borrows automatically,
+        # and (slice 102) so does a temporary: show(Point { x: 1,
+        # y: 2 }), show(makePoint()), show(mk().a). &mut stays
+        # explicit (mutation must be visible at the call site);
+        # explicit &x keeps working. Borrow rules are the same
+        # as an explicit borrow (owner not mutably borrowed /
         # moved), enforced by use_var during check_expr.
         if is_ref(ptype) and not is_mut_ref(ptype) \
-                and got == deref(ptype) and (self.is_place(arg)
-                                             or got == "str"):
-            arg["auto_borrow"] = ptype
+                and got == deref(ptype):
+            self.mark_auto_borrow(arg, ptype, got)
             return True
-        if is_mut_ref(ptype) and got == deref(ptype) \
-                and self.is_place(arg):
+        if is_mut_ref(ptype) and got == deref(ptype):
+            if not self.is_place(arg):
+                raise KatError(
+                    "this parameter is &mut, so it needs a "
+                    "place to mutate, not a temporary",
+                    arg["line"], col=arg.get("col"),
+                    end_col=arg.get("end_col"), code="E_BORROW",
+                    expected=f"&mut {deref(ptype)}", got=got,
+                    hint="bind the value to a var first, then "
+                         "pass &mut that var; plain &T "
+                         "temporaries borrow automatically")
             raise KatError(
                 "this parameter is &mut, so the borrow must be "
                 "explicit at the call site", arg["line"],
@@ -11937,13 +13313,13 @@ class Checker:
                              "the type arguments")
                 return True
             err = unify_type(ptype, got, set(params), mapping)
-            if err and is_ref(ptype) and not is_mut_ref(ptype) \
-                    and self.is_place(arg):
-                # auto-borrow inference: place of type U passed
-                # to &T binds T = U
+            if err and is_ref(ptype) and not is_mut_ref(ptype):
+                # auto-borrow inference: place or temporary of
+                # type U passed to &T binds T = U (slice 102)
                 if unify_type(deref(ptype), got, set(params),
                               mapping) is None:
-                    arg["auto_borrow"] = subst_type(ptype, mapping)
+                    self.mark_auto_borrow(
+                        arg, subst_type(ptype, mapping), got)
                     err = None
             if err:
                 raise KatError(
@@ -12008,7 +13384,32 @@ class Checker:
     def check_builtin(self, name, e):
         self.reject_named_args(e, f"builtin {name}")
         args = e["args"]
-        if name in ("split", "join", "args", "atomicI64", "atomicBool"):
+        if name in ("split", "join", "args", "atomicI64", "atomicBool",
+                    "lines", "isEmpty"):
+            if name in ("lines", "isEmpty"):
+                # Slice 92: s.lines() / s.isEmpty() -- the two
+                # str helpers every file-reading program reaches
+                # for (Vec/Map/Chan already had isEmpty; str was
+                # the odd one out, and lines() had to be faked
+                # with split + trailing-empty cleanup).
+                if len(args) != 1:
+                    raise KatError(
+                        f"{name} takes 1 argument (text), "
+                        f"got {len(args)}", **node_span(e),
+                        code="E_ARITY",
+                        expected="1 argument",
+                        got=f"{len(args)} argument(s)",
+                        hint=f"write text.{name}()")
+                got = deref(self.check_expr(args[0]))
+                if got != "str":
+                    raise KatError(
+                        f"{name} wants str, got {got}",
+                        **node_span(args[0]), code="E_TYPE",
+                        expected="str", got=got,
+                        hint=f"{name} works on str; for Vec/Map/Chan "
+                             f"use the method form xs.isEmpty()")
+                e["type"] = "Vec<str>" if name == "lines" else "bool"
+                return e["type"]
             if name == "split":
                 if len(args) != 2:
                     raise KatError("split takes 2 arguments "
@@ -12275,9 +13676,8 @@ class Checker:
                     hint="take &mut instead of & if the borrow "
                          "must write")
             if not root.mut and not root.type.startswith("&mut"):
-                raise KatError(f"'{root.name}' is a val (immutable); "
-                               f"use var to mutate",
-                               **node_span(target))
+                self.raise_immutable_root(root, node_span(target),
+                                          verb="swap")
         ttype = self.check_expr(target, assign_target=True)
         chain, base = [], target
         while base["k"] in ("field", "index"):
@@ -12377,6 +13777,9 @@ static int kat_memcmp(const void* a, const void* b, size_t n){
     const unsigned char* y=(const unsigned char*)b;
     for(size_t i=0;i<n;i++) if(x[i]!=y[i]) return x[i]<y[i]?-1:1;
     return 0; }
+static const char* kat_memchr(const char* s, int c, size_t n){
+    for(size_t i=0;i<n;i++) if(s[i]==(char)c) return s+i;
+    return NULL; }
 /* compiler may synthesize these calls even with -nostdlib */
 size_t strlen(const char* s){ return kat_strlen(s); }
 void* memcpy(void* d, const void* s, size_t n){
@@ -12438,6 +13841,8 @@ static void kat_raw_free(void* p, size_t n){ (void)n; free(p); }
 static size_t kat_strlen(const char* s){ return strlen(s); }
 static int kat_memcmp(const void* a, const void* b, size_t n){
     return memcmp(a, b, n); }
+static const char* kat_memchr(const char* s, int c, size_t n){
+    return (const char*)memchr(s, c, n); }
 static void kat_write_str(const char* s){ fputs(s, stdout); }
 /* Line-buffered stdout even to pipes: println is visible immediately
    (servers printing a port, prompts), print fragments coalesce until
@@ -12623,12 +14028,67 @@ static KatChunk* kat_gc_chunk_of(uintptr_t p){
    chunks are unmapped). Open-addressing set of live chunk bases;
    inserts/deletes under the GC lock, lookups atomic. */
 #define KAT_GC_CHUNK_TABLE 16384
-static _Atomic uintptr_t kat_gc_chunk_table[KAT_GC_CHUNK_TABLE];
-static _Atomic uintptr_t kat_gc_chunk_val[KAT_GC_CHUNK_TABLE];
-static size_t kat_gc_chunk_hash(uintptr_t base){
+/* Gemini review 2026-12-24 (reproduced before fixing): the
+   table used to be a fixed 16384 slots whose probes looped
+   for(;;) until an EMPTY slot. Tombstones were reused only
+   after an empty slot was found later in the probe, so once
+   live+tombstone entries filled every slot (16384 distinct
+   256KiB segments ever -- one 4GiB chunk, or long churn),
+   lookup of an absent segment and insert of a new segment
+   both spun forever. Now: bounded probes everywhere, load
+   factor capped at 70% by rehashing (same size when mostly
+   tombstones, double when mostly live), and growth swaps an
+   atomic descriptor so lock-free lookups keep reading a
+   consistent table. Retired tables are never freed -- a
+   concurrent lookup may still hold the old descriptor --
+   which bounds the leak to one table per doubling. */
+typedef struct KatChunkTable {
+    _Atomic uintptr_t* keys;
+    _Atomic uintptr_t* vals;
+    size_t cap;
+    struct KatChunkTable* retired;
+} KatChunkTable;
+static _Atomic uintptr_t kat_gc_chunk_keys0[KAT_GC_CHUNK_TABLE];
+static _Atomic uintptr_t kat_gc_chunk_vals0[KAT_GC_CHUNK_TABLE];
+static KatChunkTable kat_gc_chunk_table0 = {
+    kat_gc_chunk_keys0, kat_gc_chunk_vals0,
+    KAT_GC_CHUNK_TABLE, NULL };
+static _Atomic(KatChunkTable*) kat_gc_chunk_cur =
+    &kat_gc_chunk_table0;
+static KatChunkTable* kat_gc_chunk_retired = NULL;
+static size_t kat_gc_chunk_live = 0;  /* GC lock held */
+static size_t kat_gc_chunk_tombs = 0; /* GC lock held */
+static size_t kat_gc_chunk_hash(uintptr_t base, size_t cap){
     uintptr_t x = base >> 18;
     x ^= x >> 16; x *= 0x9E3779B97F4A7C15ULL; x ^= x >> 29;
-    return (size_t)x & (KAT_GC_CHUNK_TABLE - 1);
+    return (size_t)x & (cap - 1);
+}
+static void kat_gc_chunk_rehash(size_t need_live){
+    /* GC lock held. need_live counts the pending insert. */
+    KatChunkTable* old = kat_gc_chunk_cur;
+    size_t cap = old->cap;
+    while (need_live * 10 > cap * 7) cap *= 2;
+    KatChunkTable* t =
+        (KatChunkTable*)kat_raw_alloc(sizeof(KatChunkTable));
+    t->keys = (_Atomic uintptr_t*)kat_raw_alloc(
+        cap * sizeof(uintptr_t));
+    t->vals = (_Atomic uintptr_t*)kat_raw_alloc(
+        cap * sizeof(uintptr_t));
+    memset(t->keys, 0, cap * sizeof(uintptr_t));
+    memset(t->vals, 0, cap * sizeof(uintptr_t));
+    t->cap = cap;
+    for (size_t i = 0; i < old->cap; i++) {
+        uintptr_t v = old->keys[i];
+        if (!v || v == ~(uintptr_t)0) continue;
+        size_t j = kat_gc_chunk_hash(v, cap);
+        while (t->keys[j]) j = (j + 1) & (cap - 1);
+        t->vals[j] = old->vals[i];
+        t->keys[j] = v;
+    }
+    t->retired = kat_gc_chunk_retired;
+    kat_gc_chunk_retired = old;
+    kat_gc_chunk_tombs = 0;
+    kat_gc_chunk_cur = t; /* atomic publish */
 }
 /* Segment -> real chunk. Large chunks span several 256KiB
    segments; chunk_of() of an interior address yields a segment
@@ -12636,28 +14096,45 @@ static size_t kat_gc_chunk_hash(uintptr_t base){
    silently dropped old->young edges past the first segment of a
    large Vec/Map buffer and minor GC freed live elements. */
 static KatChunk* kat_gc_chunk_lookup(uintptr_t seg){
-    size_t i = kat_gc_chunk_hash(seg);
-    for (;;) {
-        uintptr_t v = kat_gc_chunk_table[i];
-        if (v == seg) return (KatChunk*)kat_gc_chunk_val[i];
+    KatChunkTable* t = kat_gc_chunk_cur;
+    size_t i = kat_gc_chunk_hash(seg, t->cap);
+    for (size_t k = 0; k < t->cap; k++) {
+        uintptr_t v = t->keys[i];
+        if (v == seg) return (KatChunk*)t->vals[i];
         if (!v) return NULL;
-        i = (i + 1) & (KAT_GC_CHUNK_TABLE - 1);
+        i = (i + 1) & (t->cap - 1);
     }
+    return NULL; /* full table: bounded, never spins */
 }
 static void kat_gc_chunk_table_add_seg(uintptr_t seg, uintptr_t chunk){
-    size_t i = kat_gc_chunk_hash(seg);
-    size_t tomb = (size_t)-1;
-    for (;;) {
-        uintptr_t v = kat_gc_chunk_table[i];
-        if (v == seg) { kat_gc_chunk_val[i] = chunk; return; }
-        if (v == ~(uintptr_t)0 && tomb == (size_t)-1) tomb = i;
-        if (!v) {
-            size_t at = tomb != (size_t)-1 ? tomb : i;
-            kat_gc_chunk_val[at] = chunk;
-            kat_gc_chunk_table[at] = seg;
-            return;
+    /* GC lock held (chunk_new via chunk_obtain). */
+    for (int attempt = 0; attempt < 2; attempt++) {
+        KatChunkTable* t = kat_gc_chunk_cur;
+        if ((kat_gc_chunk_live + kat_gc_chunk_tombs + 1) * 10
+                > t->cap * 7) {
+            kat_gc_chunk_rehash(kat_gc_chunk_live + 1);
+            continue;
         }
-        i = (i + 1) & (KAT_GC_CHUNK_TABLE - 1);
+        size_t i = kat_gc_chunk_hash(seg, t->cap);
+        size_t tomb = (size_t)-1;
+        for (size_t k = 0; k < t->cap; k++) {
+            uintptr_t v = t->keys[i];
+            if (v == seg) { t->vals[i] = chunk; return; }
+            if (v == ~(uintptr_t)0 && tomb == (size_t)-1)
+                tomb = i;
+            if (!v) {
+                size_t at = tomb != (size_t)-1 ? tomb : i;
+                if (tomb != (size_t)-1) kat_gc_chunk_tombs--;
+                kat_gc_chunk_live++;
+                t->vals[at] = chunk;
+                t->keys[at] = seg;
+                return;
+            }
+            i = (i + 1) & (t->cap - 1);
+        }
+        /* No empty slot despite the load cap (counts drifted):
+           grow and retry once instead of spinning. */
+        kat_gc_chunk_rehash(kat_gc_chunk_live + 1);
     }
 }
 static void kat_gc_chunk_table_add(KatChunk* ch){
@@ -12666,18 +14143,22 @@ static void kat_gc_chunk_table_add(KatChunk* ch){
                                    (uintptr_t)ch);
 }
 static void kat_gc_chunk_table_remove(KatChunk* ch){
+    /* GC lock held (chunk recycle). */
+    KatChunkTable* t = kat_gc_chunk_cur;
     for (size_t off = 0; off < ch->size; off += KAT_GC_CHUNK) {
         uintptr_t seg = (uintptr_t)ch + off;
-        size_t i = kat_gc_chunk_hash(seg);
-        for (;;) {
-            uintptr_t v = kat_gc_chunk_table[i];
+        size_t i = kat_gc_chunk_hash(seg, t->cap);
+        for (size_t k = 0; k < t->cap; k++) {
+            uintptr_t v = t->keys[i];
             if (v == seg) {
-                kat_gc_chunk_table[i] = ~(uintptr_t)0;
-                kat_gc_chunk_val[i] = 0;
+                t->keys[i] = ~(uintptr_t)0;
+                t->vals[i] = 0;
+                kat_gc_chunk_live--;
+                kat_gc_chunk_tombs++;
                 break;
             }
             if (!v) break;
-            i = (i + 1) & (KAT_GC_CHUNK_TABLE - 1);
+            i = (i + 1) & (t->cap - 1);
         }
     }
 }
@@ -16547,15 +18028,38 @@ static int64_t kat_os_gui_height(void){ return 0; }
 
 #endif /* !KAT_WASM */
 /* string helpers: pure, work on every target incl. WASM */
+/* Slice 109: substring search jumps first-byte to first-byte via
+   kat_memchr (glibc memchr is vectorized; WASM gets a byte loop)
+   and verifies with kat_memcmp, instead of an inner compare at
+   every offset. Returns the byte index of the first match at or
+   after start, or (size_t)-1. lsub must be >= 1. */
+static size_t kat_find_sub(const char* s, size_t ls,
+                           const char* sub, size_t lsub,
+                           size_t start){
+    if (lsub > ls || start > ls - lsub) return (size_t)-1;
+    size_t last = ls - lsub, i = start;
+    while (i <= last) {
+        if (s[i] != sub[0]) {
+            /* dense hits land exactly on i (replace advances by
+               lf): checking s[i] first keeps those call-free,
+               memchr only jumps over non-matching spans */
+            const char* hit = kat_memchr(s + i, sub[0],
+                                         last - i + 1);
+            if (!hit) return (size_t)-1;
+            i = (size_t)(hit - s);
+        }
+        if (lsub == 1) return i;
+        if (lsub == 2) { if (s[i+1] == sub[1]) return i; }
+        else if (kat_memcmp(s + i + 1, sub + 1, lsub - 1) == 0)
+            return i;
+        i++;
+    }
+    return (size_t)-1;
+}
 static bool kat_os_contains(const char* s, const char* sub){
     size_t ls = kat_strlen(s), lsub = kat_strlen(sub);
     if (lsub == 0) return true;
-    if (lsub > ls) return false;
-    for (size_t i = 0; i + lsub <= ls; i++) {
-        size_t j = 0; while (j < lsub && s[i+j] == sub[j]) j++;
-        if (j == lsub) return true;
-    }
-    return false;
+    return kat_find_sub(s, ls, sub, lsub, 0) != (size_t)-1;
 }
 /* Byte index of the first occurrence of sub in s, or -1. Empty sub
    matches at 0, consistent with contains(s, "") == true. Byte index,
@@ -16563,12 +18067,8 @@ static bool kat_os_contains(const char* s, const char* sub){
 static int64_t kat_os_index_of(const char* s, const char* sub){
     size_t ls = kat_strlen(s), lsub = kat_strlen(sub);
     if (lsub == 0) return 0;
-    if (lsub > ls) return -1;
-    for (size_t i = 0; i + lsub <= ls; i++) {
-        size_t j = 0; while (j < lsub && s[i+j] == sub[j]) j++;
-        if (j == lsub) return (int64_t)i;
-    }
-    return -1;
+    size_t at = kat_find_sub(s, ls, sub, lsub, 0);
+    return at == (size_t)-1 ? -1 : (int64_t)at;
 }
 /* Replace every non-overlapping occurrence of from with to, in one
    allocation (count first, then fill). Empty from returns a copy of s
@@ -16581,18 +18081,16 @@ static const char* kat_os_replace_loc(const char* s, const char* from,
            lt = kat_strlen(to);
     if (lf == 0 || lf > ls) {
         char* out = (char*)kat_alloc_noscan(ls + 1);
-        for (size_t i = 0; i < ls; i++) out[i] = s[i];
-        out[ls] = 0; return out;
+        memcpy(out, s, ls + 1); return out;
     }
     size_t count = 0;
-    for (size_t i = 0; i + lf <= ls; ) {
-        size_t j = 0; while (j < lf && s[i+j] == from[j]) j++;
-        if (j == lf) { count++; i += lf; } else i++;
-    }
+    for (size_t at = kat_find_sub(s, ls, from, lf, 0);
+         at != (size_t)-1;
+         at = kat_find_sub(s, ls, from, lf, at + lf))
+        count++;
     if (count == 0) {
         char* out = (char*)kat_alloc_noscan(ls + 1);
-        for (size_t i = 0; i < ls; i++) out[i] = s[i];
-        out[ls] = 0; return out;
+        memcpy(out, s, ls + 1); return out;
     }
     /* count*lt can overflow size_t on wasm32 before kat_alloc sees it */
     if (lt > 0 && count > ((size_t)1 << 28) / lt)
@@ -16601,17 +18099,35 @@ static const char* kat_os_replace_loc(const char* s, const char* from,
     if (total > ((size_t)1 << 28))
         kat_panic_at("replace result too large", file, line);
     char* out = (char*)kat_alloc_noscan(total + 1);
-    size_t o = 0;
-    for (size_t i = 0; i < ls; ) {
-        size_t j = 0;
-        if (i + lf <= ls)
-            while (j < lf && s[i+j] == from[j]) j++;
-        if (j == lf) {
-            for (size_t k = 0; k < lt; k++) out[o++] = to[k];
-            i += lf;
-        } else out[o++] = s[i++];
+    size_t o = 0, i = 0;
+    for (size_t at = kat_find_sub(s, ls, from, lf, 0);
+         at != (size_t)-1;
+         at = kat_find_sub(s, ls, from, lf, i)) {
+        if (at > i) { memcpy(out + o, s + i, at - i);
+                      o += at - i; }
+        if (lt <= 8) { for (size_t k = 0; k < lt; k++)
+                           out[o++] = to[k]; }
+        else { memcpy(out + o, to, lt); o += lt; }
+        i = at + lf;
     }
+    memcpy(out + o, s + i, ls - i); o += ls - i;
     out[o] = 0; return out;
+}
+/* Fill out[0..total) with pat repeated (total need not be a
+   multiple of lp): seed one copy, then double via memcpy from the
+   filled prefix -- O(log) memcpy calls, not one per copy/byte. */
+static void kat_fill_repeat(char* out, size_t total,
+                            const char* pat, size_t lp){
+    if (total == 0) return;
+    size_t seed = lp < total ? lp : total;
+    memcpy(out, pat, seed);
+    size_t filled = seed;
+    while (filled < total) {
+        size_t chunk = filled < total - filled
+                       ? filled : total - filled;
+        memcpy(out + filled, out, chunk);
+        filled += chunk;
+    }
 }
 /* s repeated n times in one allocation; n <= 0 gives "". Oversized
    results panic instead of overflowing size_t (wasm32) or OOMing. */
@@ -16625,8 +18141,7 @@ static const char* kat_os_repeat_loc(const char* s, int64_t n,
         kat_panic_at("repeat result too large", file, line);
     size_t total = ls * (size_t)n;
     char* out = (char*)kat_alloc_noscan(total + 1);
-    for (int64_t r = 0; r < n; r++)
-        for (size_t i = 0; i < ls; i++) out[(size_t)r * ls + i] = s[i];
+    kat_fill_repeat(out, total, s, ls);
     out[total] = 0; return out;
 }
 /* Plain forms for runtime-internal callers (slice 67): user
@@ -16767,9 +18282,37 @@ static int64_t kat_case_map(int64_t cp, int up){
 static const char* kat_os_case(const char* s, int up){
     int64_t n = (int64_t)kat_strlen(s);
     char* out = (char*)kat_alloc_noscan((size_t)n + 1);
-    for (int64_t i = 0; i < n; i++) out[i] = s[i];
-    out[n] = 0;
+    memcpy(out, s, (size_t)n + 1);
+    /* Slice 110: flip 8 ASCII bytes at a time (SWAR range mask,
+       same formula as kat_llvm_case; per-byte hi bit set before
+       subtracting keeps borrows inside each byte). A word holding
+       any byte >= 128, and the <8 tail, go scalar: ASCII flips
+       inline, a non-ASCII byte hands off to decode/map/encode
+       (Latin/Greek/Cyrillic, invalid bytes skipped one at a
+       time) and the wide loop re-enters after it. */
+    const uint64_t hi = 0x8080808080808080ULL;
+    const uint64_t wbase = up ? 0x6161616161616161ULL
+                              : 0x4141414141414141ULL;
+    const uint64_t wbeyond = up ? 0x7B7B7B7B7B7B7B7BULL
+                                : 0x5B5B5B5B5B5B5B5BULL;
+    const unsigned char base = up ? 'a' : 'A';
     for (int64_t i = 0; i < n; ) {
+        if (n - i >= 8) {
+            uint64_t w; memcpy(&w, out + i, 8);
+            if (!(w & hi)) {
+                uint64_t wor = w | hi;
+                uint64_t mask = ((wor - wbase) & hi) &
+                                ~((wor - wbeyond) & hi);
+                w ^= mask >> 2;  /* 0x80 per hit byte -> 0x20 flip */
+                memcpy(out + i, &w, 8);
+                i += 8; continue;
+            }
+        }
+        unsigned char c = (unsigned char)out[i];
+        if (c < 0x80) {
+            if ((unsigned)(c - base) < 26) out[i] = (char)(c ^ 0x20);
+            i++; continue;
+        }
         int64_t cp; int w = kat_utf8_decode(out, n, i, &cp);
         if (!w) { i++; continue; }  /* invalid byte: leave as-is */
         int64_t mapped = kat_case_map(cp, up);
@@ -16804,9 +18347,9 @@ static const char* kat_os_pad_loc(const char* s, int64_t width,
     char* out = (char*)kat_alloc_noscan((size_t)total + 1);
     int64_t pad_off = start ? 0 : len;
     int64_t s_off = start ? reps * lp : 0;
-    for (int64_t i = 0; i < reps * lp; i++)
-        out[pad_off + i] = pad[i % lp];
-    for (int64_t i = 0; i < len; i++) out[s_off + i] = s[i];
+    kat_fill_repeat(out + pad_off, (size_t)(reps * lp), pad,
+                    (size_t)lp);
+    memcpy(out + s_off, s, (size_t)len);
     out[total] = 0;
     if (total == width) return out;
     const char* res = kat_os_substring(out, start ? total - width : 0,
@@ -16832,37 +18375,67 @@ static const char* kat_os_pad_end(const char* s, int64_t width,
                                   const char* pad){
     return kat_os_pad_loc(s, width, pad, 0, 0, 0);
 }
-static int64_t kat_split_count(const char* s, const char* sep){
-    if (!sep[0]) return (int64_t)kat_strlen(s) + 1;
-    int64_t count = 1;
-    size_t sl = kat_strlen(sep);
-    for (const char* p = s; *p; p++) {
-        size_t i = 0;
-        while (i < sl && p[i] == sep[i]) i++;
-        if (i == sl) { count++; p += sl - 1; }
-    }
-    return count;
+/* Slice 108: split/lines single-pass. The old gen loop called
+   count + part(i), and part(i) rescanned from the start (plus a
+   substring strlen of the tail) for every piece -- O(n^2), the
+   same bug the LLVM backend fixed in its split_into. These walk
+   the input once, pushing each piece as it is found; piece
+   copies replicate kat_os_substring's UTF-8 snap exactly
+   (bounded by the known total length, no tail strlen), and the
+   allocation count per piece is unchanged. The push callback
+   is the generated Vec<str> push, so growth/capacity and GC
+   barrier behavior are identical to the old loop. */
+typedef void (*KatStrPushFn)(void* out, const char* piece);
+static const char* kat_part_copy(const char* s, int64_t ls,
+                                 int64_t start, int64_t len){
+    int64_t end = start + len;
+    while (start < end && kat_utf8_cont((unsigned char)s[start]))
+        start++;
+    while (end > start && end < ls &&
+           kat_utf8_cont((unsigned char)s[end])) end--;
+    len = end - start;
+    char* out = (char*)kat_alloc_noscan((size_t)len + 1);
+    for (int64_t i = 0; i < len; i++) out[i] = s[start + i];
+    out[len] = 0; return out;
 }
-static const char* kat_split_part(const char* s, const char* sep, int64_t idx){
-    if (!sep[0]) {
-        if (idx >= (int64_t)kat_strlen(s)) return "";
-        return kat_os_substring(s, idx, 1);
+static void kat_split_into(void* out, KatStrPushFn push,
+                           const char* s, const char* sep){
+    int64_t ls = (int64_t)kat_strlen(s);
+    int64_t sl = (int64_t)kat_strlen(sep);
+    if (!sl) {
+        for (int64_t i = 0; i < ls; i++)
+            push(out, kat_part_copy(s, ls, i, 1));
+        push(out, "");
+        return;
     }
-    size_t sl = kat_strlen(sep);
-    const char* start = s;
-    int64_t cur = 0;
-    for (const char* p = s; ; p++) {
-        size_t i = 0;
-        while (i < sl && p[i] == sep[i]) i++;
-        if (i == sl || !*p) {
-            if (cur == idx)
-                return kat_os_substring(start, 0, (int64_t)(p - start));
-            if (!*p) return "";
-            cur++;
-            p += sl - 1;
-            start = p + 1;
-        }
+    int64_t start = 0;
+    for (int64_t i = 0; i + sl <= ls; ) {
+        if (s[i] == sep[0] &&
+            kat_memcmp(s + i, sep, (size_t)sl) == 0) {
+            push(out, kat_part_copy(s, ls, start, i - start));
+            i += sl;
+            start = i;
+        } else i++;
     }
+    push(out, kat_part_copy(s, ls, start, ls - start));
+}
+/* Slice 92: lines() -- Rust semantics. Split at \n or \r\n,
+   no final empty line for a trailing newline, "" has zero
+   lines, a lone \r not before \n stays in the line. */
+static void kat_lines_into(void* out, KatStrPushFn push,
+                           const char* s){
+    int64_t ls = (int64_t)kat_strlen(s);
+    if (!ls) return;
+    int64_t start = 0;
+    for (int64_t i = 0; i < ls; i++) {
+        if (s[i] != '\n') continue;
+        int64_t n = i - start;
+        if (n > 0 && s[start + n - 1] == '\r') n--;
+        push(out, kat_part_copy(s, ls, start, n));
+        start = i + 1;
+    }
+    if (start < ls)
+        push(out, kat_part_copy(s, ls, start, ls - start));
 }
 static int64_t* kat_atomic_new(int64_t v){
     int64_t* p = (int64_t*)kat_alloc(sizeof(int64_t));
@@ -16935,6 +18508,19 @@ def c_str(s):
             for b in ch.encode("utf-8"): out.append(f"\\{b:03o}")
         else: out.append(ch)
     return '"' + "".join(out) + '"'
+
+# Expression kinds whose value is a fresh owned temporary nobody
+# binds: a call/bin/interp/struct/array/map/closure literal, and
+# (slice 95) a match/if expression, an `else` fallback and a `?`
+# unwrap -- their arms/operands move or construct the result, so
+# the result is owned exactly like a call result. Borrow contexts
+# spill these to statement temps dropped after the statement;
+# discarded statements and match scrutinees drop them outright.
+# Places (ident/field/index) are absent: they read through an
+# owner that drops the value itself.
+FRESH_OWNED_KINDS = ("call", "bin", "interp", "structlit",
+                     "arraylit", "maplit", "closure",
+                     "matchexpr", "orelse", "try")
 
 class Codegen:
     def __init__(self, decls, strict=True, sources=None,
@@ -17251,9 +18837,14 @@ class Codegen:
                 if node.get("k") in ("arraylit", "maplit") \
                         and node.get("type"):
                     self.collect_type(node["type"])
-                if node.get("k") == "bin" and node.get("eq_type"):
+                if node.get("k") in ("bin", "call") \
+                        and node.get("eq_type"):
+                    # bin ==, and slice-111 array search calls.
                     self.eq_types.add(node["eq_type"])
-                if node.get("k") == "bin" and node.get("cmp_type"):
+                if node.get("k") in ("bin", "call") \
+                        and node.get("cmp_type"):
+                    # bin <, and slice-115 array
+                    # isSorted/binarySearch calls.
                     self.cmp_types.add(node["cmp_type"])
                 if isinstance(node.get("show_type"), str):
                     self.show_types.add(node["show_type"])
@@ -17398,6 +18989,22 @@ class Codegen:
         return (f"static int {self.cmp_fn(t)}({ct} a, {ct} b) {{ "
                 f"int64_t r = kat_fn_{name}(&a, &b); "
                 f"return (r > 0) - (r < 0); }}")
+
+    def cmp_expr(self, t, a, b):
+        """C int expression: sort()-order comparison of
+        already-evaluated places a/b (slice 115 array
+        isSorted/binarySearch; same order as the Vec cmp
+        helper: str lexicographic, f64 total with NaN
+        greatest, Ord impls via kat_cmp_*)."""
+        if t == "str":
+            return f"kat_strcmp({a}, {b})"
+        if t == "f64":
+            return (f"(({a} != {a}) ? (({b} != {b}) ? 0 : 1) "
+                    f": ({b} != {b}) ? -1 "
+                    f": (({a} > {b}) - ({a} < {b})))")
+        if t in ("i64", "bool"):
+            return f"(({a} > {b}) - ({a} < {b}))"
+        return f"{self.cmp_fn(t)}({a}, {b})"
 
     def eq_expr(self, t, a, b):
         """C bool expression: deep value equality of a and b (type t).
@@ -17623,8 +19230,13 @@ class Codegen:
     def show_value(self, arg, c_arg, t):
         """Render a println/strOf/interp argument: aggregate
         borrows (&Vec<T> param) dereference for the helper,
-        which borrows the value either way."""
-        if is_ref(self.infer(arg)):
+        which borrows the value either way. Slice 96: a call
+        returning &T (Map.getOr) already read through in
+        gen_value, so dereferencing again emitted (*(*ptr))
+        and ICE'd println(ms.getOr(k, &fallback))."""
+        if is_ref(self.infer(arg)) and not (
+                arg["k"] == "call"
+                and is_ref(arg.get("type") or "")):
             c_arg = f"(*{c_arg})"
         return f"{self.show_fn(t)}({c_arg})"
 
@@ -19115,8 +20727,7 @@ static int64_t {fn('slot')}({ct}* m, {key_c} key) {{
         i = (i + 1) & mask;
     }}
 }}
-static void {fn('grow')}({ct}* m) {{
-    int64_t nc = m->cap ? m->cap * 2 : 16;
+static void {fn('rehash')}({ct}* m, int64_t nc) {{
     {entry}* ne = ({entry}*){map_alloc}((size_t)nc * sizeof({entry}));
     if (!ne) kat_panic("out of memory");
     memset(ne, 0, (size_t)nc * sizeof({entry}));
@@ -19131,6 +20742,44 @@ static void {fn('grow')}({ct}* m) {{
 #if !KAT_GC
     if (old) kat_drop_ptr(old);
 #endif
+}}
+static void {fn('grow')}({ct}* m) {{
+    {fn('rehash')}(m, m->cap ? m->cap * 2 : 16);
+}}
+static void {fn('reserve')}({ct}* m, int64_t n) {{
+    if (n <= 0) return;
+    if (n > 9223372036854775807LL - m->len) kat_panic("out of memory");
+    /* Room for n more NEW keys with no rehash: set() grows
+       when (filled + 1) * 10 > cap * 7, and each new key
+       raises filled by at most one, so the table must
+       satisfy (filled + n) * 10 <= cap * 7 -- or, after a
+       rehash clears tombstones, (len + n) * 10 <= cap * 7. */
+    int64_t need = m->len + n;
+    /* floor(cap * 7 / 10) without overflowing cap * 7. */
+    if (m->cap > 0
+        && n <= (m->cap / 10) * 7 + ((m->cap % 10) * 7) / 10
+                - m->filled)
+        return;
+    int64_t nc = m->cap ? m->cap : 16;
+    while (need > (nc / 10) * 7 + ((nc % 10) * 7) / 10) {{
+        if (nc > 4611686018427387903LL) kat_panic("out of memory");
+        nc *= 2;
+    }}
+    if (nc > 9223372036854775807LL / (int64_t)sizeof({entry}))
+        kat_panic("out of memory");
+    {fn('rehash')}(m, nc);
+}}
+static void {fn('shrinkToFit')}({ct}* m) {{
+    if (m->len == 0) {{
+#if !KAT_GC
+        if (m->entries) kat_drop_ptr(m->entries);
+#endif
+        m->entries = 0; m->cap = 0; m->filled = 0; return;
+    }}
+    int64_t nc = 16;
+    while (m->len > (nc / 10) * 7 + ((nc % 10) * 7) / 10) nc *= 2;
+    if (nc == m->cap && m->filled == m->len) return;
+    {fn('rehash')}(m, nc);
 }}
 static void {fn('set')}({ct}* m, {key_c} key, {val_c} val) {{
     if (m->cap == 0 || (m->filled + 1) * 10 > m->cap * 7) {fn('grow')}(m);
@@ -19815,7 +21464,12 @@ static void {fn('clear')}({ct}* m) {{
             ptr = self.receiver_addr(s["iter"], s["iter_type"])
             lines.append(f"{pad}  {self.c_type(iter_t)}* "
                          f"kat_it_{n} = {ptr};")
-        elif root["k"] == "ident":
+        elif root["k"] == "ident" or \
+                s["iter"]["k"] in ("field", "index"):
+            # Slice 106: field/index of a temporary iterates the
+            # spilled root's place in situ; copying it out and
+            # dropping the copy double-dropped against the root
+            # statement temp.
             lines.append(f"{pad}  {self.c_type(iter_t)}* "
                          f"kat_it_{n} = "
                          f"&({self.gen_lvalue(s['iter'])});")
@@ -20199,9 +21853,8 @@ static void {fn('clear')}({ct}* m) {{
                         lines.append(f"{pad1}}} else if ({test}) {{")
                 lines += body
             lines.append(pad1 + "}")
-            if self.drop_enabled() and s["scrut"]["k"] in (
-                    "call", "bin", "interp", "structlit", "arraylit",
-                    "maplit"):
+            if self.drop_enabled() and \
+                    s["scrut"]["k"] in FRESH_OWNED_KINDS:
                 dc = self.drop_call(base, tmp)
                 if dc: lines.append(f"{pad1}{dc};")
             lines.append(pad + "}")
@@ -20274,7 +21927,10 @@ static void {fn('clear')}({ct}* m) {{
             if is_ref(s["iter_type"]):
                 lines.append(f"{pad}  const {self.c_type(arr_t)}* {ptr} "
                              f"= {self.gen_expr(s['iter'])};")
-            elif root["k"] == "ident":
+            elif root["k"] == "ident" or \
+                    s["iter"]["k"] in ("field", "index"):
+                # Slice 106: as in gen_foreach_iterator -- a
+                # temp-rooted field/index iterates in place.
                 lines.append(f"{pad}  const {self.c_type(arr_t)}* {ptr} "
                              f"= &({self.gen_lvalue(s['iter'])});")
             else:
@@ -20408,7 +22064,9 @@ static void {fn('clear')}({ct}* m) {{
                          f"{idx}++) {{")
             lines += body
             lines.append(pad + "  }")
-            if root["k"] != "ident" and not is_ref(s["iter_type"]) \
+            if root["k"] != "ident" and \
+                    s["iter"]["k"] not in ("field", "index") and \
+                    not is_ref(s["iter_type"]) \
                     and self.drop_enabled():
                 dc = self.drop_call(arr_t, f"kat_arr_{iter_tmp}")
                 if dc:
@@ -20550,9 +22208,7 @@ static void {fn('clear')}({ct}* m) {{
             return self.gen_select(s, indent)
         if k == "exprstmt":
             et = self.infer(s["expr"])
-            fresh = s["expr"]["k"] in ("call", "bin", "interp",
-                                       "structlit", "arraylit",
-                                       "maplit", "closure")
+            fresh = s["expr"]["k"] in FRESH_OWNED_KINDS
             if (self.drop_enabled() and fresh and self.needs_drop(et)
                     and not is_ref(et)):
                 self.tmp += 1
@@ -20666,29 +22322,57 @@ static void {fn('clear')}({ct}* m) {{
             if is_ref(self.infer(e["e"])) and base_t in self.structs:
                 return f"{self.gen_expr(e['e'])}->{self.c_field(e['field'])}"
             if e["e"]["k"] in ("ident", "field", "index"):
-                # Place chain rooted in a variable: keep it an
-                # lvalue (m["a"].x, xs[0].x). gen_expr on a Map
-                # index is a get() copy, whose field is not
-                # assignable in C.
+                # Place chain: keep it an lvalue (m["a"].x,
+                # xs[0].x). gen_expr on a Map index is a get()
+                # copy, whose field is not assignable in C. A
+                # chain rooted in a temporary (mk().inner.items)
+                # recurses to the root, which spills below.
                 return (f"{self.gen_lvalue(e['e'], raw=True)}"
                         f".{self.c_field(e['field'])}")
+            # Slice 106: field of a fresh temporary (mk().headers
+            # as a method receiver): gen_expr(base).field is a C
+            # rvalue, so &(...) ICE'd. Spill the base to a
+            # statement temp like gen_expr's field read (slice
+            # 95) -- (*temp).field is a real place and the whole
+            # base drops at statement end, siblings included.
+            base_tmp = self.fresh_temp_value(
+                e["e"], deref(self.infer(e["e"])), addr=True,
+                force=True)
+            if base_tmp is not None:
+                return f"(*{base_tmp}).{self.c_field(e['field'])}"
             return f"{self.gen_expr(e['e'])}.{self.c_field(e['field'])}"
         if e["k"] == "index":
             base_t = deref(self.infer(e["e"]))
             gp = generic_parts(base_t)
             if gp and gp[0] == "Vec":
                 addr = self.receiver_addr(e["e"], self.infer(e["e"]))
-                return (f"(*{self.coll_fn(base_t, 'at_loc')}"
-                        f"({addr}, {self.gen_expr(e['idx'])}, "
-                        f"{self.loc_args(e)}))")
+                # Slice 112: receiver then index, sequenced --
+                # plain C argument order ran the index first.
+                call = self.sequenced_call(
+                    self.coll_fn(base_t, "at_loc"),
+                    [addr, self.gen_expr(e["idx"])],
+                    "&" + gp[1][0], tail=self.loc_args(e))
+                return f"(*{call})"
             if gp and gp[0] == "Map":
                 addr = self.receiver_addr(e["e"], self.infer(e["e"]))
-                return (f"(*{self.coll_fn(base_t, 'at_loc')}"
-                        f"({addr}, "
-                        f"{self.probe_key(e['idx'], gp[1][0])}, "
-                        f"{self.loc_args(e)}))")
-            arrow = "->" if is_ref(self.infer(e["e"])) else "."
-            return (f"{self.gen_expr(e['e'])}{arrow}data"
+                call = self.sequenced_call(
+                    self.coll_fn(base_t, "at_loc"),
+                    [addr, self.probe_key(e["idx"], gp[1][0])],
+                    "&" + gp[1][1], tail=self.loc_args(e))
+                return f"(*{call})"
+            if is_ref(self.infer(e["e"])):
+                return (f"{self.gen_expr(e['e'])}->data"
+                        f"[{self.checked_index(e)}]")
+            if e["e"]["k"] not in ("ident", "field", "index"):
+                # Slice 106: element of a fresh array temporary
+                # (mkArr()[0].len()) -- spill the base so the
+                # element place is addressable, as above.
+                base_tmp = self.fresh_temp_value(
+                    e["e"], base_t, addr=True, force=True)
+                if base_tmp is not None:
+                    return (f"(*{base_tmp}).data"
+                            f"[{self.checked_index(e)}]")
+            return (f"{self.gen_expr(e['e'])}.data"
                     f"[{self.checked_index(e)}]")
         raise KatError("bad assignment target", e.get("line"))
 
@@ -20799,18 +22483,22 @@ static void {fn('clear')}({ct}* m) {{
         left to right, matching the LLVM backend. C leaves
         argument order unspecified (gcc evaluates right to
         left), so a multi-argument call spills each argument
-        into a temp in source order before calling. Args that
-        are the address of a statement-expression receiver
-        temp (kat_recv_) keep the direct form: spilling that
-        pointer would outlive the temp's scope. Collection
-        builtin methods still emit direct calls (staged).
+        into a temp in source order before calling. Collection
+        builtin methods route through here too since slice
+        96 (their receiver pointer is statement-lived).
+        Slice 112: a fresh-receiver address &(kat_recv_N)
+        spills like any other argument -- the pointer temp
+        lives inside this statement expression and the
+        receiver temp is declared in the enclosing one, so
+        it cannot outlive its scope; the old direct-form
+        bail left getOr/insert/set argument order
+        unspecified under gcc (default ran before key).
         tail is unspilled constant arguments appended after
         the temps (the file,line loc pair -- spilling it as
         one temp emitted invalid C and ICE'd every located
         native builtin, repeat/padStart/replace, slice 77)."""
         suffix = f", {tail}" if tail else ""
-        if len(cargs) < 2 or any(a is None for a in cargs) \
-                or any("kat_recv_" in a for a in cargs):
+        if len(cargs) < 2 or any(a is None for a in cargs):
             return f"{callee}({', '.join(cargs)}{suffix})"
         self.tmp += 1
         n = self.tmp
@@ -20909,8 +22597,12 @@ static void {fn('clear')}({ct}* m) {{
             if self.drop_enabled() else None
         tail = f"&{tmp}" if addr else tmp
         drop_prev = f"if ({live}) {{ {dc}; }} " if dc else ""
+        # No-drop temp (slice 102 scalar/struct): read the
+        # live flag so -Werror=set-but-not-used stays clean.
+        use_live = "" if dc else f"(void){live}; "
         return (f"({{ {drop_prev}"
-                f"{tmp} = {init}; {live} = true; {tail}; }})")
+                f"{tmp} = {init}; {live} = true; {use_live}"
+                f"{tail}; }})")
 
     def temp_if_fresh(self, e, typ, addr=False):
         """Spill a fresh owned temporary used by borrow into a
@@ -20922,8 +22614,7 @@ static void {fn('clear')}({ct}* m) {{
         conditional/repeated code assigns in place."""
         if not self.drop_enabled() or not self.needs_drop(typ):
             return None
-        if e["k"] not in ("call", "bin", "interp", "structlit",
-                          "arraylit", "maplit", "closure"):
+        if e["k"] not in FRESH_OWNED_KINDS:
             return None
         if is_ref(self.infer(e)):
             # A call returning &T (Vec<str>.get/first/last, a user
@@ -20943,11 +22634,69 @@ static void {fn('clear')}({ct}* m) {{
              "live": f"{tmp}_live"})
         return f"&{tmp}" if addr else tmp
 
+    def fresh_late_spill(self, e, typ):
+        """Slice 112: temp_if_fresh's fresh-owned test, but the
+        temp assigns in place (late_spill) so evaluation
+        stays in source order relative to a fresh receiver
+        or earlier operands. Returns the temp name, or None
+        if e is not a fresh owned temporary needing drop."""
+        if not self.drop_enabled() or not self.needs_drop(typ):
+            return None
+        if e["k"] not in FRESH_OWNED_KINDS:
+            return None
+        if is_ref(self.infer(e)):
+            return None
+        return self.late_spill(self.gen_value(e), typ)
+
+    def probe_value(self, e, typ, fresh_spill=True):
+        """Slice 99: a borrowed probe argument (Map key, Vec
+        contains/binarySearch value, join separator, fill /
+        getOr-default value) only borrows, so &T / &mut T is
+        accepted where T is wanted (checker probe=True).
+        Normalize to the T value: &str already is the char*
+        value, every other &T is a C pointer that must read
+        through -- gen_value only derefs copy-type borrows,
+        so &Point / a &Point parameter leaked a raw pointer
+        into the collection helper (E_ICE_CODEGEN). A fresh
+        owned probe still spills and drops after the
+        statement (slice 33), unless the caller spills it
+        itself (fill/getOr default, fresh_spill=False).
+        Slice 112: the spill assigns in place (late_spill),
+        never hoisted above the statement -- hoisting ran
+        the probe before a fresh receiver, so
+        mkVec().contains(probe()) evaluated probe() first,
+        diverging from LLVM's receiver-then-probe order
+        (slice 111 fixed the array path only)."""
+        if e["k"] == "borrow":
+            inner = e["e"]
+            if is_ref(self.infer(inner)):
+                return self.probe_value(inner, typ, fresh_spill)
+            if fresh_spill:
+                fresh = self.fresh_late_spill(inner, typ)
+                if fresh:
+                    return fresh
+            return self.gen_value(inner)
+        if fresh_spill:
+            fresh = self.fresh_late_spill(e, typ)
+            if fresh:
+                return fresh
+        t = self.infer(e)
+        # gen_value already reads through &str (the char*
+        # value) and copy-scalar refs (&i64 ident); only
+        # aggregate refs (&Point, &Vec<...>) arrive as raw
+        # C pointers here.
+        if is_ref(t) and deref(t) == typ \
+                and typ not in COPY_TYPES and typ != "str" \
+                and typ.split(".")[-1] not in self.enums \
+                and e["k"] in ("ident", "field", "index"):
+            return f"(*{self.gen_value(e)})"
+        return self.gen_value(e)
+
     def probe_key(self, e, key_t):
         """Slice 33: a Map probe key borrows; a fresh owned one
         (mk(1), "a" + "b") drops after the statement instead of
         leaking, a bound one is untouched."""
-        return self.temp_if_fresh(e, key_t) or self.gen_value(e)
+        return self.probe_value(e, key_t)
 
     def hoist_c(self, init, typ):
         if not self.drop_enabled():
@@ -20964,7 +22713,7 @@ static void {fn('clear')}({ct}* m) {{
              "live": f"{tmp}_live"})
         return tmp
 
-    def fresh_temp_value(self, e, typ):
+    def fresh_temp_value(self, e, typ, addr=False, force=False):
         """C expr for a method receiver: a fresh owned
         temporary nobody binds (makeM().lock {...},
         atomicI64(5).get(), chan<i64>(2).len()) spills to a
@@ -20973,9 +22722,11 @@ static void {fn('clear')}({ct}* m) {{
         drops the previous value first) and drops at
         statement end / abrupt exit. Places and &T receivers
         read through their owner and are returned as-is."""
-        if not self.drop_enabled() or not self.needs_drop(typ) \
-                or e["k"] in ("ident", "field", "index", "borrow") \
+        if e["k"] in ("ident", "field", "index", "borrow") \
                 or is_ref(self.infer(e)):
+            return None
+        if not force and (not self.drop_enabled()
+                          or not self.needs_drop(typ)):
             return None
         self.collect_type(typ)
         value = self.gen_expr_as(e, typ)
@@ -20985,9 +22736,14 @@ static void {fn('clear')}({ct}* m) {{
         self.live_temps.append(
             {"tmp": tmp, "type": typ, "init": None,
              "live": live, "late": True})
-        dc = self.drop_call(typ, tmp)
-        return (f"({{ if ({live}) {{ {dc}; }} "
-                f"{tmp} = {value}; {live} = true; {tmp}; }})")
+        dc = self.drop_call(typ, tmp) \
+            if self.drop_enabled() else None
+        tail = f"&{tmp}" if addr else tmp
+        drop_prev = f"if ({live}) {{ {dc}; }} " if dc else ""
+        use_live = "" if dc else f"(void){live}; "
+        return (f"({{ {drop_prev}"
+                f"{tmp} = {value}; {live} = true; {use_live}"
+                f"{tail}; }})")
 
     def retained_copy(self, t, expr):
         """C expr evaluating `expr` once and retaining it if
@@ -21131,13 +22887,43 @@ static void {fn('clear')}({ct}* m) {{
             if want == "&str" and self.infer(e) == "&mut str":
                 return self.gen_expr(e)
             if e.get("auto_borrow") == want:
-                # place auto-borrowed: &str is the char* value
+                # Place auto-borrowed: &str is the char* value
                 # itself; anything else is the place's address.
+                # Slice 102: a field/index rooted in a temporary
+                # (mk().a, mkVec()[0]) borrows into the spilled
+                # base temp gen_expr materializes -- its place
+                # string is an lvalue, where gen_lvalue took the
+                # address of a C rvalue (E_ICE_CODEGEN). A unit
+                # variant ident/field (Dot, Shape.Dot) is a
+                # temporary value: spill it below.
+                root = e
+                while root["k"] in ("field", "index"):
+                    root = root["e"]
                 if deref(want) == "str":
                     return self.gen_value(e)
-                return f"(&({self.gen_lvalue(e)}))"
+                if root["k"] == "ident" and \
+                        self.lookup_type(root["name"]) is not None:
+                    return f"(&({self.gen_lvalue(e)}))"
+                if e["k"] in ("field", "index") and \
+                        root["k"] != "ident":
+                    return f"(&({self.gen_expr(e)}))"
+                return self.late_spill(self.gen_value(e),
+                                       deref(want), addr=True)
             return self.gen_lvalue(e, raw=True)
         if want is not None and is_ref(want):
+            # Slice 102: a temporary auto-borrowed into &T
+            # (struct literal, call result, 41) spills to a
+            # statement temp dropped at the semicolon, whether
+            # or not the type needs drop -- temp_if_fresh only
+            # spilled droppable types, so a plain Point temp
+            # had no address to lend. late_spill assigns in
+            # place, keeping argument evaluation order.
+            if e.get("auto_borrow") == want:
+                if deref(want) == "str":
+                    return self.late_spill(self.gen_value(e),
+                                           "str")
+                return self.late_spill(self.gen_value(e),
+                                       deref(want), addr=True)
             tmp = self.temp_if_fresh(
                 e, deref(want), addr=deref(want) != "str")
             if tmp is not None:
@@ -21418,9 +23204,8 @@ static void {fn('clear')}({ct}* m) {{
                     else:
                         parts.append(
                             f"else if ({test}) {{ {assign} }}")
-            if self.drop_enabled() and e["scrut"]["k"] in (
-                    "call", "bin", "interp", "structlit", "arraylit",
-                    "maplit"):
+            if self.drop_enabled() and \
+                    e["scrut"]["k"] in FRESH_OWNED_KINDS:
                 dc = self.drop_call(base, scrut)
                 if dc: parts.append(f"{dc};")
             parts.append(f"{res};")
@@ -21641,10 +23426,6 @@ static void {fn('clear')}({ct}* m) {{
                 folded = self.const_i64(e)
                 if folded is not None: return self.i64_literal(folded)
             if e["op"] == "+" and lt == "str" and rt == "str":
-                l = self.temp_if_fresh(e["l"], "str") \
-                    or self.gen_value(e["l"])
-                r = self.temp_if_fresh(e["r"], "str") \
-                    or self.gen_value(e["r"])
                 whole = self.const_str(e)
                 if whole is not None: return c_str(whole)
                 lit = self.const_str(e["l"])
@@ -21654,18 +23435,32 @@ static void {fn('clear')}({ct}* m) {{
                     if (re_["k"] == "call" and re_["fn"].get("name") == "strOf"
                             and (re_.get("arg_type") or
                                  deref(self.infer(re_["args"][0]))) == "i64"):
+                        # Slice 96: decide the fusion before
+                        # generating either operand. Generating
+                        # r first hoisted strOf(...) into a
+                        # statement temp (evaluating its argument
+                        # once), then this path regenerated the
+                        # argument inline -- "k" + strOf(trace(2))
+                        # ran trace twice on C99 (LLVM once).
                         arg = self.gen_expr(re_["args"][0])
                         return f"kat_cat_lit_i64({c_str(lit)}, {n}, {arg})"
+                    r = self.temp_if_fresh(e["r"], "str") \
+                        or self.gen_value(e["r"])
                     return f"kat_cat_lit({c_str(lit)}, {n}, {r})"
+                l = self.temp_if_fresh(e["l"], "str") \
+                    or self.gen_value(e["l"])
+                r = self.temp_if_fresh(e["r"], "str") \
+                    or self.gen_value(e["r"])
                 if self.const_str(e["r"]) == "" and not self.drop_enabled(): return l
                 return self.seq_bin(
                     e, l, r, lambda a, b: f"kat_cat({a}, {b})")
-            if e["op"] in ("==", "!=", "<", "<=", ">", ">=") \
-                    and lt not in ("i64", "f64", "bool", "str"):
+            if e["op"] in ("==", "!=", "<", "<=", ">", ">="):
                 # Fresh owned operands (mk() == mk()) are borrowed
                 # by the comparison: spill to statement temps so
-                # they drop after the statement (slice 32; this
-                # leaked for structural eq too).
+                # they drop after the statement (slice 32; slice
+                # 95: str operands too -- they were excluded and
+                # leaked, as did match/else/? operands). Scalar
+                # operands need no drop and spill nothing.
                 l = self.temp_if_fresh(e["l"], lt) \
                     or self.gen_value(e["l"])
                 r = self.temp_if_fresh(e["r"], rt) \
@@ -21737,7 +23532,26 @@ static void {fn('clear')}({ct}* m) {{
                     return (f"(({self.c_enum(en)})"
                             f"{{ .tag = {tag} }})")
                 return f"((int64_t){tag})"
-            place = self.gen_lvalue(e, raw=True)
+            # Slice 95: a field read off a fresh owned temporary
+            # (mkHolder().s, (if c { h } else { h2 }).s) borrows
+            # the field; the base nobody binds must spill to a
+            # statement temp and drop after the statement, or
+            # its owned fields leak. Places read through their
+            # owner (fresh_temp_value returns None for them).
+            # addr=True: (*temp).field stays an lvalue, so a
+            # temporary auto-borrow of mk().a (slice 102) can
+            # take its address; the value form was a C rvalue.
+            # force: #nonstrict / no-drop bases spill too --
+            # the field place must be addressable (slice 102
+            # temp auto-borrow) and a statement-expression
+            # slot can be clobbered by later calls (slice 77).
+            base_tmp = self.fresh_temp_value(
+                e["e"], deref(self.infer(e["e"])), addr=True,
+                force=True)
+            if base_tmp is not None:
+                place = f"(*{base_tmp}).{self.c_field(e['field'])}"
+            else:
+                place = self.gen_lvalue(e, raw=True)
             t = e.get("type")
             if self.ref_reads_through(t):
                 return f"(*{place})"
@@ -21747,10 +23561,12 @@ static void {fn('clear')}({ct}* m) {{
             gp = generic_parts(base_t)
             if gp and gp[0] == "Map":
                 addr = self.receiver_addr(e["e"], self.infer(e["e"]))
-                return (f"(*{self.coll_fn(base_t, 'at_loc')}"
-                        f"({addr}, "
-                        f"{self.probe_key(e['idx'], gp[1][0])}, "
-                        f"{self.loc_args(e)}))")
+                # Slice 112: receiver then key, sequenced.
+                call = self.sequenced_call(
+                    self.coll_fn(base_t, "at_loc"),
+                    [addr, self.probe_key(e["idx"], gp[1][0])],
+                    "&" + gp[1][1], tail=self.loc_args(e))
+                return f"(*{call})"
             place = self.gen_lvalue(e, raw=True)
             ap = array_parts(base_t)
             t = ap[0] if ap else gp[1][0] if gp else None
@@ -22008,11 +23824,29 @@ static void {fn('clear')}({ct}* m) {{
                     f"{self.gen_value(e['args'][0])}"
                     f"{'' if method == 'add' else ' * -1'})")
         if e["fn"].get("name") in ("split", "join", "args",
-                                   "atomicI64", "atomicBool"):
+                                   "atomicI64", "atomicBool",
+                                   "lines", "isEmpty"):
             name = e["fn"]["name"]
             if name in ("atomicI64", "atomicBool"):
                 return (f"((KatAtomicI64){{ .impl = "
                         f"kat_atomic_new({self.gen_value(e['args'][0])}) }})")
+            # Slice 92: these builtins borrow their str args,
+            # so a fresh owned one (trim().lines(),
+            # split(mk(), sep), join(xs, mk())) spills to a
+            # statement temp and drops after the statement,
+            # exactly like a native-builtin arg. Before this,
+            # split/join leaked one allocation per fresh str
+            # arg on C99 (LLVM already tracked them).
+            def borrow_str(a):
+                return self.temp_if_fresh(a, "str") \
+                    or self.gen_value(a)
+            if name == "isEmpty":
+                # One byte load, receiver evaluated once.
+                self.tmp += 1
+                n = self.tmp
+                return (f"({{ const char* kat_s_{n} = "
+                        f"{borrow_str(e['args'][0])}; "
+                        f"kat_s_{n}[0] == 0; }})")
             vec_t = "Vec<str>"
             self.collect_type(vec_t)
             ct = self.c_type(vec_t)
@@ -22027,20 +23861,24 @@ static void {fn('clear')}({ct}* m) {{
                     f"kat_i_{n} < kat_os_arg_count(); kat_i_{n}++) "
                     f"{push}(&kat_out_{n}, kat_os_arg(kat_i_{n})); "
                     f"kat_out_{n}; }})")
-            if name == "split":
+            if name in ("split", "lines"):
+                if name == "lines":
+                    return (
+                        f"({{ const char* kat_s_{n} = "
+                        f"{borrow_str(e['args'][0])}; "
+                        f"{ct} kat_out_{n} = {new}(); "
+                        f"kat_lines_into(&kat_out_{n}, "
+                        f"(KatStrPushFn){push}, kat_s_{n}); "
+                        f"kat_out_{n}; }})")
                 return (
                     f"({{ const char* kat_s_{n} = "
-                    f"{self.gen_value(e['args'][0])}; "
+                    f"{borrow_str(e['args'][0])}; "
                     f"const char* kat_sep_{n} = "
-                    f"{self.gen_value(e['args'][1])}; "
+                    f"{borrow_str(e['args'][1])}; "
                     f"{ct} kat_out_{n} = {new}(); "
-                    f"int64_t kat_cnt_{n} = "
-                    f"kat_split_count(kat_s_{n}, kat_sep_{n}); "
-                    f"for (int64_t kat_i_{n} = 0; "
-                    f"kat_i_{n} < kat_cnt_{n}; kat_i_{n}++) "
-                    f"{push}(&kat_out_{n}, "
-                    f"kat_split_part(kat_s_{n}, kat_sep_{n}, "
-                    f"kat_i_{n})); kat_out_{n}; }})")
+                    f"kat_split_into(&kat_out_{n}, "
+                    f"(KatStrPushFn){push}, kat_s_{n}, "
+                    f"kat_sep_{n}); kat_out_{n}; }})")
             # join(split(...)): a fresh Vec argument nobody
             # binds drops after the join (slice 28); a place
             # argument keeps its owner's lifetime.
@@ -22055,15 +23893,570 @@ static void {fn('clear')}({ct}* m) {{
                     f"{self.gen_value(e['args'][0])}; "
                     f"const char* kat_out_{n} = kat_join_strs("
                     f"kat_xs_{n}.data, kat_xs_{n}.len, "
-                    f"{self.gen_value(e['args'][1])}); "
+                    f"{borrow_str(e['args'][1])}); "
                     f"{dc}; kat_out_{n}; }})")
             return (
                 f"({{ {ct} kat_xs_{n} = "
                 f"{self.gen_value(e['args'][0])}; "
                 f"kat_join_strs(kat_xs_{n}.data, kat_xs_{n}.len, "
-                f"{self.gen_value(e['args'][1])}); }})")
+                f"{borrow_str(e['args'][1])}); }})")
         if e.get("closure_call"):
             return self.gen_closure_call(e, self.gen_value(e["fn"]))
+        if e.get("method") is not None \
+                and e["method"][0] == "Array":
+            # Slice 111: [T; N] read/search. Inline scan over
+            # .data[N] -- no allocation, receiver then probe
+            # evaluate left to right exactly once (fresh
+            # receiver/probe spill and drop at statement end
+            # via receiver_addr/probe_value, like Vec).
+            _kind, arr_t, method = e["method"]
+            elem, count = array_parts(arr_t)
+            self.collect_type(arr_t)
+            recv = e["fn"]["e"]
+            addr = self.receiver_addr(
+                recv, e.get("recv_type") or self.infer(recv))
+            self.tmp += 1
+            n = self.tmp
+            head = (f"{{ {self.c_type(arr_t)}* kat_xs_{n} = "
+                    f"{addr}; ")
+            if method == "isEmpty":
+                return (f"({head}(void)kat_xs_{n}; "
+                        f"{'true' if count == 0 else 'false'}; }})")
+            if method in ("first", "last", "get"):
+                if method == "get":
+                    idx = (f"kat_check_index_at(kat_i_{n}, "
+                           f"{count}, {self.loc_args(e)})")
+                    pre = (f"int64_t kat_i_{n} = "
+                           f"{self.gen_value(e['args'][0])}; ")
+                else:
+                    idx = "0" if method == "first" \
+                        else str(count - 1)
+                    pre = ""
+                item = f"kat_xs_{n}->data[{idx}]"
+                if is_ref(e.get("type") or ""):
+                    out = item if elem == "str" else f"&({item})"
+                else:
+                    out = self.retained_copy(elem, item)
+                return f"({head}{pre}{out}; }})"
+            if method in ("min", "max", "sum", "product",
+                          "avg"):
+                # Slice 113 aggregates, exact Vec semantics:
+                # min/max keep the first element and replace
+                # only on strict improvement (leading NaN
+                # sticks, later NaNs ignored), str winner
+                # deep-copies so the Option outlives the
+                # array; sum/product wrap i64; avg is the
+                # incremental mean (no sum overflow).
+                item = f"kat_xs_{n}->data[kat_i_{n}]"
+                if method in ("sum", "product"):
+                    if elem == "i64":
+                        fn = ("kat_add_i64" if method == "sum"
+                              else "kat_mul_i64")
+                        add = f"{fn}(kat_out_{n}, {item})"
+                    else:
+                        op = "+" if method == "sum" else "*"
+                        add = f"kat_out_{n} {op} {item}"
+                    init = (("0" if method == "sum" else "1")
+                            if elem == "i64"
+                            else ("0.0" if method == "sum"
+                                  else "1.0"))
+                    return (
+                        f"({head}{self.c_type(elem)} "
+                        f"kat_out_{n} = {init}; "
+                        f"for (int64_t kat_i_{n} = 0; "
+                        f"kat_i_{n} < {count}; kat_i_{n}++) "
+                        f"kat_out_{n} = {add}; "
+                        f"kat_out_{n}; }})")
+                result_t = e["type"]
+                self.collect_type(result_t)
+                if method == "avg":
+                    return (
+                        f"({head}double kat_out_{n} = 0.0; "
+                        f"for (int64_t kat_i_{n} = 0; "
+                        f"kat_i_{n} < {count}; kat_i_{n}++) "
+                        f"kat_out_{n} += ((double)({item}) - "
+                        f"kat_out_{n}) / "
+                        f"(double)(kat_i_{n} + 1); "
+                        f"{count} > 0 ? "
+                        f"(({self.c_enum(result_t)})"
+                        f"{{ .tag = 0, .v.kat_v_Some = "
+                        f"kat_out_{n} }}) : "
+                        f"(({self.c_enum(result_t)})"
+                        f"{{ .tag = 1 }}); }})")
+                if elem == "str":
+                    better = (
+                        f"kat_strcmp({item}, "
+                        f"kat_xs_{n}->data[kat_best_{n}]) "
+                        f"{'<' if method == 'min' else '>'} 0")
+                    hit = (f"kat_cat(kat_xs_{n}->data"
+                           f"[kat_best_{n}], \"\")")
+                else:
+                    better = (
+                        f"{item} "
+                        f"{'<' if method == 'min' else '>'} "
+                        f"kat_xs_{n}->data[kat_best_{n}]")
+                    hit = f"kat_xs_{n}->data[kat_best_{n}]"
+                return (
+                    f"({head}{self.c_type(result_t)} "
+                    f"kat_out_{n} = "
+                    f"(({self.c_enum(result_t)})"
+                    f"{{ .tag = 1 }}); "
+                    f"if ({count} > 0) {{ "
+                    f"int64_t kat_best_{n} = 0; "
+                    f"for (int64_t kat_i_{n} = 1; "
+                    f"kat_i_{n} < {count}; kat_i_{n}++) "
+                    f"if ({better}) kat_best_{n} = kat_i_{n}; "
+                    f"kat_out_{n} = "
+                    f"(({self.c_enum(result_t)})"
+                    f"{{ .tag = 0, .v.kat_v_Some = {hit} }}); "
+                    f"}} kat_out_{n}; }})")
+            if method in ("reverse", "swap"):
+                # Slice 115: in-place, owned values trade
+                # slots, nothing drops; swap bounds panic
+                # located like get, i == j is a no-op.
+                item = f"kat_xs_{n}->data[kat_i_{n}]"
+                mirror = (f"kat_xs_{n}->data"
+                          f"[{count} - 1 - kat_i_{n}]")
+                if method == "reverse":
+                    return (
+                        f"({head}for (int64_t kat_i_{n} "
+                        f"= 0; kat_i_{n} < {count} / 2; "
+                        f"kat_i_{n}++) {{ "
+                        f"{self.c_type(elem)} kat_t_{n} = "
+                        f"{item}; {item} = {mirror}; "
+                        f"{mirror} = kat_t_{n}; }} "
+                        f"kat_gc_barrier(kat_xs_{n}, "
+                        f"sizeof(*kat_xs_{n})); 0; }})")
+                return (
+                    f"({head}"
+                    f"int64_t kat_i_{n} = "
+                    f"kat_check_index_at("
+                    f"{self.gen_value(e['args'][0])}, "
+                    f"{count}, {self.loc_args(e)}); "
+                    f"int64_t kat_j_{n} = "
+                    f"kat_check_index_at("
+                    f"{self.gen_value(e['args'][1])}, "
+                    f"{count}, {self.loc_args(e)}); "
+                    f"{self.c_type(elem)} kat_t_{n} = "
+                    f"kat_xs_{n}->data[kat_i_{n}]; "
+                    f"kat_xs_{n}->data[kat_i_{n}] = "
+                    f"kat_xs_{n}->data[kat_j_{n}]; "
+                    f"kat_xs_{n}->data[kat_j_{n}] = "
+                    f"kat_t_{n}; "
+                    f"kat_gc_barrier(kat_xs_{n}, "
+                    f"sizeof(*kat_xs_{n})); 0; }})")
+            if method == "isSorted":
+                # Slice 115: adjacent cmp <= 0, short-circuit
+                # at the first descent, like Vec isSorted.
+                cmp = self.cmp_expr(
+                    elem, f"kat_xs_{n}->data[kat_i_{n} - 1]",
+                    f"kat_xs_{n}->data[kat_i_{n}]")
+                return (
+                    f"({head}bool kat_out_{n} = true; "
+                    f"for (int64_t kat_i_{n} = 1; "
+                    f"kat_i_{n} < {count}; kat_i_{n}++) "
+                    f"if ({cmp} > 0) {{ kat_out_{n} = "
+                    f"false; break; }} kat_out_{n}; }})")
+            if method == "binarySearch":
+                # Slice 115: leftmost match like Vec; probe
+                # borrowed (fresh spills after receiver,
+                # drops at statement end), hit test is ==.
+                probe = self.probe_value(
+                    e["args"][0], elem, fresh_spill=False)
+                if self.drop_enabled() \
+                        and self.needs_drop(elem) \
+                        and e["args"][0]["k"] in \
+                        FRESH_OWNED_KINDS \
+                        and not is_ref(
+                            self.infer(e["args"][0])):
+                    probe = self.late_spill(probe, elem)
+                self.eq_types.add(elem)
+                cmp = self.cmp_expr(
+                    elem, f"kat_xs_{n}->data[kat_mid_{n}]",
+                    f"kat_want_{n}")
+                hit = self.eq_expr(
+                    elem, f"kat_xs_{n}->data[kat_lo_{n}]",
+                    f"kat_want_{n}")
+                result_t = e["type"]
+                self.collect_type(result_t)
+                return (
+                    f"({head}{self.c_type(elem)} "
+                    f"kat_want_{n} = {probe}; "
+                    f"int64_t kat_lo_{n} = 0; "
+                    f"int64_t kat_hi_{n} = {count}; "
+                    f"while (kat_lo_{n} < kat_hi_{n}) {{ "
+                    f"int64_t kat_mid_{n} = kat_lo_{n} + "
+                    f"(kat_hi_{n} - kat_lo_{n}) / 2; "
+                    f"if ({cmp} < 0) kat_lo_{n} = "
+                    f"kat_mid_{n} + 1; "
+                    f"else kat_hi_{n} = kat_mid_{n}; }} "
+                    f"{self.c_type(result_t)} kat_out_{n} = "
+                    f"(({self.c_enum(result_t)})"
+                    f"{{ .tag = 1 }}); "
+                    f"if (kat_lo_{n} < {count} && {hit}) "
+                    f"kat_out_{n} = "
+                    f"(({self.c_enum(result_t)})"
+                    f"{{ .tag = 0, .v.kat_v_Some = "
+                    f"kat_lo_{n} }}); "
+                    f"kat_out_{n}; }})")
+            if e.get("predicate_form"):
+                # Slice 114: any/all/forEach and predicate
+                # count/find/rfind/position/rposition, exact
+                # Vec scan semantics over .data[N]: receiver
+                # then closure evaluate once, left to right;
+                # copy-param closure retains its copy (29).
+                # Slice 116 adds map/filter/fold/
+                # partitionPoint with Vec order (fold:
+                # receiver, closure, init -- like Vec).
+                # Slice 118 adds takeWhile/dropWhile/
+                # minBy/maxBy/sumBy, Vec bodies over N.
+                cl_t = e["closure_type"]
+                fp = fn_type_parts(cl_t)
+                param_t = fp[0][1] if method == "fold" \
+                    else fp[0][0]
+                elem_expr = (
+                    f"kat_xs_{n}->data[kat_i_{n}]"
+                    if not is_ref(param_t) or elem == "str"
+                    else f"&kat_xs_{n}->data[kat_i_{n}]")
+                if not is_ref(param_t):
+                    elem_expr = self.retained_copy(
+                        param_t, elem_expr)
+                if method == "fold":
+                    sig = (f"void*, {self.c_type(fp[0][0])}, "
+                           f"{self.c_type(param_t)}")
+                    call = (f"(({self.c_type(fp[1])} "
+                            f"(*)({sig}))kat_cl_{n}.fn)"
+                            f"(kat_cl_{n}.env, kat_out_{n}, "
+                            f"{elem_expr})")
+                else:
+                    sig = f"void*, {self.c_type(param_t)}"
+                    call = (f"(({self.c_type(fp[1])} "
+                            f"(*)({sig}))kat_cl_{n}.fn)"
+                            f"(kat_cl_{n}.env, {elem_expr})")
+                cl_arg = e["args"][1] if method == "fold" \
+                    else e["args"][0]
+                cl_decl = (f"{self.c_type(cl_t)} kat_cl_{n} "
+                           f"= {self.gen_value(cl_arg)}; ")
+                fwd = (f"for (int64_t kat_i_{n} = 0; "
+                       f"kat_i_{n} < {count}; kat_i_{n}++) ")
+                if method == "fold":
+                    self.collect_type(e["type"])
+                    return (f"({head}{cl_decl}"
+                            f"{self.c_type(e['type'])} "
+                            f"kat_out_{n} = "
+                            f"{self.gen_value(e['args'][0])}; "
+                            f"{fwd}{{ kat_out_{n} = {call}; "
+                            f"}} kat_out_{n}; }})")
+                if method == "partitionPoint":
+                    return (f"({head}{cl_decl}"
+                            f"int64_t kat_lo_{n} = 0; "
+                            f"int64_t kat_hi_{n} = {count}; "
+                            f"int64_t kat_i_{n} = 0; "
+                            f"while (kat_lo_{n} < "
+                            f"kat_hi_{n}) {{ kat_i_{n} = "
+                            f"kat_lo_{n} + (kat_hi_{n} - "
+                            f"kat_lo_{n}) / 2; "
+                            f"if ({call}) kat_lo_{n} = "
+                            f"kat_i_{n} + 1; else "
+                            f"kat_hi_{n} = kat_i_{n}; }} "
+                            f"kat_lo_{n}; }})")
+                if method in ("map", "filter"):
+                    result_t = e["type"]
+                    self.collect_type(result_t)
+                    push = self.coll_fn(result_t, "push")
+                    if method == "map":
+                        body = (f"{push}(&kat_out_{n}, "
+                                f"{call});")
+                    else:
+                        item = self.retained_copy(
+                            elem,
+                            f"kat_xs_{n}->data[kat_i_{n}]")
+                        body = (f"if ({call}) "
+                                f"{push}(&kat_out_{n}, "
+                                f"{item});")
+                    return (f"({head}{cl_decl}"
+                            f"{self.c_type(result_t)} "
+                            f"kat_out_{n} = "
+                            f"{self.coll_fn(result_t, 'new')}(); "
+                            f"{fwd}{{ {body} }} "
+                            f"kat_out_{n}; }})")
+                if method in ("takeWhile", "dropWhile"):
+                    # Slice 118: Vec body -- predicate
+                    # runs only until first false; str
+                    # elements deep-copied into fresh Vec.
+                    result_t = e["type"]
+                    self.collect_type(result_t)
+                    push = self.coll_fn(result_t, "push")
+                    item = (f'kat_cat(kat_xs_{n}->data'
+                            f'[kat_i_{n}], "")'
+                            if elem == "str"
+                            else self.retained_copy(
+                                elem,
+                                f"kat_xs_{n}->data"
+                                f"[kat_i_{n}]"))
+                    if method == "takeWhile":
+                        body = (f"if (!({call})) break; "
+                                f"{push}(&kat_out_{n}, "
+                                f"{item});")
+                        state = ""
+                    else:
+                        body = (f"if (kat_drop_{n} && "
+                                f"({call})) continue; "
+                                f"kat_drop_{n} = false; "
+                                f"{push}(&kat_out_{n}, "
+                                f"{item});")
+                        state = (f"bool kat_drop_{n} "
+                                 f"= true; ")
+                    return (f"({head}{cl_decl}"
+                            f"{self.c_type(result_t)} "
+                            f"kat_out_{n} = "
+                            f"{self.coll_fn(result_t, 'new')}"
+                            f"(); {state}{fwd}"
+                            f"{{ {body} }} "
+                            f"kat_out_{n}; }})")
+                if method in ("minBy", "maxBy"):
+                    # Slice 118: Vec body -- first wins
+                    # ties, NaN key never replaces best,
+                    # str winner deep-copied. N >= 1 for
+                    # declared arrays, but keep the Vec
+                    # empty guard shape for parity.
+                    result_t = e["type"]
+                    self.collect_type(result_t)
+                    key_c = self.c_type(fp[1])
+                    if fp[1] in ("str", "&str"):
+                        better = (
+                            f"kat_strcmp(kat_k_{n}, "
+                            f"kat_bk_{n}) "
+                            f"{'<' if method == 'minBy' else '>'}"
+                            f" 0")
+                    else:
+                        better = (
+                            f"kat_k_{n} "
+                            f"{'<' if method == 'minBy' else '>'}"
+                            f" kat_bk_{n}")
+                    hit = (f'kat_cat(kat_xs_{n}->data'
+                           f'[kat_bi_{n}], "")'
+                           if elem == "str"
+                           else self.retained_copy(
+                               elem,
+                               f"kat_xs_{n}->data"
+                               f"[kat_bi_{n}]"))
+                    # Slice 119: an owned str key is ours
+                    # to drop -- loser immediately, old
+                    # best on replace, final best at end
+                    # (&str/numeric keys own nothing;
+                    # registry makes literals safe).
+                    dk = (f"kat_drop_ptr(kat_k_{n}); "
+                          if fp[1] == "str" else "")
+                    dbk = (f"kat_drop_ptr(kat_bk_{n}); "
+                           if fp[1] == "str" else "")
+                    return (
+                        f"({head}{cl_decl}"
+                        f"{self.c_type(result_t)} "
+                        f"kat_out_{n} = "
+                        f"(({self.c_enum(result_t)})"
+                        f"{{ .tag = 1 }}); "
+                        f"if ({count} > 0) {{ "
+                        f"int64_t kat_bi_{n} = 0; "
+                        f"{key_c} kat_bk_{n} = "
+                        f"(({key_c} (*)({sig}))"
+                        f"kat_cl_{n}.fn)(kat_cl_{n}.env, "
+                        f"{elem_expr.replace(f'kat_i_{n}', '0')}); "
+                        f"for (int64_t kat_i_{n} = 1; "
+                        f"kat_i_{n} < {count}; "
+                        f"kat_i_{n}++) "
+                        f"{{ {key_c} kat_k_{n} = "
+                        f"(({key_c} (*)({sig}))"
+                        f"kat_cl_{n}.fn)(kat_cl_{n}.env, "
+                        f"{elem_expr}); "
+                        f"if ({better}) {{ {dbk}"
+                        f"kat_bk_{n} = kat_k_{n}; "
+                        f"kat_bi_{n} = kat_i_{n}; }} "
+                        f"else {{ {dk}}} }} {dbk}"
+                        f"kat_out_{n} = "
+                        f"(({self.c_enum(result_t)})"
+                        f"{{ .tag = 0, .v.kat_v_Some = "
+                        f"{hit} }}); }} "
+                        f"kat_out_{n}; }})")
+                if method in ("sumBy", "productBy"):
+                    # Slice 118/120: Vec body -- i64 wraps
+                    # via kat_add_i64/kat_mul_i64 like
+                    # sum()/product(); identity 0/1.
+                    key_c = self.c_type(fp[1])
+                    if method == "sumBy":
+                        init = "0" if fp[1] == "i64" \
+                            else "0.0"
+                    else:
+                        init = "1" if fp[1] == "i64" \
+                            else "1.0"
+                    if fp[1] == "i64":
+                        fn_ = ("kat_add_i64"
+                               if method == "sumBy"
+                               else "kat_mul_i64")
+                        add = f"{fn_}(kat_out_{n}, {call})"
+                    else:
+                        op = "+" if method == "sumBy" \
+                            else "*"
+                        add = f"kat_out_{n} {op} {call}"
+                    return (f"({head}{cl_decl}"
+                            f"{key_c} kat_out_{n} = {init}; "
+                            f"{fwd}{{ kat_out_{n} = {add}; "
+                            f"}} kat_out_{n}; }})")
+                if method == "avgBy":
+                    # Slice 120: Vec body -- incremental
+                    # f64 mean (no sum overflow), empty
+                    # None, NaN keys poison the mean.
+                    result_t = e["type"]
+                    self.collect_type(result_t)
+                    return (f"({head}{cl_decl}"
+                            f"double kat_out_{n} = 0.0; "
+                            f"{fwd}{{ kat_out_{n} += "
+                            f"((double)({call}) - "
+                            f"kat_out_{n}) / "
+                            f"(double)(kat_i_{n} + 1); }} "
+                            f"{count} > 0 ? "
+                            f"(({self.c_enum(result_t)})"
+                            f"{{ .tag = 0, "
+                            f".v.kat_v_Some = kat_out_{n} }}) "
+                            f": (({self.c_enum(result_t)})"
+                            f"{{ .tag = 1 }}); }})")
+                if method == "forEach":
+                    return (f"({head}{cl_decl}{fwd}"
+                            f"{{ {call}; }} }})")
+                if method in ("any", "all", "count"):
+                    init = {"any": "false", "all": "true",
+                            "count": "0"}[method]
+                    if method == "any":
+                        body = (f"if ({call}) "
+                                f"{{ kat_out_{n} = true; "
+                                "break; }")
+                    elif method == "all":
+                        body = (f"if (!({call})) "
+                                f"{{ kat_out_{n} = false; "
+                                "break; }")
+                    else:
+                        body = f"if ({call}) kat_out_{n}++;"
+                    return (f"({head}{cl_decl}"
+                            f"{self.c_type(e['type'])} "
+                            f"kat_out_{n} = {init}; {fwd}"
+                            f"{{ {body} }} kat_out_{n}; }})")
+                result_t = e["type"]
+                self.collect_type(result_t)
+                if method in ("position", "rposition"):
+                    hit = f"kat_i_{n}"
+                elif elem == "str":
+                    hit = (f'kat_cat(kat_xs_{n}->data'
+                           f'[kat_i_{n}], "")')
+                else:
+                    hit = self.retained_copy(
+                        elem, f"kat_xs_{n}->data[kat_i_{n}]")
+                loop_hdr = (
+                    f"for (int64_t kat_i_{n} = {count} - 1; "
+                    f"kat_i_{n} >= 0; kat_i_{n}--) "
+                    if method in ("rfind", "rposition")
+                    else fwd)
+                return (
+                    f"({head}{cl_decl}"
+                    f"{self.c_type(result_t)} kat_out_{n} = "
+                    f"(({self.c_enum(result_t)})"
+                    f"{{ .tag = 1 }}); {loop_hdr}"
+                    f"{{ if ({call}) {{ kat_out_{n} = "
+                    f"(({self.c_enum(result_t)}){{ .tag = 0, "
+                    f".v.kat_v_Some = {hit} }}); break; }} }} "
+                    f"kat_out_{n}; }})")
+            # Search: contains/indexOf short-circuit at the
+            # first hit, lastIndexOf/rfind/rposition keep the
+            # last, countOf scans all -- Vec scan semantics.
+            # Fresh owned probe spills in place (late_spill),
+            # after the receiver -- probe_value's default
+            # hoist would evaluate it before the receiver.
+            probe = self.probe_value(
+                e["args"][0], elem, fresh_spill=False)
+            if self.drop_enabled() and self.needs_drop(elem) \
+                    and e["args"][0]["k"] in FRESH_OWNED_KINDS \
+                    and not is_ref(self.infer(e["args"][0])):
+                probe = self.late_spill(probe, elem)
+            self.eq_types.add(elem)
+            hit = self.eq_expr(
+                elem, f"kat_xs_{n}->data[kat_i_{n}]",
+                f"kat_want_{n}")
+            if method == "contains":
+                body = (f"if ({hit} != false) "
+                        f"{{ kat_out_{n} = true; "
+                        f"break; }}")
+                init, out_t = "false", "bool"
+            elif method == "countOf":
+                body = f"if ({hit} != false) kat_out_{n}++;"
+                init, out_t = "0", "int64_t"
+            else:
+                body = (f"if ({hit} != false) "
+                        f"{{ kat_out_{n} = "
+                        f"kat_i_{n};"
+                        + (" break; }" if method in
+                           ("indexOf", "find", "position")
+                           else " }"))
+                init, out_t = "-1", "int64_t"
+            scan = (
+                f"({head}{self.c_type(elem)} kat_want_{n} = "
+                f"{probe}; {out_t} kat_out_{n} = {init}; "
+                f"for (int64_t kat_i_{n} = 0; "
+                f"kat_i_{n} < {count}; kat_i_{n}++) "
+                f"{{ {body} }} ")
+            if not e.get("value_form"):
+                return scan + f"kat_out_{n}; }})"
+            result_t = e["type"]
+            self.collect_type(result_t)
+            if method in ("position", "rposition"):
+                some = f"kat_out_{n}"
+            elif elem == "str":
+                some = (f'kat_cat(kat_xs_{n}->data'
+                        f'[kat_out_{n}], "")')
+            else:
+                some = self.retained_copy(
+                    elem, f"kat_xs_{n}->data[kat_out_{n}]")
+            return (
+                scan
+                + f"{self.c_type(result_t)} kat_res_{n} = "
+                f"(({self.c_enum(result_t)}){{ .tag = 1 }}); "
+                f"if (kat_out_{n} >= 0) kat_res_{n} = "
+                f"(({self.c_enum(result_t)}){{ .tag = 0, "
+                f".v.kat_v_Some = {some} }}); "
+                f"kat_res_{n}; }})")
+        if e.get("value_form"):
+            # Slice 107: xs.find(v) / rfind / position /
+            # rposition by equality. Reuse the indexOf /
+            # lastIndexOf scan helper (== semantics, Eq impls,
+            # NaN never matches); the probe value is borrowed
+            # exactly like contains(), evaluated once.
+            kind, coll_t, method = e["method"]
+            elem = generic_parts(coll_t)[1][0]
+            recv = e["fn"]["e"]
+            addr = self.receiver_addr(
+                recv, e.get("recv_type") or self.infer(recv))
+            result_t = e["type"]
+            self.collect_type(result_t)
+            self.collect_type(coll_t)
+            self.tmp += 1
+            n = self.tmp
+            scan = ("lastIndexOf" if method in
+                    ("rfind", "rposition") else "indexOf")
+            if method in ("position", "rposition"):
+                hit = f"kat_i_{n}"
+            elif elem == "str":
+                hit = f'kat_cat(kat_xs_{n}->data[kat_i_{n}], "")'
+            else:
+                hit = self.retained_copy(
+                    elem, f"kat_xs_{n}->data[kat_i_{n}]")
+            return (
+                f"({{ {self.c_type(coll_t)}* kat_xs_{n} = "
+                f"{addr}; int64_t kat_i_{n} = "
+                f"{self.coll_fn(coll_t, scan)}(kat_xs_{n}, "
+                f"{self.probe_value(e['args'][0], elem)}); "
+                f"{self.c_type(result_t)} kat_out_{n} = "
+                f"(({self.c_enum(result_t)}){{ .tag = 1 }}); "
+                f"if (kat_i_{n} >= 0) kat_out_{n} = "
+                f"(({self.c_enum(result_t)}){{ .tag = 0, "
+                f".v.kat_v_Some = {hit} }}); kat_out_{n}; }})")
         if e.get("method") is not None \
                 and e["method"][0] == "Vec" \
                 and e["method"][2] in ("map", "filter", "any",
@@ -22184,6 +24577,12 @@ static void {fn('clear')}({ct}* m) {{
                        else self.retained_copy(
                            elem,
                            f"kat_xs_{n}->data[kat_bi_{n}]"))
+                # Slice 119: drop owned str keys (loser
+                # now, old best on replace, best at end).
+                dk = (f"kat_drop_ptr(kat_k_{n}); "
+                      if fp[1] == "str" else "")
+                dbk = (f"kat_drop_ptr(kat_bk_{n}); "
+                       if fp[1] == "str" else "")
                 return (
                     f"({{ {self.c_type(coll_t)}* kat_xs_{n} = "
                     f"{addr}; {ct} kat_cl_{n} = "
@@ -22199,8 +24598,9 @@ static void {fn('clear')}({ct}* m) {{
                     f"kat_i_{n} < kat_xs_{n}->len; kat_i_{n}++) "
                     f"{{ {key_c} kat_k_{n} = (({key_c} (*)({sig}))"
                     f"kat_cl_{n}.fn)(kat_cl_{n}.env, {elem_expr}); "
-                    f"if ({better}) {{ kat_bk_{n} = kat_k_{n}; "
-                    f"kat_bi_{n} = kat_i_{n}; }} }} "
+                    f"if ({better}) {{ {dbk}kat_bk_{n} = kat_k_{n}; "
+                    f"kat_bi_{n} = kat_i_{n}; }} else {{ {dk}}} }} "
+                    f"{dbk}"
                     f"kat_out_{n} = (({self.c_enum(result_t)})"
                     f"{{ .tag = 0, .v.kat_v_Some = {hit} }}); }} "
                     f"kat_out_{n}; }})")
@@ -23210,7 +25610,15 @@ static void {fn('clear')}({ct}* m) {{
                     f"kat_i_{n} < kat_xs_{n}->len; kat_i_{n}++) "
                     f"kat_nd_{n}[kat_i_{n}] = "
                     f"kat_xs_{n}->data[kat_idx_{n}[kat_i_{n}]]; "
-                    f"kat_drop_ptr(kat_key_{n}); "
+                    # Slice 119: owned str keys drop
+                    # before their buffer (&str aliases
+                    # elements -- never dropped).
+                    + (f"for (int64_t kat_i_{n} = 0; "
+                       f"kat_i_{n} < kat_xs_{n}->len; "
+                       f"kat_i_{n}++) "
+                       f"kat_drop_ptr(kat_key_{n}[kat_i_{n}]); "
+                       if fp[1] == "str" else "")
+                    + f"kat_drop_ptr(kat_key_{n}); "
                     f"kat_drop_ptr(kat_idx_{n}); "
                     f"kat_drop_ptr(kat_xs_{n}->data); "
                     f"kat_xs_{n}->data = kat_nd_{n}; "
@@ -23414,23 +25822,33 @@ static void {fn('clear')}({ct}* m) {{
                 if method == "binarySearch":
                     result_t = e["type"]
                     self.collect_type(result_t)
-                    probe = self.temp_if_fresh(e["args"][0], elem) \
-                        or self.gen_value(e["args"][0])
+                    probe = self.probe_value(e["args"][0], elem)
+                    # Slice 112: sequenced -- as plain C call
+                    # arguments receiver/probe order was
+                    # unspecified (gcc ran the probe first).
+                    call = self.sequenced_call(
+                        self.coll_fn(coll_t, "binarySearch"),
+                        [addr, probe], "i64")
                     return (
-                        f"({{ int64_t kat_at_{n} = "
-                        f"{self.coll_fn(coll_t, 'binarySearch')}"
-                        f"({addr}, "
-                        f"{probe}); "
+                        f"({{ int64_t kat_at_{n} = {call}; "
                         f"kat_at_{n} >= 0 ? "
                         f"(({self.c_enum(result_t)})"
                         f"{{ .tag = 0, .v.kat_v_Some = kat_at_{n} }}) "
                         f": (({self.c_enum(result_t)})"
                         f"{{ .tag = 1 }}); }})")
                 if method == "join":
+                    # Slice 112: receiver pointer spills once
+                    # (the old form evaluated addr twice, so a
+                    # fresh receiver was built and dropped
+                    # twice), then the separator, then the
+                    # call -- source order throughout.
+                    sep = self.probe_value(e["args"][0], "str")
                     return (
-                        f"kat_join_strs(({addr})->data, "
-                        f"({addr})->len, "
-                        f"{self.gen_value(e['args'][0])})")
+                        f"({{ {self.c_type(coll_t)}* "
+                        f"kat_xs_{n} = {addr}; "
+                        f"const char* kat_sep_{n} = {sep}; "
+                        f"kat_join_strs(kat_xs_{n}->data, "
+                        f"kat_xs_{n}->len, kat_sep_{n}); }})")
                 if method in ("median", "quantile", "iqr", "mode", "mad", "range", "trimmedMean", "winsorizedMean", "midhinge", "trimean", "bowleySkewness", "kellySkewness", "midrange", "meanAbsoluteDeviation", "giniCoefficient", "herfindahlIndex", "shannonEntropy", "theilIndex", "hooverIndex", "palmaRatio", "atkinsonIndex", "quintileRatio", "decileRatio", "p90p10Ratio", "quartileRatio", "interdecileRange", "quartileDispersion", "quartileDeviation", "decileDispersion", "decileDeviation", "middecile", "midquintile", "quintileDeviation", "quintileDispersion", "interquintileRange", "interpercentileRange", "percentileDeviation", "percentileDispersion", "midpercentile", "percentileRatio", "octileRatio", "sextileRatio", "septileRatio", "nonileRatio"):
                     # Median/quantile as Option<f64> (see
                     # quantileBy): elements copied to a scratch f64
@@ -24533,21 +26951,35 @@ static void {fn('clear')}({ct}* m) {{
                 key_c = (self.probe_key(e["args"][0], gp[1][0])
                          if kind == "Map"
                          else self.gen_value(e["args"][0]))
-                expr = (f"{self.coll_fn(coll_t, 'at_loc')}({addr}, "
-                        f"{key_c}, {self.loc_args(e)})")
+                expr = self.sequenced_call(
+                    self.coll_fn(coll_t, "at_loc"),
+                    [addr, key_c], e.get("type"),
+                    tail=self.loc_args(e))
                 return f"(*{expr})" if elem == "str" else expr
             if method == "getOr" and is_ref(e.get("type") or ""):
+                # Slice 96: key before default (source order).
+                key_c = self.probe_key(e["args"][0], gp[1][0])
                 dflt = e["args"][1]
-                if elem == "str" and dflt["k"] == "borrow":
+                if elem == "str" and dflt["k"] == "borrow" \
+                        and dflt["e"]["k"] == "str":
+                    # Slice 100: getOr(k, &"missing") -- the
+                    # helper wants a const char** slot; a literal
+                    # has no slot, so give it an immutable static
+                    # one (never written through: &str).
+                    self.tmp += 1
+                    dflt_c = (f"({{ static const char *"
+                              f"kat_lit_{self.tmp} = "
+                              f"{self.gen_value(dflt['e'])}; "
+                              f"&kat_lit_{self.tmp}; }})")
+                elif elem == "str" and dflt["k"] == "borrow":
                     dflt_c = f"&({self.gen_lvalue(dflt['e'])})"
                 elif elem == "str" and dflt["k"] == "ident":
                     dflt_c = f"&({self.gen_lvalue(dflt, raw=True)})"
                 else:
                     dflt_c = self.gen_expr_as(dflt, "&" + elem)
-                expr = (f"{self.coll_fn(coll_t, 'get_or_ptr')}"
-                        f"({addr}, "
-                        f"{self.probe_key(e['args'][0], gp[1][0])}, "
-                        f"{dflt_c})")
+                expr = self.sequenced_call(
+                    self.coll_fn(coll_t, "get_or_ptr"),
+                    [addr, key_c, dflt_c], e.get("type"))
                 return f"(*{expr})" if elem == "str" else expr
             if kind == "Vec" and method in ("resize", "fill") \
                     and self.drop_enabled() \
@@ -24557,8 +26989,13 @@ static void {fn('clear')}({ct}* m) {{
                 # is dropped after the call; slots retain /
                 # deep-copy their own (slice 29).
                 self.collect_type(elem)
+                # Slice 96: generate the size before the fill
+                # value so hoisted temps keep source order.
+                pre = ([self.gen_value(e["args"][0])]
+                       if method == "resize" else [])
                 ai = 1 if method == "resize" else 0
-                dflt = self.gen_expr_as(e["args"][ai], elem)
+                dflt = self.probe_value(e["args"][ai], elem,
+                                        fresh_spill=False)
                 self.tmp += 1
                 tmp = f"kat_bt_{self.tmp}"
                 live = f"{tmp}_live"
@@ -24569,22 +27006,26 @@ static void {fn('clear')}({ct}* m) {{
                 spill = (f"({{ if ({live}) {{ {dc}; }} "
                          f"{tmp} = {dflt}; {live} = true; "
                          f"{tmp}; }})")
-                pre = (f"{self.gen_value(e['args'][0])}, "
-                       if method == "resize" else "")
-                return (f"{self.coll_fn(coll_t, method)}"
-                        f"({addr}, {pre}{spill})")
+                return self.sequenced_call(
+                    self.coll_fn(coll_t, method),
+                    [addr] + pre + [spill], e.get("type"))
             if method in ("get", "first", "last") \
                     and not is_ref(e.get("type") or "") \
                     and self.needs_retain(elem):
                 # Copy-element get/first/last returns a copy
                 # the caller owns (and drops): retain it.
-                call_args = (f"{addr}, "
-                             f"{self.probe_key(e['args'][0], gp[1][0]) if kind == 'Map' else self.gen_value(e['args'][0])}"
-                             if method == "get" else addr)
+                call_args = [addr]
+                if method == "get":
+                    call_args.append(
+                        self.probe_key(e["args"][0], gp[1][0])
+                        if kind == "Map"
+                        else self.gen_value(e["args"][0]))
                 return self.retained_copy(
                     elem,
-                    f"{self.coll_fn(coll_t, method + '_loc')}"
-                    f"({call_args}, {self.loc_args(e)})")
+                    self.sequenced_call(
+                        self.coll_fn(coll_t, method + "_loc"),
+                        call_args, e.get("type"),
+                        tail=self.loc_args(e)))
             if method == "getOr" \
                     and not is_ref(e.get("type") or "") \
                     and self.needs_retain(elem):
@@ -24593,7 +27034,11 @@ static void {fn('clear')}({ct}* m) {{
                 # returned copy retains, so either branch
                 # hands the caller exactly one reference.
                 self.collect_type(elem)
-                dflt = self.gen_expr_as(e["args"][1], elem)
+                # Slice 96: key generated before the default so
+                # hoisted temps keep source order.
+                key_c = self.probe_key(e["args"][0], gp[1][0])
+                dflt = self.probe_value(e["args"][1], elem,
+                                        fresh_spill=False)
                 self.tmp += 1
                 tmp = f"kat_bt_{self.tmp}"
                 live = f"{tmp}_live"
@@ -24606,9 +27051,9 @@ static void {fn('clear')}({ct}* m) {{
                          f"{tmp}; }})")
                 return self.retained_copy(
                     elem,
-                    f"{self.coll_fn(coll_t, 'getOr')}({addr}, "
-                    f"{self.probe_key(e['args'][0], gp[1][0])}, "
-                    f"{spill})")
+                    self.sequenced_call(
+                        self.coll_fn(coll_t, "getOr"),
+                        [addr, key_c, spill], e.get("type")))
             args = []
             for i, a in enumerate(e["args"]):
                 if kind == "Vec" and i == 0 and method in (
@@ -24616,12 +27061,14 @@ static void {fn('clear')}({ct}* m) {{
                         "countOf"):
                     # Borrowed probe value: a fresh one drops
                     # after the statement, a bound one is untouched.
-                    args.append(self.temp_if_fresh(a, elem)
-                                or self.gen_value(a))
+                    args.append(self.probe_value(a, elem))
                     continue
                 if kind == "Vec" and i == 0 and method in (
                         "startsWith", "endsWith"):
-                    args.append(self.temp_if_fresh(a, coll_t)
+                    # Slice 112: in-place spill, like probes --
+                    # hoisting ran the argument Vec's builder
+                    # before a fresh receiver.
+                    args.append(self.fresh_late_spill(a, coll_t)
                                 or self.gen_value(a))
                     continue
                 if kind == "Map" and i == 0 and method in (
@@ -24636,20 +27083,31 @@ static void {fn('clear')}({ct}* m) {{
                 elif kind == "Map" and method == "set":
                     want = gp[1][i]
                 elif kind == "Map" and method == "getOr" and i == 1:
-                    want = elem
+                    # Slice 99: copy-type default is a probe too.
+                    args.append(self.probe_value(a, elem,
+                                                 fresh_spill=False))
+                    continue
                 args.append(self.gen_expr_as(a, want) if want
                             else self.gen_value(a))
             # Slice 65: panicking Vec/Map methods carry the
-            # call site, like indexing (slice 64).
+            # call site, like indexing (slice 64). Slice 96:
+            # receiver then arguments evaluate left to right
+            # (slice 76 staged this): gcc ran
+            # xs.insert(trace(1), trace(99)) right to left.
+            # Spilling the receiver pointer is safe -- addr is
+            # a place, a &T, or &statement-temp, all live for
+            # the whole statement.
             if (kind == "Vec" and method in (
                     "get", "set", "pop", "first", "last",
                     "insert", "remove", "swapRemove", "swap")) or \
                     (kind == "Map" and method == "get"):
-                return (f"{self.coll_fn(coll_t, method + '_loc')}"
-                        f"({', '.join([addr] + args)}, "
-                        f"{self.loc_args(e)})")
-            return (f"{self.coll_fn(coll_t, method)}"
-                    f"({', '.join([addr] + args)})")
+                return self.sequenced_call(
+                    self.coll_fn(coll_t, method + "_loc"),
+                    [addr] + args, e.get("type"),
+                    tail=self.loc_args(e))
+            return self.sequenced_call(
+                self.coll_fn(coll_t, method),
+                [addr] + args, e.get("type"))
         if e.get("mutex_new"):
             inner = generic_parts(e["mutex_new"])[1][0]
             self.collect_type(e["mutex_new"])
@@ -25353,13 +27811,24 @@ def format_source(src):
     def space_before(kind, val):
         if not cur.strip() or prev is None: return False
         pk, pv = prev
+        def value_tok(tok):
+            # A token that ends a value (so a following & / - is
+            # binary). Keywords lex as idents but end no value:
+            # `return &"x"` / `return -1` hug, `a & b` spaces.
+            return tok is not None and (
+                tok[0] in ("int", "float", "string")
+                or tok[1] in (")", "]")
+                or (tok[0] == "ident" and tok[1] not in (
+                    "return", "if", "else", "while", "for", "in",
+                    "match", "val", "var", "mut", "move", "break",
+                    "continue", "defer", "spawn", "select",
+                    "fn", "struct", "enum", "impl", "trait",
+                    "pub", "import", "const", "type")))
         if val in (")", "]", ",", ";", ":", ".", "..", "..=",
                    "++", "--"): return False
         if pv in ("(", "[", ".", "..", "..=", "!", "~"): return False
         if pv == "&":  # binary & (value before it) vs borrow &x
-            return prev2 is not None and (
-                prev2[0] in ("ident", "int", "float", "string")
-                or prev2[1] in (")", "]"))
+            return value_tok(prev2)
         if val in ("(", "["):
             # Slice 89: a group/list opening after an operator,
             # separator or keyword takes a space -- `= (a)`,
@@ -25373,9 +27842,7 @@ def format_source(src):
                       "^=", "<<=", ">>=", "<<", ">>", "|", "^", "|>"):
                 return True
             if pv == "-":  # binary minus only when a value precedes
-                return prev2 is not None and (
-                    prev2[0] in ("ident", "int", "float", "string")
-                    or prev2[1] in (")", "]"))
+                return value_tok(prev2)
             if val == "[":
                 return not (pk == "ident" or pv in (")", "]"))
             return False
@@ -25393,9 +27860,7 @@ def format_source(src):
         if val == "-":  # binary minus only when a value precedes
             return pk in ("ident", "int", "float", "string") or pv in (")", "]")
         if pv == "-":
-            return pk == "op" and prev2 is not None and (
-                prev2[0] in ("ident", "int", "float", "string")
-                or prev2[1] in (")", "]"))
+            return pk == "op" and value_tok(prev2)
         if val == "&":  # space only for binary & (value before it)
             return pk in ("ident", "int", "float", "string") or pv in (")", "]")
         if pk in ("ident", "int", "float", "string") and \
@@ -25813,8 +28278,9 @@ def analyze_warnings(decls):
         all_bindings = []
 
         def bind(name, kind, span, mut=False):
-            # [kind, span, read?, declared var?, ever mutated?]
-            b = [kind, span, False, mut, False]
+            # [kind, span, read?, declared var?, ever mutated?,
+            #  capture-mutation warned?]
+            b = [kind, span, False, mut, False, False]
             scopes[-1][name] = b
             all_bindings.append((name, b))
 
@@ -25837,11 +28303,34 @@ def analyze_warnings(decls):
                 return e["name"]
             return None
 
-        def mutated(e):
+        def mutated(e, warn_capture=True):
             name = root_name(e)
             b = lookup(name) if name else None
             if b is not None:
                 b[4] = True
+                # Slice 100: mutating a copy/move capture in
+                # #nonstrict writes the closure's own copy; the
+                # outer binding never changes (unlike Go/JS
+                # capture-by-reference). Borrow captures alias
+                # the outer value, so they stay silent. #strict
+                # rejects this outright, so only #nonstrict
+                # reaches here.
+                if warn_capture and b[0] in (
+                        "capture:copy", "capture:move") \
+                        and not b[5]:
+                    b[5] = True
+                    node = e if isinstance(e, dict) else {}
+                    warn("W_CAPTURE_MUT",
+                         f"mutating captured '{name}' only "
+                         f"changes this closure's copy: the "
+                         f"outer '{name}' will not change",
+                         (node.get("line") or b[1][0],
+                          node.get("col") or b[1][1],
+                          node.get("end_col") or b[1][2]),
+                         "return the new value and assign it "
+                         "outside, or keep shared state in a "
+                         "Vec/Map/struct the closure mutates "
+                         "through a field")
 
         def expr(e):
             if not isinstance(e, dict): return
@@ -25930,7 +28419,10 @@ def analyze_warnings(decls):
                     base = gp[1][0].split("<")[0].split(".")[-1]
                     if meth in ("contains", "indexOf", "lastIndexOf",
                                 "countOf", "startsWith", "endsWith",
-                                "dedup"):
+                                "dedup") or (
+                            meth in ("find", "rfind", "position",
+                                     "rposition")
+                            and e.get("value_form")):
                         calls[fn["name"]].add(f"{base}__eq")
                     if meth in ("sort", "isSorted", "binarySearch"):
                         calls[fn["name"]].add(f"{base}__cmp")
@@ -25977,7 +28469,12 @@ def analyze_warnings(decls):
                             "okOrElse", "withContext", "ok", "err",
                             "flatten", "inspect", "inspectErr",
                             "recv"):
-                        mutated(callee.get("e"))
+                        # Slice 100: no W_CAPTURE_MUT here --
+                        # a mutating method on a copy capture is
+                        # a handle (chan send, atomic store)
+                        # whose shared state is the point.
+                        mutated(callee.get("e"),
+                                warn_capture=False)
                 if e.get("method_fn"):
                     calls[fn["name"]].add(e["method_fn"][0])
                     if e.get("generic_fn"):
@@ -25990,6 +28487,15 @@ def analyze_warnings(decls):
                 for a in e["args"]: expr(a)
             elif k == "closure":
                 scopes.append({})
+                # Slice 100: captures shadow the outer binding
+                # inside the body (so a same-named local or a
+                # nested capture resolves correctly); capturing
+                # counts as a read of the outer binding.
+                for cap in e.get("captures") or []:
+                    read(cap["name"])
+                    bind(cap["name"], f"capture:{cap['mode']}",
+                         (e.get("line"), e.get("col"),
+                          e.get("end_col")))
                 for pname, _pt, pspan in e["params"]:
                     bind(pname, "parameter", pspan)
                 if e.get("body") is not None:
@@ -26145,9 +28651,12 @@ def analyze_warnings(decls):
             bind(pname, "parameter", span)
         block(fn["body"], new_scope=False)
         scopes.pop()
-        for name, (kind, span, used, mut, was_mutated) in all_bindings:
+        for name, (kind, span, used, mut, was_mutated,
+                   _cap_warned) in all_bindings:
             if name.startswith("_") or name == "self":
                 continue
+            if kind.startswith("capture:"):
+                continue  # slice 100: not a user declaration
             if not used:
                 warn("W_UNUSED", f"unused {kind} '{name}': never read",
                      span,
@@ -26255,7 +28764,8 @@ def _compile_to_c(src, warnings=None, filename="<input>",
                 gen.collect_array(node["type"])
             if node.get("k") == "decl" and node.get("type"):
                 gen.collect_array(node["type"])
-            if node.get("k") == "bin" and node.get("eq_type"):
+            if node.get("k") in ("bin", "call") \
+                    and node.get("eq_type"):
                 gen.eq_types.add(node["eq_type"])
                 gen.collect_array(node["eq_type"])
             if node.get("k") == "bin" and node.get("cmp_type"):
@@ -26428,7 +28938,34 @@ def _link_llvm(ll_src, dest, static=False, link=(),
                 cmd.append("-Wl,-dead_strip")
         if static:
             cmd.append("-static")
-        cmd += [ll_path, "-o", dest]
+        # GC/stats runtime: llvm_gc.c + llvm_stats.c compiled
+        # to cached bitcode by this same clang (no embedded
+        # pre-generated IR -- clang <= 22 / other libc layouts
+        # broke on it). Bitcode keeps -flto inlining of
+        # kat_gc_malloc's fast path.
+        try:
+            import llvm_backend as _lb
+        except ImportError:
+            import importlib.util as _ilu
+            _here = os.path.dirname(os.path.abspath(__file__))
+            _spec = _ilu.spec_from_file_location(
+                "llvm_backend",
+                os.path.join(_here, "llvm_backend.py"))
+            _lb = _ilu.module_from_spec(_spec)
+            _spec.loader.exec_module(_lb)
+        try:
+            runtime_objs = _lb.runtime_objects(
+                cc, triple=triple,
+                native=not triple
+                and not _env_flag("KAT_PORTABLE"))
+        except _lb.LlvmUnsupported as e:
+            raise KatError(
+                e.what, code="E_TOOLCHAIN",
+                hint="install clang, reinstall Kat so "
+                     "llvm_gc.c/llvm_stats.c sit beside "
+                     "llvm_backend.py, or use the default "
+                     "C99 backend (drop --target llvm)")
+        cmd += [ll_path] + runtime_objs + ["-o", dest]
         libs = list(link) + _kat_link_env()
         for lib in libs:
             lib = lib.strip()
@@ -27137,6 +29674,17 @@ EXPLAIN = {
                "Kat converts only i64 -> f64 implicitly. Fix the "
                "value's type; the diagnostic underlines the "
                "mismatched inner type."),
+    "W_CAPTURE_MUT": ("mutating a captured copy",
+                   "In #nonstrict a closure captures copy values "
+                   "by copy (owned values by move with move |...|), "
+                   "so assigning to the captured name writes the "
+                   "closure's own copy and the outer binding never "
+                   "changes -- unlike Go/JavaScript "
+                   "capture-by-reference. #strict rejects the "
+                   "assignment with E_IMMUTABLE. Return the new "
+                   "value and assign it outside, or keep shared "
+                   "state in a Vec/Map/struct mutated through a "
+                   "field (borrow captures alias the outer value)."),
     "W_MUST_USE": ("ignored Result/Option",
                    "A Result or Option used as a bare statement "
                    "throws its failure away silently. Handle it "
@@ -27197,7 +29745,10 @@ EXPLAIN = {
     "E_IMMUTABLE": ("mutating a val",
                     "val bindings are immutable, including through "
                     "&mut. Declare it var if it must change, or "
-                    "bind a new val with the updated value."),
+                    "bind a new val with the updated value. "
+                    "Closure captures are also read-only in "
+                    "#strict: return the new value and assign it "
+                    "outside the closure."),
     "E_IMPL": ("impl block problem",
                "Methods in impl must match the type they extend "
                "and cannot duplicate an existing method. Check "

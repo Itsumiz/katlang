@@ -36,7 +36,7 @@ DIST="$DIR/dist"
 STAGE="$DIST/$NAME"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
-for f in kat katc.py llvm_backend.py katpkg.py katbind.py kat_lsp.py install.sh README.md ECOSYSTEM.md; do
+for f in kat katc.py llvm_backend.py llvm_gc.c llvm_stats.c katpkg.py katbind.py kat_lsp.py install.sh README.md ECOSYSTEM.md; do
   [ -f "$DIR/$f" ] && cp "$DIR/$f" "$STAGE/"
 done
 for d in packages registry examples site; do

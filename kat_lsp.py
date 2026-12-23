@@ -144,6 +144,8 @@ BUILTINS = {
     "replace": "replace(s: str, from: str, to: str) -> str",
     "repeat": "repeat(s: str, n: i64) -> str",
     "split": "split(s: str, sep: str) — split into parts",
+    "lines": "lines(s: str) -> Vec<str> — split at \\n / \\r\\n, no trailing empty",
+    "isEmpty": "isEmpty(s: str) -> bool",
     "join": "join(parts, sep: str) -> str",
     "parseI64": "parseI64(s: str) -> i64",
     "parseF64": "parseF64(s: str) -> f64",
@@ -434,6 +436,9 @@ METHODS = {
         "all": "all(|k, v| bool) -> bool — short-circuit, true when empty; k/v lent, any value type",
         "count": "count(|k, v| bool) -> i64 — entries matching; k/v lent, any value type",
         "forEach": "forEach(|k, v| { ... }) — run block per entry; k/v lent, any value type; val receiver ok",
+        "capacity": "capacity() -> i64 — allocated table slots (>= len, 0 when empty; grows at 70% load)",
+        "reserve": "reserve(n: i64) — room for n more new keys without rehashing; n<=0 no-op, tombstones reclaimed; needs var",
+        "shrinkToFit": "shrinkToFit() — smallest table holding len at 70% load (empty frees it, capacity 0); needs var",
         "new": "Map.new() — empty Map",
     },
     "Chan": {
@@ -457,6 +462,8 @@ METHODS = {
         "charCount": "charCount() -> i64",
         "codepointAt": "codepointAt(i: i64) -> i64",
         "split": "split(sep: str)",
+        "lines": "lines() -> Vec<str>",
+        "isEmpty": "isEmpty() -> bool",
         "len": "len() -> i64",
     },
     "Mutex": {

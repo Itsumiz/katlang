@@ -9,7 +9,11 @@
     katpkg remove <name>        drop a dependency
 
 Packages land in kat_modules/<name>/ and kat.lock records the exact
-version + source (+ git commit when cloned). Import them with a plain
+version + source (+ tarball sha256 / git commit). Reinstalling the
+same version+source verifies those pins — changed bytes under the
+same identity are refused; editing kat.toml re-locks intentionally.
+Archives may contain regular files only (no symlinks/devices), and
+git sources/revs that look like flags are refused. Import them with a plain
 relative import, no compiler magic:
 
     import "kat_modules/http/http.kat";
@@ -204,8 +208,54 @@ def _copy_tree(src, dest):
     shutil.copytree(src, dest, ignore=shutil.ignore_patterns(
         ".git", "__pycache__", "kat_modules", "*.pyc"))
 
-def _fetch(entry, base, dest, root):
-    """Materialise one package into dest. Returns lockfile record."""
+def _check_git_spec(git, rev):
+    """A git URL / rev comes from kat.toml or a registry index — both
+    can be attacker-controlled (a cloned project's kat.toml, a hosted
+    registry). Neither may be parsed by git as a flag: a leading dash
+    is how --upload-pack=<cmd> turns `katpkg install` into RCE, and
+    ext::/fd:: transports run a shell command by design."""
+    if not isinstance(git, str) or not git or git.startswith("-") \
+            or any(c.isspace() or ord(c) < 32 for c in git) \
+            or git.startswith(("ext::", "fd::")):
+        raise PkgError(f"refusing unsafe git source {git!r}",
+                       "git sources are URLs or paths, never flags "
+                       "or ext::/fd:: transports")
+    if rev is not None and (not isinstance(rev, str) or not rev
+                            or rev.startswith(("-", "/", "."))
+                            or ".." in rev or "@{" in rev
+                            or any(c.isspace() or ord(c) < 32
+                                   for c in rev)):
+        raise PkgError(f"refusing unsafe git rev {rev!r}",
+                       "rev is a branch, tag or commit, never a flag")
+
+def _lock_identity_matches(locked, record):
+    """Same package identity as the lockfile recorded? Version or
+    source (or rev, when the lock has one) changing is an intentional
+    manifest edit and re-locks; same identity with different bytes is
+    tampering or a moved upstream and must not install silently."""
+    if not locked:
+        return False
+    if str(locked.get("version")) != record["version"] \
+            or locked.get("source") != record.get("source"):
+        return False
+    if "rev" in locked and locked.get("rev") != record.get("rev"):
+        return False
+    return True
+
+def _verify_locked(locked, record, field):
+    if _lock_identity_matches(locked, record) \
+            and locked.get(field) and record.get(field) \
+            and locked[field] != record[field]:
+        raise PkgError(
+            f"{record['name']} {field} mismatch: kat.lock pins "
+            f"{locked[field]}, fetched {record[field]}",
+            "upstream changed under the same version/source — "
+            "if that is intended, delete kat.lock and reinstall")
+
+def _fetch(entry, base, dest, root, locked=None):
+    """Materialise one package into dest. Returns lockfile record.
+    `locked` is the previous kat.lock record for this package, if any;
+    a same-identity sha256/commit mismatch is refused."""
     name = entry["name"]
     record = {"name": name, "version": str(entry.get("version", "0.1.0")),
               "entry": entry.get("entry", f"{name}.kat")}
@@ -214,15 +264,17 @@ def _fetch(entry, base, dest, root):
     source = entry.get("source") or entry.get("path")
     if git:
         rev = entry.get("rev")
+        _check_git_spec(git, rev)
         if os.path.exists(dest):
             shutil.rmtree(dest)
-        cmd = ["git", "clone", "--quiet", git, dest]
+        cmd = ["git", "clone", "--quiet", "--", git, dest]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
             raise PkgError(f"git clone {git} failed: {r.stderr.strip()}",
                            "check the git URL in kat.toml / registry")
         if rev:
-            r = subprocess.run(["git", "-C", dest, "checkout", "--quiet", rev],
+            r = subprocess.run(["git", "-C", dest, "checkout", "--quiet",
+                                rev, "--"],
                                capture_output=True, text=True)
             if r.returncode != 0:
                 raise PkgError(f"cannot checkout {rev} of {name}: "
@@ -230,11 +282,22 @@ def _fetch(entry, base, dest, root):
         head = subprocess.run(["git", "-C", dest, "rev-parse", "HEAD"],
                               capture_output=True, text=True)
         record["source"] = git
+        if rev:
+            record["rev"] = rev
         if head.returncode == 0:
             record["commit"] = head.stdout.strip()
+        try:
+            _verify_locked(locked, record, "commit")
+        except PkgError:
+            shutil.rmtree(dest, ignore_errors=True)
+            raise
         shutil.rmtree(os.path.join(dest, ".git"), ignore_errors=True)
     elif tarball or (source and source.startswith(("http://", "https://"))):
         url = tarball or source
+        if not url.startswith(("http://", "https://")):
+            raise PkgError(f"refusing non-http(s) tarball {url!r}",
+                           "tarballs are https URLs; local packages "
+                           "use { path = \"...\" }")
         try:
             with urllib.request.urlopen(url, timeout=60) as r:
                 blob = r.read()
@@ -242,6 +305,8 @@ def _fetch(entry, base, dest, root):
             raise PkgError(f"cannot download {url}: {e}")
         record["source"] = url
         record["sha256"] = hashlib.sha256(blob).hexdigest()
+        # Verify before touching dest: tampered bytes never land.
+        _verify_locked(locked, record, "sha256")
         if os.path.exists(dest):
             shutil.rmtree(dest)
         os.makedirs(dest)
@@ -253,7 +318,8 @@ def _fetch(entry, base, dest, root):
         elif base.startswith(("http://", "https://")):
             # Relative source in a hosted registry = URL join -> tarball.
             return _fetch({**entry, "source": None,
-                           "tarball": base + source}, base, dest, root)
+                           "tarball": base + source}, base, dest, root,
+                          locked=locked)
         elif entry.get("_from_manifest_path"):
             src = os.path.normpath(os.path.join(root, source))
         else:
@@ -282,25 +348,52 @@ def _fetch(entry, base, dest, root):
                 f"a Kat package needs {name}.kat at its root")
     return record
 
+def _check_member_path(name, dest):
+    """Archive member names are attacker-controlled. The destination
+    must stay inside dest after normalisation; absolute paths and
+    .. escapes are refused before anything is written."""
+    base = os.path.abspath(dest)
+    target = os.path.abspath(os.path.join(dest, name))
+    if target != base and os.path.commonpath([base, target]) != base:
+        raise PkgError(f"archive contains unsafe path {name!r}",
+                       "refusing to extract outside kat_modules/")
+
 def _extract(blob, url, dest):
+    """Extract a downloaded archive into dest. Only regular files and
+    directories: symlinks/hardlinks/devices/fifos are refused outright
+    (a symlink member followed by a file through it is the classic
+    write-outside-the-destination escape, and abspath() alone cannot
+    see it). Tar extraction also uses filter="data" where the Python
+    version supports it, as a second belt."""
     if url.endswith(".zip"):
         with zipfile.ZipFile(io.BytesIO(blob)) as z:
-            _safe_extract(z.namelist(), dest,
-                          lambda n, d: z.extract(n, d))
+            for info in z.infolist():
+                _check_member_path(info.filename, dest)
+                mode = (info.external_attr >> 16) & 0o170000
+                if mode == 0o120000:
+                    raise PkgError(
+                        f"archive contains symlink {info.filename!r}",
+                        "packages are regular files only")
+            for info in z.infolist():
+                z.extract(info, dest)
     else:
         with tarfile.open(fileobj=io.BytesIO(blob)) as t:
             members = t.getmembers()
-            _safe_extract([m.name for m in members], dest,
-                          lambda n, d: t.extract(n, d))
-
-def _safe_extract(names, dest, extract_one):
-    base = os.path.abspath(dest)
-    for name in names:
-        target = os.path.abspath(os.path.join(dest, name))
-        if not target.startswith(base + os.sep) and target != base:
-            raise PkgError(f"archive contains unsafe path {name!r}",
-                           "refusing to extract outside kat_modules/")
-        extract_one(name, dest)
+            for m in members:
+                _check_member_path(m.name, dest)
+                if not (m.isfile() or m.isdir()):
+                    raise PkgError(
+                        f"archive contains non-regular member "
+                        f"{m.name!r} (link/device/fifo)",
+                        "packages are regular files only")
+            for m in members:
+                try:
+                    t.extract(m, dest, filter="data")
+                except TypeError:
+                    # Python without PEP 706 filters: the member
+                    # checks above already refused links/devices
+                    # and escaping paths.
+                    t.extract(m, dest)
 
 def _flatten_single_dir(dest):
     entries = [e for e in os.listdir(dest) if not e.startswith(".")]
@@ -314,6 +407,12 @@ def _flatten_single_dir(dest):
 def install(root=".", registry=None, quiet=False):
     manifest = read_manifest(root)
     packages, base = find_registry(registry)
+    # Previous lock pins sha256 (tarball) / commit (git). Reinstalling
+    # the same version+source must reproduce those bytes; a mismatch
+    # is refused in _fetch. Changing version/source/rev in kat.toml
+    # re-locks intentionally.
+    prev_locked = {rec["name"]: rec for rec in read_lock(root)
+                   if isinstance(rec, dict) and "name" in rec}
     modules = os.path.join(root, "kat_modules")
     os.makedirs(modules, exist_ok=True)
     locked, queue, seen = {}, [], set()
@@ -338,7 +437,8 @@ def install(root=".", registry=None, quiet=False):
         else:
             entry = resolve(packages, name, spec)
         dest = os.path.join(modules, name)
-        record = _fetch(entry, base, dest, root)
+        record = _fetch(entry, base, dest, root,
+                        locked=prev_locked.get(name))
         locked[name] = record
         if not quiet:
             print(f"  installed {name} {record['version']} "
@@ -372,8 +472,13 @@ def read_lock(root="."):
     path = os.path.join(root, "kat.lock")
     if not os.path.exists(path):
         return []
-    with open(path, encoding="utf-8") as f:
-        return json.load(f).get("packages", [])
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f).get("packages", [])
+    except (ValueError, AttributeError) as e:
+        raise PkgError(f"kat.lock is not valid JSON: {e}",
+                       "delete kat.lock and run `katpkg install` "
+                       "to re-lock")
 
 # ---------------------------------------------------------------- commands
 def cmd_init(args):
